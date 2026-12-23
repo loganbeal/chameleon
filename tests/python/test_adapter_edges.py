@@ -49,12 +49,10 @@ def _decay_model(imode=4, time=T5):
     return m, x
 
 
-# ---- parser: objectives and relations ---------------------------------------------------------
+# ---- AST and legacy expression diagnostics ----------------------------------------------------
 
 
 def test_objective_without_sense_is_a_parse_error(no_apmonitor):
-    with pytest.raises(gekko_rust.ParseError, match="objective must start with"):
-        _native.canonical_expression("x", "objective")
     m = _m()
     m.Var(1.0)
     m._objectives.append("v1")  # what m.Obj never produces
@@ -86,13 +84,16 @@ def test_unparsable_equation_string_raises_parse_error(no_apmonitor):
     assert ei.value.diagnostics[0]["entity"] == "equation 1"
 
 
-def test_canonical_equation_strict_less_than():
-    assert _native.canonical_expression("x<3", "equation") == "x<3.0"
-
-
-def test_canonical_expression_unknown_kind():
-    with pytest.raises(ValueError, match="kind must be 'expression', 'equation' or 'objective'"):
-        _native.canonical_expression("x", "bogus")
+def test_direct_ast_equation_missing_rel_and_bad_index(no_apmonitor):
+    m = _m()
+    m.Var(1.0)
+    raw = gekko_rust.inspect(m)
+    raw["equations"] = [{"ops": [("name", "v1")], "lhs": 0, "rel": None, "rhs": 0}]
+    with pytest.raises(gekko_rust.ParseError, match="no relational operator"):
+        _native.compile_raw(raw, "evaluate")
+    raw["equations"] = [{"ops": [("+", 0, 0)], "lhs": 0, "rel": "=", "rhs": 0}]
+    with pytest.raises(gekko_rust.ModelError, match="not topologically ordered"):
+        _native.compile_raw(raw, "evaluate")
 
 
 # ---- native raw-model entry points ------------------------------------------------------------
@@ -105,7 +106,8 @@ def test_raw_to_json_round_trips_the_capture(no_apmonitor):
     d = json.loads(_native.raw_to_json(gekko_rust.inspect(m)))
     assert d["schema_version"] == "raw-gekko/0"
     assert d["variables"][0]["name"] == "v1"
-    assert len(d["equations"]) == 1 and d["equations"][0].endswith("=4")
+    assert len(d["equations"]) == 1
+    assert d["equations"][0]["rel"] == "=" and "ops" in d["equations"][0]
 
 
 def test_unknown_entity_class_in_a_raw_model_is_a_value_error(no_apmonitor):
@@ -162,8 +164,8 @@ def test_symbolic_initial_value_is_rejected_before_solving(no_apmonitor):
     y.VALUE = x + 1
     x.VALUE = "0.5*2"
     vs = gekko_rust.inspect(m)["variables"]
-    assert vs[0]["value"] == "0.5*2"
-    assert vs[1]["value"] == "(v1+1)"
+    assert isinstance(vs[0]["value"], dict) and "ops" in vs[0]["value"]
+    assert isinstance(vs[1]["value"], dict) and "ops" in vs[1]["value"]
     with pytest.raises(gekko_rust.UnsupportedFeatureError, match="symbolic .*initial values"):
         gekko_rust.compile_model(m)
 

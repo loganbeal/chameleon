@@ -78,7 +78,9 @@ def check(m: Any, purpose: str = "evaluate") -> list:
     problem was found. Each item is a dict with ``kind``, ``message``, ``entity``, ``source``,
     ``span``, ``feature``, ``remediation`` and a formatted ``text``.
     """
-    return _native.check_raw(extract(m), purpose)
+    errors: list[dict] = []
+    raw = extract(m, errors=errors)
+    return errors + _native.check_raw(raw, purpose)
 
 
 def compile_model(m: Any) -> CompiledModel:

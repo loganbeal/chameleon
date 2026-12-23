@@ -121,9 +121,10 @@ gekko_rust.inspect(m) -> dict
 ```
 
 Returns the model exactly as GEKKO-RS reads it from GEKKO's objects: entities with their options
-and values, equations and objectives as GEKKO's own expression strings, objects, connections,
-global options and object data. It does not change `m`. Useful for bug reports and to see what
-GEKKO generated for a model. The format is versioned (`raw-gekko/0`, described in
+and values, equations, intermediates and objectives as flat AST operation lists (`{"ops": [...], ...}`,
+see [ADR-0018](../decisions/0018-direct-ast-from-gekko.md)), objects, connections, global options
+and object data. It does not change `m`. Useful for bug reports and to see what GEKKO generated
+for a model. The format is versioned (`raw-gekko/0`, described in
 [model-schema.md](../architecture/model-schema.md)).
 
 ## `compile_model`
@@ -166,7 +167,7 @@ are used.
 | `hessian_structure()` | `(rows, cols)` of the lower triangle of the Lagrangian Hessian |
 | `evaluate_hessian(lagrange_multipliers=None, obj_factor=1.0, x=None, p=None)` | Hessian values of `obj_factor·f + Σ λᵢ cᵢ`, in the order of `hessian_structure()` |
 | `hvp(d, lagrange_multipliers=None, obj_factor=1.0, x=None, p=None)` | Lagrangian Hessian-vector product |
-| `constraint_texts()` | Each constraint as text, after parsing |
+| `constraint_texts()` | Each constraint formatted as text from the compiled IR |
 | `solve(...)` | Low-level solve returning a dict; prefer [`gekko_rust.solve`](#solve), which also writes results back |
 
 | Property | Meaning |
@@ -252,7 +253,7 @@ per-time-point values by GEKKO name. Details for each field: [Diagnostics](diagn
 Exception
 ├── gekko_rust.GekkoRustError            base class of everything GEKKO-RS raises itself
 │   ├── gekko_rust.ModelError            the model cannot be compiled (invalid or unsupported)
-│   │   ├── gekko_rust.ParseError        a GEKKO expression string could not be parsed
+│   │   ├── gekko_rust.ParseError        a GEKKO expression or AST is malformed
 │   │   └── gekko_rust.UnsupportedFeatureError
 │   ├── gekko_rust.DomainEvaluationError a function evaluated outside its domain (log of a negative, …)
 │   ├── gekko_rust.InternalError         a defect in GEKKO-RS itself; please report it

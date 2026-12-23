@@ -5,11 +5,9 @@
 //! and the manifest feature id. Lowering collects as many diagnostics as it can instead of
 //! stopping at the first one, so `gekko_rust.check(m)` can list everything at once.
 
-use crate::lexer::Rel;
-use crate::parser::{parse_equation, parse_expression, parse_objective, Ast, AstKind, ObjSense};
 use crate::raw::{
-    EntityClass, OptionValue, RawChange, RawEntity, RawModel, RawValue, RawWindow,
-    RAW_SCHEMA_VERSION,
+    EntityClass, ObjSense, OptionValue, RawChange, RawEntity, RawModel, RawOp, RawValue, RawWindow,
+    Rel, RAW_SCHEMA_VERSION,
 };
 use gekko_rs_core::builder::origin;
 use gekko_rs_core::diag::{Diagnostic, ErrorKind, ModelError};
@@ -943,22 +941,17 @@ fn define_entities(lw: &mut Lowering, raw: &RawModel, s: &Setting, ob: &Objects)
     for c in &raw.constants {
         let value = match &c.expr {
             None => c.value,
-            Some(text) => {
+            Some(expr) => {
                 // A constant defined by an expression of earlier constants: fold it.
                 let label = format!("constant {}", c.name);
-                let folded = parse_expression(text)
-                    .map_err(|d| d.entity(label.clone()))
-                    .and_then(|(ast, root)| {
-                        resolve(&ast, root, syms, b, text, &label, false)
-                    })
+                let folded = resolve_ops(&expr.ops, expr.root, syms, b, &label, false, false)
                     .and_then(|e| match b.model().exprs.node(e) {
                         gekko_rs_core::Node::Const(v) => Ok(v),
                         _ => Err(Diagnostic::new(
                             ErrorKind::InvalidModel,
                             "a constant's value must be a number or an expression of earlier constants",
                         )
-                        .entity(label.clone())
-                        .at(text.clone(), None)),
+                        .entity(label.clone())),
                     });
                 match folded {
                     Ok(v) => v,
@@ -1291,15 +1284,12 @@ fn lower_intermediates(lw: &mut Lowering, raw: &RawModel, s: &Setting) {
     // ---- intermediates (in declaration order; may reference earlier ones) -------------------
     for it in &raw.intermediates {
         let label = format!("intermediate {}", it.name);
-        match parse_expression(&it.expr) {
-            Ok((ast, root)) => match resolve(&ast, root, syms, b, &it.expr, &label, dynamic) {
-                Ok(e) => {
-                    b.intermediate(&it.name, e);
-                    define(syms, diags, &it.name, Sym::Inter(e), "intermediate");
-                }
-                Err(d) => diags.push(d),
-            },
-            Err(d) => diags.push(d.entity(label)),
+        match resolve_ops(&it.expr.ops, it.expr.root, syms, b, &label, dynamic, false) {
+            Ok(e) => {
+                b.intermediate(&it.name, e);
+                define(syms, diags, &it.name, Sym::Inter(e), "intermediate");
+            }
+            Err(d) => diags.push(d),
         }
     }
 }
@@ -1309,23 +1299,26 @@ fn lower_equations(lw: &mut Lowering, raw: &RawModel, s: &Setting) {
     let Lowering { b, syms, diags } = lw;
     let Setting { dynamic, .. } = *s;
     // ---- equations ----------------------------------------------------------------------------
-    for (k, src) in raw.equations.iter().enumerate() {
+    for (k, eq) in raw.equations.iter().enumerate() {
         let label = format!("equation {}", k + 1);
-        let pe = match parse_equation(src) {
-            Ok(pe) => pe,
-            Err(d) => {
-                diags.push(d.entity(label));
-                continue;
-            }
+        let Some(rel) = eq.rel else {
+            diags.push(
+                Diagnostic::new(
+                    ErrorKind::ParseError,
+                    "equation has no relational operator (=, <, <=, >, >=)",
+                )
+                .entity(label),
+            );
+            continue;
         };
-        let lhs = resolve(&pe.ast, pe.lhs, syms, b, src, &label, dynamic);
-        let rhs = resolve(&pe.ast, pe.rhs, syms, b, src, &label, dynamic);
+        let lhs = resolve_ops(&eq.ops, eq.lhs, syms, b, &label, dynamic, true);
+        let rhs = resolve_ops(&eq.ops, eq.rhs, syms, b, &label, dynamic, true);
         match (lhs, rhs) {
             (Ok(l), Ok(r)) => {
-                let o = origin(label.clone(), Some(src));
+                let o = origin(label.clone(), None);
                 // Strict inequalities are treated as non-strict (assumption A-1, ADR-0008).
-                let upper = matches!(pe.rel, Rel::Le | Rel::Lt);
-                if pe.rel != Rel::Eq && ELASTIC_IMODES.contains(&s.imode) {
+                let upper = matches!(rel, Rel::Le | Rel::Lt);
+                if rel != Rel::Eq && ELASTIC_IMODES.contains(&s.imode) {
                     if let Some((prod, up)) = product_row(b.model(), l, r, upper) {
                         let w = b.elastic_product(format!("{label}.elastic"), prod, up, o);
                         if s.arrays {
@@ -1334,7 +1327,7 @@ fn lower_equations(lw: &mut Lowering, raw: &RawModel, s: &Setting) {
                         continue;
                     }
                 }
-                match pe.rel {
+                match rel {
                     Rel::Eq => b.equal(l, r, o),
                     Rel::Le | Rel::Lt => b.less_equal(l, r, o),
                     Rel::Ge | Rel::Gt => b.greater_equal(l, r, o),
@@ -1836,20 +1829,17 @@ fn lower_objectives(lw: &mut Lowering, raw: &RawModel, s: &Setting) {
     let Lowering { b, syms, diags } = lw;
     let Setting { dynamic, .. } = *s;
     // ---- objectives -----------------------------------------------------------------------------
-    for (k, src) in raw.objectives.iter().enumerate() {
+    for (k, obj) in raw.objectives.iter().enumerate() {
         let label = format!("objective {}", k + 1);
-        match parse_objective(src) {
-            Ok((sense, ast, root, _)) => match resolve(&ast, root, syms, b, src, &label, dynamic) {
-                Ok(e) => {
-                    let s = match sense {
-                        ObjSense::Minimize => Sense::Minimize,
-                        ObjSense::Maximize => Sense::Maximize,
-                    };
-                    b.objective(e, s, origin(label, Some(src)));
-                }
-                Err(d) => diags.push(d),
-            },
-            Err(d) => diags.push(d.entity(label)),
+        match resolve_ops(&obj.ops, obj.root, syms, b, &label, dynamic, false) {
+            Ok(e) => {
+                let sense = match obj.sense {
+                    ObjSense::Minimize => Sense::Minimize,
+                    ObjSense::Maximize => Sense::Maximize,
+                };
+                b.objective(e, sense, origin(label, None));
+            }
+            Err(d) => diags.push(d),
         }
     }
 }
@@ -3913,56 +3903,80 @@ fn entity_scalar_raw(e: &RawEntity, imode: i64, diags: &mut Vec<Diagnostic>) -> 
             }
             a.first().copied().unwrap_or(0.0)
         }
-        RawValue::Symbolic(s) => {
+        RawValue::Symbolic(_) => {
             diags.push(
                 unsupported(
                     "symbolic (expression) initial values are not supported",
                     "entity.symbolic_value",
                 )
-                .entity(what)
-                .at(s.clone(), None),
+                .entity(what),
             );
             0.0
         }
     }
 }
 
-/// Resolve an AST sub-tree into IR expressions (iterative; AST children precede parents).
-fn resolve(
-    ast: &Ast,
+/// Resolve a flat, topologically ordered [`RawOp`] slice directly into IR expressions
+/// (iterative; no string parsing).
+fn resolve_ops(
+    ops: &[RawOp],
     root: usize,
     syms: &HashMap<String, Sym>,
     b: &mut ModelBuilder,
-    src: &str,
     label: &str,
     dynamic: bool,
+    in_equation: bool,
 ) -> Result<ExprId, Diagnostic> {
-    let mut ids: Vec<Option<ExprId>> = vec![None; root + 1];
-    // Only nodes reachable from root (both sides of an equation share one arena).
+    if root >= ops.len() {
+        return Err(Diagnostic::new(
+            ErrorKind::InvalidModel,
+            format!(
+                "expression AST root {root} is out of bounds for {} operation(s)",
+                ops.len()
+            ),
+        )
+        .entity(label));
+    }
     let mut need = vec![false; root + 1];
     need[root] = true;
     for i in (0..=root).rev() {
         if !need[i] {
             continue;
         }
-        match ast.nodes[i].kind {
-            AstKind::Neg(a) | AstKind::Call(_, a) => need[a] = true,
-            AstKind::Binary(_, a, c) => {
-                need[a] = true;
-                need[c] = true;
+        let check_child = |c: usize| {
+            if c >= i {
+                Err(Diagnostic::new(
+                    ErrorKind::InvalidModel,
+                    format!("expression AST is not topologically ordered: op {i} references {c}"),
+                )
+                .entity(label))
+            } else {
+                Ok(())
             }
-            _ => {}
+        };
+        match &ops[i] {
+            RawOp::Neg(a) | RawOp::Call(_, a) => {
+                check_child(*a)?;
+                need[*a] = true;
+            }
+            RawOp::Binary(_, a, c) | RawOp::Rel(_, a, c) => {
+                check_child(*a)?;
+                check_child(*c)?;
+                need[*a] = true;
+                need[*c] = true;
+            }
+            RawOp::Num(_) | RawOp::Name(_) | RawOp::Deriv(_) => {}
         }
     }
+    let mut ids: Vec<Option<ExprId>> = vec![None; root + 1];
     let get = |ids: &Vec<Option<ExprId>>, k: usize| ids[k].expect("child resolved before parent");
     for i in 0..=root {
         if !need[i] {
             continue;
         }
-        let n = &ast.nodes[i];
-        let e = match &n.kind {
-            AstKind::Num(v) => b.num(*v),
-            AstKind::Name(name) => match syms.get(name) {
+        let e = match &ops[i] {
+            RawOp::Num(v) => b.num(*v),
+            RawOp::Name(name) => match syms.get(name) {
                 Some(Sym::Const(v)) => b.num(*v),
                 Some(Sym::Var(v)) => b.var(*v),
                 Some(Sym::Param(p)) => b.param(*p),
@@ -3972,40 +3986,44 @@ fn resolve(
                         ErrorKind::UnknownName,
                         format!("unknown name '{name}'"),
                     )
-                    .entity(label)
-                    .at(src, Some(n.span)))
+                    .entity(label))
                 }
             },
-            AstKind::Deriv(name) => {
-                match syms.get(name) {
-                    Some(Sym::Var(v)) if dynamic => {
-                        ids[i] = Some(b.deriv(*v));
-                        continue;
-                    }
-                    // Steady state (IMODE 1-3): APMonitor sets every time derivative to zero
-                    // (A-48), so a differential equation becomes its steady-state balance.
-                    Some(Sym::Var(_)) => b.num(0.0),
-                    _ => {
-                        return Err(Diagnostic::new(
-                            ErrorKind::UnknownName,
-                            format!("'${name}' does not refer to a variable"),
-                        )
-                        .entity(label)
-                        .at(src, Some(n.span)))
-                    }
+            RawOp::Deriv(name) => match syms.get(name) {
+                Some(Sym::Var(v)) if dynamic => {
+                    ids[i] = Some(b.deriv(*v));
+                    continue;
                 }
+                // Steady state (IMODE 1-3): APMonitor sets every time derivative to zero (A-48).
+                Some(Sym::Var(_)) => b.num(0.0),
+                _ => {
+                    return Err(Diagnostic::new(
+                        ErrorKind::UnknownName,
+                        format!("'${name}' does not refer to a variable"),
+                    )
+                    .entity(label))
+                }
+            },
+            RawOp::Neg(a) => b.neg(get(&ids, *a)),
+            RawOp::Binary(op, a, c) => b.binary(*op, get(&ids, *a), get(&ids, *c)),
+            RawOp::Call(name, a) => {
+                let f = Func::from_name(name).ok_or_else(|| {
+                    Diagnostic::new(
+                        ErrorKind::UnsupportedFeature,
+                        format!("unknown or unsupported function '{name}'"),
+                    )
+                    .entity(label)
+                    .feature("fn.unknown")
+                })?;
+                b.call(f, get(&ids, *a))
             }
-            AstKind::Neg(a) => {
-                let x = get(&ids, *a);
-                b.neg(x)
-            }
-            AstKind::Binary(op, a, c) => {
-                let (x, y) = (get(&ids, *a), get(&ids, *c));
-                b.binary(*op, x, y)
-            }
-            AstKind::Call(f, a) => {
-                let x = get(&ids, *a);
-                b.call(*f, x)
+            RawOp::Rel(..) => {
+                let msg = if in_equation {
+                    "more than one relational operator in equation"
+                } else {
+                    "unexpected relational operator in expression"
+                };
+                return Err(Diagnostic::new(ErrorKind::ParseError, msg).entity(label));
             }
         };
         ids[i] = Some(e);
@@ -4016,9 +4034,104 @@ fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::raw::{RawChange, RawConst, RawIntermediate};
+    use crate::raw::{RawChange, RawConst, RawEquation, RawExpr, RawIntermediate, RawObjective};
+    use gekko_rs_core::expr::BinaryOp;
     use gekko_rs_core::CompiledModel;
     use std::collections::BTreeMap;
+
+    #[derive(Clone)]
+    enum TExpr {
+        Num(f64),
+        Name(&'static str),
+        Deriv(&'static str),
+        Neg(Box<TExpr>),
+        Bin(BinaryOp, Box<TExpr>, Box<TExpr>),
+        Call(&'static str, Box<TExpr>),
+        Rel(Rel, Box<TExpr>, Box<TExpr>),
+    }
+
+    fn t_emit(e: &TExpr, ops: &mut Vec<RawOp>) -> usize {
+        let op = match e {
+            TExpr::Num(v) => RawOp::Num(*v),
+            TExpr::Name(s) => RawOp::Name((*s).into()),
+            TExpr::Deriv(s) => RawOp::Deriv((*s).into()),
+            TExpr::Neg(a) => {
+                let i = t_emit(a, ops);
+                RawOp::Neg(i)
+            }
+            TExpr::Bin(b, a, c) => {
+                let i = t_emit(a, ops);
+                let j = t_emit(c, ops);
+                RawOp::Binary(*b, i, j)
+            }
+            TExpr::Call(f, a) => {
+                let i = t_emit(a, ops);
+                RawOp::Call((*f).into(), i)
+            }
+            TExpr::Rel(r, a, c) => {
+                let i = t_emit(a, ops);
+                let j = t_emit(c, ops);
+                RawOp::Rel(*r, i, j)
+            }
+        };
+        ops.push(op);
+        ops.len() - 1
+    }
+
+    fn tn(v: f64) -> TExpr {
+        TExpr::Num(v)
+    }
+    fn tid(s: &'static str) -> TExpr {
+        TExpr::Name(s)
+    }
+    fn tdt(s: &'static str) -> TExpr {
+        TExpr::Deriv(s)
+    }
+    fn tneg(a: TExpr) -> TExpr {
+        TExpr::Neg(Box::new(a))
+    }
+    fn tadd(a: TExpr, b: TExpr) -> TExpr {
+        TExpr::Bin(BinaryOp::Add, Box::new(a), Box::new(b))
+    }
+    fn tsub(a: TExpr, b: TExpr) -> TExpr {
+        TExpr::Bin(BinaryOp::Sub, Box::new(a), Box::new(b))
+    }
+    fn tmul(a: TExpr, b: TExpr) -> TExpr {
+        TExpr::Bin(BinaryOp::Mul, Box::new(a), Box::new(b))
+    }
+    fn tdiv(a: TExpr, b: TExpr) -> TExpr {
+        TExpr::Bin(BinaryOp::Div, Box::new(a), Box::new(b))
+    }
+    fn tpow(a: TExpr, b: TExpr) -> TExpr {
+        TExpr::Bin(BinaryOp::Pow, Box::new(a), Box::new(b))
+    }
+    fn tcall(f: &'static str, a: TExpr) -> TExpr {
+        TExpr::Call(f, Box::new(a))
+    }
+    fn trel(r: Rel, a: TExpr, b: TExpr) -> TExpr {
+        TExpr::Rel(r, Box::new(a), Box::new(b))
+    }
+    fn texpr(e: TExpr) -> RawExpr {
+        let mut ops = Vec::new();
+        let root = t_emit(&e, &mut ops);
+        RawExpr { ops, root }
+    }
+    fn teq(l: TExpr, rel: Rel, r: TExpr) -> RawEquation {
+        let mut ops = Vec::new();
+        let lhs = t_emit(&l, &mut ops);
+        let rhs = t_emit(&r, &mut ops);
+        RawEquation {
+            ops,
+            lhs,
+            rel: Some(rel),
+            rhs,
+        }
+    }
+    fn tobj(sense: ObjSense, e: TExpr) -> RawObjective {
+        let mut ops = Vec::new();
+        let root = t_emit(&e, &mut ops);
+        RawObjective { sense, ops, root }
+    }
 
     fn var(name: &str, v: f64) -> RawEntity {
         RawEntity {
@@ -4044,12 +4157,16 @@ mod tests {
     fn acceptance_model() {
         let mut r = base();
         r.variables = vec![var("v1", 2.0), var("v2", 3.0)];
-        r.equations = vec!["(((v1)^(2))+v2)=7".into()];
+        r.equations = vec![teq(add_pow_v1_v2(), Rel::Eq, tn(7.0))];
         let m = lower(&r, LowerPurpose::Evaluate).unwrap();
         let c = CompiledModel::new(m).unwrap();
         let x = c.model().initial_point().unwrap();
         let res = c.evaluate_constraints(&x, &[]).unwrap();
         assert!(res[0].abs() < 1e-10);
+    }
+
+    fn add_pow_v1_v2() -> TExpr {
+        tadd(tpow(tid("v1"), tn(2.0)), tid("v2"))
     }
 
     #[test]
@@ -4064,22 +4181,25 @@ mod tests {
             RawConst {
                 name: "k2".into(),
                 value: f64::NAN,
-                expr: Some("((k)/(2))".into()),
+                expr: Some(texpr(tdiv(tid("k"), tn(2.0)))),
             },
         ];
         r.variables = vec![var("x", 3.0)];
         r.intermediates = vec![
             RawIntermediate {
                 name: "i0".into(),
-                expr: "((k)*(x))".into(),
+                expr: texpr(tmul(tid("k"), tid("x"))),
             },
             RawIntermediate {
                 name: "i1".into(),
-                expr: "(i0+1)".into(),
+                expr: texpr(tadd(tid("i0"), tn(1.0))),
             },
         ];
-        r.equations = vec!["i1<=10".into()];
-        r.objectives = vec!["minimize i1".into(), "maximize (-i0)".into()];
+        r.equations = vec![teq(tid("i1"), Rel::Le, tn(10.0))];
+        r.objectives = vec![
+            tobj(ObjSense::Minimize, tid("i1")),
+            tobj(ObjSense::Maximize, tneg(tid("i0"))),
+        ];
         let c = CompiledModel::new(lower(&r, LowerPurpose::Evaluate).unwrap()).unwrap();
         assert_eq!(
             c.evaluate_constraints(&[3.0], &[]).unwrap(),
@@ -4097,17 +4217,20 @@ mod tests {
     #[test]
     fn symbolic_constants_fold() {
         let mut r = base();
-        let k = |name: &str, value: f64, expr: Option<&str>| RawConst {
+        let k = |name: &str, value: f64, expr: Option<RawExpr>| RawConst {
             name: name.into(),
             value,
-            expr: expr.map(Into::into),
+            expr,
         };
-        r.constants = vec![k("c0", 0.03, None), k("c1", f64::NAN, Some("((c0)/(2))"))];
+        r.constants = vec![
+            k("c0", 0.03, None),
+            k("c1", f64::NAN, Some(texpr(tdiv(tid("c0"), tn(2.0))))),
+        ];
         r.variables = vec![var("x", 0.0)];
-        r.equations = vec!["x=c1".into()];
+        r.equations = vec![teq(tid("x"), Rel::Eq, tid("c1"))];
         let c = CompiledModel::new(lower(&r, LowerPurpose::Evaluate).unwrap()).unwrap();
         assert_eq!(c.evaluate_constraints(&[0.0], &[]).unwrap(), vec![-0.015]);
-        r.constants[1].expr = Some("((x)/(2))".into());
+        r.constants[1].expr = Some(texpr(tdiv(tid("x"), tn(2.0))));
         let e = lower(&r, LowerPurpose::Evaluate).unwrap_err();
         assert!(e
             .diagnostics
@@ -4120,7 +4243,14 @@ mod tests {
         // A-48: in IMODE 1-3 APMonitor sets every time derivative to zero.
         let mut r = base();
         r.variables = vec![var("x", 0.3), var("y", 0.0)];
-        r.equations = vec!["((0.5)*($x))=((-x)+2)".into(), "$y=x-((2)*(y))".into()];
+        r.equations = vec![
+            teq(
+                tmul(tn(0.5), tdt("x")),
+                Rel::Eq,
+                tadd(tneg(tid("x")), tn(2.0)),
+            ),
+            teq(tdt("y"), Rel::Eq, tsub(tid("x"), tmul(tn(2.0), tid("y")))),
+        ];
         let c = CompiledModel::new(lower(&r, LowerPurpose::Evaluate).unwrap()).unwrap();
         // Residuals are lhs - rhs with $x = $y = 0.
         assert_eq!(
@@ -4132,7 +4262,7 @@ mod tests {
             vec![-1.0, -1.0]
         );
         // A derivative of something that is not a variable is still an error.
-        r.equations = vec!["$q=1".into()];
+        r.equations = vec![teq(tdt("q"), Rel::Eq, tn(1.0))];
         let e = lower(&r, LowerPurpose::Evaluate).unwrap_err();
         assert!(e
             .diagnostics
@@ -4145,7 +4275,16 @@ mod tests {
         let mut r = base();
         r.remote = true;
         r.variables = vec![var("x", 1.0), var("x", 2.0)];
-        r.equations = vec!["y=1".into(), "(x+".into(), "$x=1".into()];
+        r.equations = vec![
+            teq(tid("y"), Rel::Eq, tn(1.0)),
+            RawEquation {
+                ops: vec![RawOp::Name("x".into())],
+                lhs: 0,
+                rel: None,
+                rhs: 0,
+            },
+            teq(tdt("x"), Rel::Eq, tn(1.0)),
+        ];
         r.objects = vec!["mixer_1 = mixer".into()];
         // Attribute connections of an unsupported object are covered by the object's own
         // diagnostic (test_mixer.py in the corpus).
@@ -4342,7 +4481,10 @@ mod tests {
         r.time = Some(vec![0.0, 0.5, 1.0]);
         r.global_options.insert("NODES".into(), OptionValue::Int(3));
         r.variables = vec![var("x", 1.0), var("y", 1.0)];
-        r.equations = vec!["$x=-x".into(), "y=x".into()];
+        r.equations = vec![
+            teq(tdt("x"), Rel::Eq, tneg(tid("x"))),
+            teq(tid("y"), Rel::Eq, tid("x")),
+        ];
         r.connections = vec!["p(2).n(2).x = p(2).n(3).y".into()];
         for mode in [7, 8, 9] {
             r.global_options
@@ -4386,13 +4528,13 @@ mod tests {
         u.options.insert("MEAS".into(), OptionValue::Float(2.9));
         r.parameters = vec![u];
         r.variables = vec![var("y", 0.0)];
-        r.equations = vec!["$y=u-y".into()];
+        r.equations = vec![teq(tdt("y"), Rel::Eq, tsub(tid("u"), tid("y")))];
         let m = lower(&r, LowerPurpose::Solve).unwrap();
         let p = m.parameters.iter().next().unwrap();
         assert_eq!(p.1.values, Values::Trajectory(vec![2.9, 2.9]));
         r.global_options.insert("IMODE".into(), OptionValue::Int(3));
         r.time = None;
-        r.equations = vec!["y=u-y".into()];
+        r.equations = vec![teq(tid("y"), Rel::Eq, tsub(tid("u"), tid("y")))];
         let e = lower(&r, LowerPurpose::Solve).unwrap_err();
         let d = &e.diagnostics[0];
         assert_eq!(d.feature.as_deref(), Some("mv.meas"));
@@ -4503,7 +4645,7 @@ mod tests {
             RawValue::Array(vec![1.0, 2.0, 3.0])
         );
         // a symbolic value is returned as it was
-        e.value = RawValue::Symbolic("x".into());
+        e.value = RawValue::Symbolic(texpr(tid("x")));
         assert_eq!(with_overrides(&e, &[(0, 9.0)], true, 3), e);
     }
 
@@ -4731,7 +4873,7 @@ mod tests {
             name: "k".into(),
             value: f64::NAN,
             // 1/0 is not folded (a non-finite result stays an expression node)
-            expr: Some("((1)/(0))".into()),
+            expr: Some(texpr(tdiv(tn(1.0), tn(0.0)))),
         }];
         let e = lowered_err(&r);
         assert!(has_entity(
@@ -4783,7 +4925,7 @@ mod tests {
         p.options.insert("STATUS".into(), OptionValue::Int(1));
         r.parameters = vec![p];
         r.variables = vec![var("y", 0.0)];
-        r.equations = vec!["y=p".into()];
+        r.equations = vec![teq(tid("y"), Rel::Eq, tid("p"))];
         let m = lower(&r, LowerPurpose::Solve).unwrap();
         assert_eq!(m.integers.len(), 1);
         let PinTarget::Variable(id) = m.integers[0] else {
@@ -4970,20 +5112,20 @@ mod tests {
         r.variables = vec![var("x", 1.0)];
         r.intermediates = vec![RawIntermediate {
             name: "i0".into(),
-            expr: "((zz)+1)".into(),
+            expr: texpr(tadd(tid("zz"), tn(1.0))),
         }];
         let e = lowered_err(&r);
         assert!(has(&e, ErrorKind::UnknownName, None, "unknown name 'zz'"));
-        r.intermediates[0].expr = "(x+".into();
+        r.intermediates[0].expr = texpr(trel(Rel::Eq, tid("x"), tn(1.0)));
         let e = lowered_err(&r);
         assert!(has_entity(&e, ErrorKind::ParseError, "intermediate i0", ""));
         r.intermediates.clear();
-        r.objectives = vec!["minimize zz".into()];
+        r.objectives = vec![tobj(ObjSense::Minimize, tid("zz"))];
         assert!(lowered_err(&r)
             .diagnostics
             .iter()
             .any(|d| d.kind == ErrorKind::UnknownName));
-        r.objectives = vec!["minimize (x+".into()];
+        r.objectives = vec![tobj(ObjSense::Minimize, trel(Rel::Eq, tid("x"), tn(1.0)))];
         assert!(has_entity(
             &lowered_err(&r),
             ErrorKind::ParseError,
@@ -5154,7 +5296,7 @@ mod tests {
         }];
         r.intermediates = vec![RawIntermediate {
             name: "i0".into(),
-            expr: "((x)*(2))".into(),
+            expr: texpr(tmul(tid("x"), tn(2.0))),
         }];
         r
     }
@@ -5252,7 +5394,7 @@ mod tests {
         r.natural_cspline = true;
         r.intermediates = vec![RawIntermediate {
             name: "i0".into(),
-            expr: "((px)*(2))".into(),
+            expr: texpr(tmul(tid("px"), tn(2.0))),
         }];
         let res = table_residual(&r, &[1.0, 4.0]);
         assert!(res[0].abs() < 1e-10, "{res:?}");
@@ -5379,7 +5521,7 @@ mod tests {
         );
         r.intermediates = vec![RawIntermediate {
             name: "i0".into(),
-            expr: "((px)*(2))".into(),
+            expr: texpr(tmul(tid("px"), tn(2.0))),
         }];
         let m = lower(&r, LowerPurpose::Solve).unwrap();
         assert!(m.tables.is_empty());
@@ -5998,7 +6140,7 @@ mod tests {
         r.variables[0].value = RawValue::Scalar(2.0);
         r.intermediates = vec![RawIntermediate {
             name: "i0".into(),
-            expr: "((b)*(3))".into(),
+            expr: texpr(tmul(tid("b"), tn(3.0))),
         }];
         let m = lower(&r, LowerPurpose::Solve).unwrap();
         let (_, y) = m.variables.iter().find(|(_, v)| v.name == "y").unwrap();
@@ -6078,21 +6220,18 @@ mod tests {
 
     /// Lower IMODE 6 with equation `eq` over Var `x`, Var `y` (after `tweak`) and return
     /// `(number of elastic slots, bounds of the last constraint)`.
-    fn elastic(eq: &str, tweak: impl FnOnce(&mut RawModel)) -> (usize, (f64, f64)) {
+    fn elastic(eq: RawEquation, tweak: impl FnOnce(&mut RawModel)) -> (usize, (f64, f64)) {
         let mut r = dynamic(6);
         r.variables = vec![var("x", 1.0), var("y", 1.0)];
-        r.equations = vec![eq.into()];
+        r.equations = vec![eq];
         tweak(&mut r);
-        let m =
-            lower(&r, LowerPurpose::Solve).unwrap_or_else(|e| panic!("{eq}: {:?}", e.diagnostics));
+        let m = lower(&r, LowerPurpose::Solve).unwrap_or_else(|e| panic!("{:?}", e.diagnostics));
         let n = m.complementarity.iter().filter(|c| c.elastic).count();
         if n > 0 {
-            assert!(
-                m.variables
-                    .iter()
-                    .any(|(_, v)| v.name == "equation 1.elastic"),
-                "{eq}"
-            );
+            assert!(m
+                .variables
+                .iter()
+                .any(|(_, v)| v.name == "equation 1.elastic"));
         }
         let c = m.constraints.as_slice().last().unwrap();
         (n, (c.lower, c.upper))
@@ -6102,30 +6241,60 @@ mod tests {
     fn product_inequalities_get_an_elastic_slot_when_both_factors_move() {
         let inf = f64::INFINITY;
         // x*y <= 0: product bounded above, prod - w <= 0
-        assert_eq!(elastic("((x)*(y))<=0", |_| {}), (1, (-inf, 0.0)));
+        assert_eq!(
+            elastic(teq(tmul(tid("x"), tid("y")), Rel::Le, tn(0.0)), |_| {}),
+            (1, (-inf, 0.0))
+        );
         // 0 <= x*y: the product is bounded below, prod + w >= 0
-        assert_eq!(elastic("(0)<=((x)*(y))", |_| {}), (1, (0.0, inf)));
+        assert_eq!(
+            elastic(teq(tn(0.0), Rel::Le, tmul(tid("x"), tid("y"))), |_| {}),
+            (1, (0.0, inf))
+        );
         // -(x*y) <= 0 is x*y >= 0
-        assert_eq!(elastic("(-((x)*(y)))<=0", |_| {}), (1, (0.0, inf)));
+        assert_eq!(
+            elastic(
+                teq(tneg(tmul(tid("x"), tid("y"))), Rel::Le, tn(0.0)),
+                |_| {}
+            ),
+            (1, (0.0, inf))
+        );
         // a product with a constant factor inside
-        assert_eq!(elastic("(((2)*(x))*(y))<=0", |_| {}), (1, (-inf, 0.0)));
+        assert_eq!(
+            elastic(
+                teq(tmul(tmul(tn(2.0), tid("x")), tid("y")), Rel::Le, tn(0.0)),
+                |_| {}
+            ),
+            (1, (-inf, 0.0))
+        );
         // zero side that is not a product: an ordinary inequality
-        assert_eq!(elastic("x<=0", |_| {}), (0, (-inf, 0.0)));
+        assert_eq!(
+            elastic(teq(tid("x"), Rel::Le, tn(0.0)), |_| {}),
+            (0, (-inf, 0.0))
+        );
         // neither side zero
-        assert_eq!(elastic("((x)*(y))<=1", |_| {}).0, 0);
+        assert_eq!(
+            elastic(teq(tmul(tid("x"), tid("y")), Rel::Le, tn(1.0)), |_| {}).0,
+            0
+        );
         // an integer factor: no elastic form
         assert_eq!(
-            elastic("((x)*(y))<=0", |r| r.variables[0].integer = true).0,
+            elastic(teq(tmul(tid("x"), tid("y")), Rel::Le, tn(0.0)), |r| {
+                r.variables[0].integer = true
+            })
+            .0,
             0
         );
         // an equation is never elastic
-        assert_eq!(elastic("((x)*(y))=0", |_| {}).0, 0);
+        assert_eq!(
+            elastic(teq(tmul(tid("x"), tid("y")), Rel::Eq, tn(0.0)), |_| {}).0,
+            0
+        );
     }
 
     #[test]
     fn product_inequalities_with_parameters_depend_on_who_moves_them() {
         let mk = |class: EntityClass, status: bool, integer: bool| {
-            elastic("((u)*(x))<=0", move |r| {
+            elastic(teq(tmul(tid("u"), tid("x")), Rel::Le, tn(0.0)), move |r| {
                 let mut u = set_class(var("u", 1.0), class);
                 u.integer = integer;
                 if status {
@@ -6146,7 +6315,7 @@ mod tests {
     fn product_inequalities_stay_plain_outside_the_elastic_modes() {
         let mut r = dynamic(4);
         r.variables = vec![var("x", 1.0), var("y", 1.0)];
-        r.equations = vec!["((x)*(y))<=0".into()];
+        r.equations = vec![teq(tmul(tid("x"), tid("y")), Rel::Le, tn(0.0))];
         let m = lower(&r, LowerPurpose::Solve).unwrap();
         assert!(m.complementarity.is_empty());
         assert_eq!(m.constraints.len(), 1);
@@ -6205,7 +6374,7 @@ mod tests {
         let mk = |nodes: OptionValue| {
             let mut r = dynamic(4);
             r.variables = vec![var("x", 1.0)];
-            r.equations = vec!["$x=-x".into()];
+            r.equations = vec![teq(tdt("x"), Rel::Eq, tneg(tid("x")))];
             r.global_options.insert("NODES".into(), nodes);
             lower_dynamic_parts(&r, LowerPurpose::Solve)
         };
@@ -6656,7 +6825,7 @@ mod tests {
     fn symbolic_initial_values_are_rejected() {
         let mut r = base();
         let mut x = var("x", 0.0);
-        x.value = RawValue::Symbolic("((x)+1)".into());
+        x.value = RawValue::Symbolic(texpr(tadd(tid("x"), tn(1.0))));
         r.variables = vec![x];
         let e = lowered_err(&r);
         assert!(has_entity(
@@ -6893,7 +7062,10 @@ mod tests {
     fn greater_equal_equation_is_bounded_below_and_functions_resolve() {
         let mut r = base();
         r.variables = vec![var("x", 0.5)];
-        r.equations = vec!["x>=0.25".into(), "sin(x)=0".into()];
+        r.equations = vec![
+            teq(tid("x"), Rel::Ge, tn(0.25)),
+            teq(tcall("sin", tid("x")), Rel::Eq, tn(0.0)),
+        ];
         let m = lower_model(&r);
         let c = &m.constraints.as_slice()[0];
         assert_eq!((c.lower, c.upper), (0.0, f64::INFINITY));
@@ -7051,7 +7223,7 @@ mod tests {
         let mut r = base();
         r.variables = vec![var("x", 0.0)];
         assert!(check(&r, LowerPurpose::Solve).is_empty());
-        r.equations = vec!["y=1".into()];
+        r.equations = vec![teq(tid("y"), Rel::Eq, tn(1.0))];
         let d = check(&r, LowerPurpose::Solve);
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].kind, ErrorKind::UnknownName);
@@ -7545,5 +7717,184 @@ mod tests {
             .insert("SOLVER_EXTENSION".into(), OptionValue::Str("RUST".into()));
         r.variables = vec![var("x", 1.0)];
         assert!(lower(&r, LowerPurpose::Evaluate).is_ok());
+    }
+
+    #[test]
+    fn direct_ast_lowering_matches_math_without_parsing() {
+        let mut r = base();
+        r.constants = vec![
+            RawConst {
+                name: "k0".into(),
+                value: 4.0,
+                expr: None,
+            },
+            RawConst {
+                name: "k1".into(),
+                value: f64::NAN,
+                expr: Some(RawExpr {
+                    ops: vec![
+                        RawOp::Name("k0".into()),
+                        RawOp::Num(2.0),
+                        RawOp::Binary(BinaryOp::Div, 0, 1),
+                    ],
+                    root: 2,
+                }),
+            },
+        ];
+        r.variables = vec![var("v1", 2.0), var("v2", 3.0)];
+        r.intermediates = vec![RawIntermediate {
+            name: "i0".into(),
+            expr: RawExpr {
+                ops: vec![
+                    RawOp::Name("v1".into()),
+                    RawOp::Name("k1".into()),
+                    RawOp::Binary(BinaryOp::Pow, 0, 1),
+                ],
+                root: 2,
+            },
+        }];
+        // i0 + v2 = 7  =>  2^2 + 3 - 7 = 0
+        r.equations = vec![RawEquation {
+            ops: vec![
+                RawOp::Name("i0".into()),
+                RawOp::Name("v2".into()),
+                RawOp::Binary(BinaryOp::Add, 0, 1),
+                RawOp::Num(7.0),
+            ],
+            lhs: 2,
+            rel: Some(Rel::Eq),
+            rhs: 3,
+        }];
+        // minimize sin(v1) + (-v2)
+        r.objectives = vec![RawObjective {
+            sense: ObjSense::Minimize,
+            ops: vec![
+                RawOp::Name("v1".into()),
+                RawOp::Call("sin".into(), 0),
+                RawOp::Name("v2".into()),
+                RawOp::Neg(2),
+                RawOp::Binary(BinaryOp::Add, 1, 3),
+            ],
+            root: 4,
+        }];
+
+        let m = lower(&r, LowerPurpose::Evaluate).unwrap();
+        let c = CompiledModel::new(m).unwrap();
+        let x = c.model().initial_point().unwrap();
+        let p = c.model().parameter_point().unwrap();
+        let con = c.evaluate_constraints(&x, &p).unwrap();
+        assert!((con[0] - 0.0).abs() < 1e-12);
+        let obj = c.evaluate_objective(&x, &p).unwrap();
+        assert!((obj - (2.0_f64.sin() - 3.0)).abs() < 1e-12);
+        let inter = c.evaluate_intermediates(&x, &p).unwrap();
+        assert!((inter[0] - 4.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn direct_ast_reports_diagnostics_cleanly() {
+        // Missing relational operator in equation
+        let mut r = base();
+        r.variables = vec![var("x", 1.0)];
+        r.equations = vec![RawEquation {
+            ops: vec![RawOp::Name("x".into())],
+            lhs: 0,
+            rel: None,
+            rhs: 0,
+        }];
+        let e = lowered_err(&r);
+        assert!(has_entity(
+            &e,
+            ErrorKind::ParseError,
+            "equation 1",
+            "no relational operator"
+        ));
+
+        // Nested relational operator in equation
+        let mut r = base();
+        r.variables = vec![var("x", 1.0), var("y", 2.0)];
+        r.equations = vec![RawEquation {
+            ops: vec![
+                RawOp::Name("x".into()),
+                RawOp::Name("y".into()),
+                RawOp::Rel(Rel::Lt, 0, 1),
+                RawOp::Num(3.0),
+            ],
+            lhs: 2,
+            rel: Some(Rel::Lt),
+            rhs: 3,
+        }];
+        let e = lowered_err(&r);
+        assert!(has_entity(
+            &e,
+            ErrorKind::ParseError,
+            "equation 1",
+            "more than one relational operator"
+        ));
+
+        // Unknown function in objective
+        let mut r = base();
+        r.variables = vec![var("x", 1.0)];
+        r.objectives = vec![RawObjective {
+            sense: ObjSense::Minimize,
+            ops: vec![RawOp::Name("x".into()), RawOp::Call("bogus".into(), 0)],
+            root: 1,
+        }];
+        let e = lowered_err(&r);
+        assert!(has_entity(
+            &e,
+            ErrorKind::UnsupportedFeature,
+            "objective 1",
+            "unknown or unsupported function 'bogus'"
+        ));
+
+        // Non-topological AST index must return InvalidModel, never panic
+        let mut r = base();
+        r.variables = vec![var("x", 1.0)];
+        r.intermediates = vec![RawIntermediate {
+            name: "i0".into(),
+            expr: RawExpr {
+                ops: vec![RawOp::Binary(BinaryOp::Add, 0, 0)],
+                root: 0,
+            },
+        }];
+        let e = lowered_err(&r);
+        assert!(has_entity(
+            &e,
+            ErrorKind::InvalidModel,
+            "intermediate i0",
+            "not topologically ordered"
+        ));
+    }
+
+    #[test]
+    fn direct_ast_handles_deep_chain_without_recursion() {
+        let n = 50_000usize;
+        let mut ops = Vec::with_capacity(2 * n + 2);
+        ops.push(RawOp::Name("x".into()));
+        let mut cur = 0usize;
+        for _ in 0..n {
+            let one = ops.len();
+            ops.push(RawOp::Num(1.0));
+            let add = ops.len();
+            ops.push(RawOp::Binary(BinaryOp::Add, cur, one));
+            cur = add;
+        }
+        let rhs = ops.len();
+        ops.push(RawOp::Num(n as f64));
+
+        let mut r = base();
+        r.variables = vec![var("x", 2.5)];
+        r.equations = vec![RawEquation {
+            ops,
+            lhs: cur,
+            rel: Some(Rel::Eq),
+            rhs,
+        }];
+        let m = lower(&r, LowerPurpose::Evaluate).unwrap();
+        let c = CompiledModel::new(m).unwrap();
+        let x = c.model().initial_point().unwrap();
+        let p = c.model().parameter_point().unwrap();
+        let con = c.evaluate_constraints(&x, &p).unwrap();
+        assert!((con[0] - 2.5).abs() < 1e-9);
     }
 }

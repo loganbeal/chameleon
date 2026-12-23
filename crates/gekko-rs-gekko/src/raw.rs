@@ -1,14 +1,103 @@
 //! `RawModel` (`raw-gekko/0`): a faithful, uninterpreted capture of a GEKKO model
-//! (see `docs/architecture/model-schema.md` §1 and ADR-0006).
+//! (see `docs/architecture/model-schema.md` §1, ADR-0006, and ADR-0018).
 //!
-//! Produced by `python/gekko_rust/model_adapter.py`. Serializable with serde for fixtures and bug
-//! reports; the Python binding builds it natively (no JSON in the hot path).
+//! Produced by `python/gekko_rust/model_adapter.py` from AST-enabled `python/gekko`. Expressions,
+//! equations, objectives, intermediates, and symbolic constants are represented directly as flat,
+//! topologically ordered operation lists (no string formatting or parsing in Rust). Serializable
+//! with serde for fixtures and bug reports; the Python binding builds it natively (no JSON in the
+//! hot path).
 
+use gekko_rs_core::expr::BinaryOp;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Schema identifier.
 pub const RAW_SCHEMA_VERSION: &str = "raw-gekko/0";
+
+/// Relational operators for equations and inequalities.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Rel {
+    /// `=` (equality)
+    #[serde(rename = "=")]
+    Eq,
+    /// `<`
+    #[serde(rename = "<")]
+    Lt,
+    /// `<=`
+    #[serde(rename = "<=")]
+    Le,
+    /// `>`
+    #[serde(rename = ">")]
+    Gt,
+    /// `>=`
+    #[serde(rename = ">=")]
+    Ge,
+}
+
+/// Objective sense (`minimize` or `maximize`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ObjSense {
+    /// `minimize`
+    #[serde(rename = "minimize")]
+    Minimize,
+    /// `maximize`
+    #[serde(rename = "maximize")]
+    Maximize,
+}
+
+/// One operation in a flat, topologically ordered expression AST (children strictly precede
+/// parents). Produced directly by `python/gekko` without intermediate string formatting or
+/// parsing.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum RawOp {
+    /// Numeric literal.
+    Num(f64),
+    /// Entity name reference (constant, parameter, variable, or intermediate).
+    Name(String),
+    /// Time derivative `$name`.
+    Deriv(String),
+    /// Unary negation `-ops[a]`.
+    Neg(usize),
+    /// Binary operation `ops[a] op ops[b]`.
+    Binary(BinaryOp, usize, usize),
+    /// Elementary function call `func(ops[a])`.
+    Call(String, usize),
+    /// Nested relational operator (invalid inside an expression; rejected during lowering).
+    Rel(Rel, usize, usize),
+}
+
+/// Flat, topologically ordered expression AST (children precede parents).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RawExpr {
+    /// Operations in topological order.
+    pub ops: Vec<RawOp>,
+    /// Root operation index.
+    pub root: usize,
+}
+
+/// Equation or inequality represented directly as an AST (`lhs REL rhs`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RawEquation {
+    /// Shared operations arena for both sides (children precede parents).
+    pub ops: Vec<RawOp>,
+    /// Left-hand side root index.
+    pub lhs: usize,
+    /// Top-level relational operator (`None` when the expression lacks one; rejected in lowering).
+    pub rel: Option<Rel>,
+    /// Right-hand side root index (unused when `rel` is `None`).
+    pub rhs: usize,
+}
+
+/// Objective represented directly as an AST (`sense expr`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RawObjective {
+    /// Minimize or maximize.
+    pub sense: ObjSense,
+    /// Operations in topological order.
+    pub ops: Vec<RawOp>,
+    /// Root operation index.
+    pub root: usize,
+}
 
 /// GEKKO entity classes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,7 +124,7 @@ pub enum RawValue {
     /// List / ndarray.
     Array(Vec<f64>),
     /// A GEKKO expression used as a value (symbolic initialization).
-    Symbolic(String),
+    Symbolic(RawExpr),
 }
 
 /// `GK_Value.change` state.
@@ -104,10 +193,10 @@ pub struct RawConst {
     pub name: String,
     /// Value (NaN when `expr` is set).
     pub value: f64,
-    /// Symbolic value: GEKKO writes `const.value` as text, which may be an expression of earlier
-    /// constants (`c[1].value = c[0] / 2`). Folded to a number during lowering.
+    /// Symbolic value: GEKKO writes `const.value` as an expression of earlier constants
+    /// (`c[1].value = c[0] / 2`). Folded to a number during lowering.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expr: Option<String>,
+    pub expr: Option<RawExpr>,
 }
 
 /// A named intermediate.
@@ -115,8 +204,8 @@ pub struct RawConst {
 pub struct RawIntermediate {
     /// Name.
     pub name: String,
-    /// Defining expression string.
-    pub expr: String,
+    /// Defining expression (direct AST or raw string).
+    pub expr: RawExpr,
 }
 
 /// Where the model came from.
@@ -147,10 +236,10 @@ pub struct RawModel {
     pub variables: Vec<RawEntity>,
     /// `m._intermediates` + `m._inter_equations`
     pub intermediates: Vec<RawIntermediate>,
-    /// `EquationObj.value` strings
-    pub equations: Vec<String>,
-    /// `m._objectives`
-    pub objectives: Vec<String>,
+    /// Equations (`EquationObj` ASTs or raw strings).
+    pub equations: Vec<RawEquation>,
+    /// Objectives (`ObjectiveObj` ASTs or raw strings).
+    pub objectives: Vec<RawObjective>,
     /// `m._connections`
     pub connections: Vec<String>,
     /// `m._objects`
@@ -216,5 +305,36 @@ mod tests {
         assert_eq!(OptionValue::Bool(false).as_f64(), Some(0.0));
         assert_eq!(OptionValue::Str("1".into()).as_f64(), None);
         assert_eq!(OptionValue::Array(vec![1.0]).as_f64(), None);
+    }
+
+    #[test]
+    fn ast_raw_expressions_round_trip_serde() {
+        let ast = RawExpr {
+            ops: vec![
+                RawOp::Name("v1".into()),
+                RawOp::Num(2.0),
+                RawOp::Binary(BinaryOp::Pow, 0, 1),
+            ],
+            root: 2,
+        };
+        let j = serde_json::to_string(&ast).unwrap();
+        assert_eq!(serde_json::from_str::<RawExpr>(&j).unwrap(), ast);
+
+        let eq = RawEquation {
+            ops: vec![RawOp::Name("v1".into()), RawOp::Num(7.0)],
+            lhs: 0,
+            rel: Some(Rel::Eq),
+            rhs: 1,
+        };
+        let je = serde_json::to_string(&eq).unwrap();
+        assert_eq!(serde_json::from_str::<RawEquation>(&je).unwrap(), eq);
+
+        let obj = RawObjective {
+            sense: ObjSense::Maximize,
+            ops: vec![RawOp::Name("v1".into()), RawOp::Neg(0)],
+            root: 1,
+        };
+        let jo = serde_json::to_string(&obj).unwrap();
+        assert_eq!(serde_json::from_str::<RawObjective>(&jo).unwrap(), obj);
     }
 }

@@ -23,6 +23,7 @@ test = ["pytest>=8", "hypothesis>=6.100"]
 [tool.maturin]
 manifest-path = "crates/gekko-rs-gekko/Cargo.toml"
 python-source = "python"
+python-packages = ["gekko_rust"]
 module-name = "gekko_rust._native"
 features = ["python"]
 
@@ -33,7 +34,8 @@ testpaths = ["tests/python"]
 line-length = 100
 target-version = "py39"
 # The audit probe is a frozen evidence script (its output is checked in); keep it byte-stable.
-extend-exclude = ["tools/audit"]
+# python/gekko holds modified upstream GEKKO source files (not formatted with ruff).
+extend-exclude = ["tools/audit", "python/gekko"]
 
 [tool.ruff.lint]
 # Pinned to ruff's classic default rule set so that newer ruff releases (and user-level configs)

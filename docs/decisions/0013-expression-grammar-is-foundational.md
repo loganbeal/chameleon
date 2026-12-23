@@ -1,6 +1,6 @@
 # ADR-0013: Treat the GEKKO expression grammar as a foundational, tested artifact
 
-- **Status:** Accepted
+- **Status:** Superseded by [ADR-0018](0018-direct-ast-from-gekko.md)
 - **Date:** 2026-11-22
 - **Extends:** ADR-0003
 - **Spec refs:** §5.5, §15.1 A

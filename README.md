@@ -195,7 +195,7 @@ GEKKO's own constructor, before GEKKO-RS is involved. The full list is in
 
 ```mermaid
 flowchart LR
-    A["GEKKO model<br/>(Python objects)"] -->|"read in memory,<br/>no files"| B["Parser and<br/>GEKKO semantics"]
+    A["GEKKO model<br/>(Python AST objects)"] -->|"flat operation lists,<br/>no files or parsing"| B["AST lowering and<br/>GEKKO semantics"]
     B --> C["Model IR<br/>(GEKKO-independent)"]
     C --> D["Compiler<br/>evaluation tape"]
     D --> E["Automatic<br/>differentiation"]
@@ -210,7 +210,7 @@ flowchart LR
 | `gekko-rs-autodiff` | Exact sparse gradients, Jacobians and Lagrangian Hessians with graph coloring |
 | `gekko-rs-linalg` | Dense and sparse symmetric indefinite factorizations with inertia |
 | `gekko-rs-solvers` | Interior-point NLP, feasibility restoration, integrators, shooting, branch and bound |
-| `gekko-rs-gekko` | GEKKO expression parser, GEKKO semantics, and the Python extension (PyO3) |
+| `gekko-rs-gekko` | Direct AST lowering, GEKKO semantics, and the Python extension (PyO3) |
 
 The [architecture overview](docs/architecture/overview.md) and the
 [numerical notes](docs/numerical/) explain each layer, with literature references.

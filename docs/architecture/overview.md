@@ -7,14 +7,15 @@
 
 ## 1. One-paragraph summary
 
-A thin Python adapter reads a `GEKKO` instance's in-memory lists (names, expression strings,
-values, options, connections, objects) and hands them to Rust as plain data through PyO3. A
-GEKKO frontend crate parses GEKKO's expression strings with a real parser and interprets GEKKO
-semantics (variable classes, connections, options, IMODE) into a GEKKO-independent mathematical
-IR. The compiler turns the IR into a reusable evaluation plan (and later derivative plans). The
-numerical layers (linear algebra, NLP, transcription, integrators, control/estimation) only ever
-see the IR and compiled plans. Results flow back through a result adapter that writes GEKKO's
-public result fields. APMonitor is never involved.
+AST-enabled GEKKO (`python/gekko`) builds expression trees directly during Python operator
+overloading rather than concatenating strings (ADR-0018). A thin Python adapter extracts the
+`GEKKO` instance's in-memory state (entities, flat AST operation lists, values, options,
+connections, objects) and hands it to Rust natively through PyO3. The GEKKO frontend crate
+lowers those AST operation lists and GEKKO semantics (variable classes, connections, options,
+IMODE) into a GEKKO-independent mathematical IR. The compiler turns the IR into a reusable
+evaluation and derivative plan. The numerical layers (linear algebra, NLP, transcription,
+integrators, control/estimation) only ever see the IR and compiled plans. Results flow back into
+GEKKO's public result fields. APMonitor is never involved.
 
 ## 2. Layers and dependency direction
 
@@ -27,7 +28,7 @@ GEKKO or Python exist (spec Rule 9).
                                                                │  result_adapter.py (writes GEKKO result fields)
                                                                ▼
                                          gekko-rs-gekko  [feature "python": PyO3 cdylib gekko_rust._native]
-                                           frontend: GEKKO text parser + semantic lowering (pure Rust)
+                                           frontend: direct AST lowering + GEKKO semantics (pure Rust)
  ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─│─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─
         examples/rust (ADR-0014) ──────────────────────────────┤
                                                                ▼
@@ -67,55 +68,57 @@ APMonitor or Python; `pyo3` appears only in `gekko-rs-gekko` (CI: `cargo tree -i
 `cargo deny` bans). Likely first splits: `dynamics` and `runtime` out of `solvers` in
 Phases 5 to 6.
 
-## 4. Data flow for the Phase 1 slice
+## 4. Data flow
 
 ```text
-GEKKO instance
-  │  model_adapter.extract(m) → RawGekkoModel (plain Python: str, float, list, ndarray)
+GEKKO instance (python/gekko builds AST nodes directly; no eager string formatting)
+  │  model_adapter.extract(m) → RawModel dict (entities, flat AST op lists, values, options)
   │     - reads _constants, _parameters, _variables, _intermediates/_inter_equations,
-  │       _equations[*].value, _objectives, _connections, _objects, time, options, entity options
-  │     - never calls _build_model/_write_csv/solve; never touches _path files (Phase 1)
+  │       _equations, _objectives, _connections, _objects, time, options, entity options
+  │     - calls .to_ops() / .to_equation_ops() directly (legacy string fallback in _expr_compat.py)
+  │     - never calls _build_model/_write_csv/solve
   ▼
-PyO3 FromPyObject → frontend::RawModel (Rust structs of strings and numbers; no JSON)
+PyO3 extraction → raw::RawModel (Rust structs with Vec<RawOp> arenas; no JSON, no string parsing)
   ▼
-frontend::lower(raw) → ir::Model
-  │  1. lex/parse each expression string (Pratt parser, §5 below)
+lower::lower(raw) → ir::Model
+  │  1. validate AST topology and resolve RawOp slices directly into ModelBuilder
   │  2. resolve names → VariableId / ParameterId / ConstantId / IntermediateId
   │  3. classify entities (Var/SV/CV/Param/FV/MV/Const) and value shapes
   │  4. normalize relations to l ≤ c(x,p) ≤ u (ADR-0008)
   │  5. reject anything unsupported with a structured error (manifest-driven)
   ▼
-compiler::compile(&model) → CompiledModel (topologically ordered tape, constant-folded, CSE'd)
+CompiledModel::new(model) → topologically ordered tape, constant-folded, CSE'd
   ▼
-CompiledModel::evaluate_constraints(x, p) → residuals, domain diagnostics
-  ▼
-gekko_rust.compile_model(m).evaluate_constraints() → list[float]
+DiffModel / Solvers → results written back to GEKKO
 ```
 
-## 5. Expression parsing (ADR-0003)
+## 5. Direct AST interchange (ADR-0018, supersedes ADR-0003 / ADR-0013)
 
-GEKKO 1.3.3 keeps expressions only as strings (contracts §2), so the frontend owns a small,
-hand-written lexer and Pratt (precedence-climbing) parser. No `eval`, no dynamic lookup.
-The authoritative grammar is `docs/architecture/expression-grammar.md` (Phase 0 task P0-17,
-ADR-0013); the sketch below is a summary.
-
-Grammar (informal, precedence low → high):
+`python/gekko` constructs lightweight AST nodes in `GK_Operators`, `GK_Derivative`,
+`EquationObj`, `ObjectiveObj`, `Intermediate`, and `GEKKO`'s math methods. On extraction,
+expressions are flattened iteratively into a topologically ordered `ops` list (children strictly
+precede parents, shared Python subexpression objects deduplicated once):
 
 ```text
-equation   := expr relop expr                        relop := '=' | '<' | '<=' | '>' | '>='
-objective  := ('minimize' | 'maximize') expr
-expr       := term (('+' | '-') term)*
-term       := unary (('*' | '/') unary)*
-unary      := ('+' | '-') unary | power
-power      := atom ('^' unary)?                       (right-associative)
-atom       := number | ident | '$' ident | func '(' expr ')' | '(' expr ')'
-func       := closed set from manifest (abs, exp, log, log10, sqrt, sin, cos, tan, asin, acos,
-              atan, sinh, cosh, tanh, erf, erfc, sigmd)
+RawOp := ("num", f64)
+       | ("name", str)
+       | ("deriv", str)
+       | ("neg", usize)
+       | ("+" | "-" | "*" | "/" | "^", usize, usize)
+       | ("call", func, usize)
+       | ("rel", rel, usize, usize)      # invalid inside an expression; rejected in lowering
+
+RawExpr      := { ops: [RawOp], root: usize }
+RawEquation  := { ops: [RawOp], lhs: usize, rel: "=" | "<" | "<=" | ">" | ">=" | None, rhs: usize }
+RawObjective := { sense: "minimize" | "maximize", ops: [RawOp], root: usize }
 ```
 
-Unary signs after binary operators (`x--2`) are handled by the grammar, not by GEKKO's textual
-sign rewriting. Every error carries the source entity (e.g. "equation #3"), the original text, and
-a byte span.
+The Rust frontend has no string lexer or parser: `lower.rs` checks bounds and topological order
+iteratively and resolves `RawOp` slices straight into `gekko_rs_core::ModelBuilder`. Unknown
+functions return `UnsupportedFeature` (`fn.unknown`), missing or nested relations return
+`ParseError`, and malformed index graphs return `InvalidModel`. When a user passes a raw string
+expression (or runs against unpatched upstream GEKKO 1.3.3 or frozen JSON fixtures),
+`python/gekko_rust/_expr_compat.py` converts that string to the same AST dict on the Python side.
 
 ## 6. IR shape (summary — full draft in [model-schema.md](model-schema.md))
 

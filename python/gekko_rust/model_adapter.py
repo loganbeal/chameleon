@@ -91,14 +91,62 @@ def _number(v: Any) -> float:
         raise TypeError(f"expected a number, got {type(v).__name__}: {v!r}") from exc
 
 
-def _value(raw_value: Any) -> Any:
-    """GK_Value.value -> float | list[float] | str (symbolic)."""
+def _parse_legacy_expr(text: str, entity: str, errors: list[dict] | None) -> dict:
+    from ._expr_compat import LegacyParseError, parse_expression
+
+    try:
+        return parse_expression(text)
+    except LegacyParseError as exc:
+        if errors is not None:
+            errors.append(exc.to_diagnostic(entity))
+            return {"ops": [("num", 0.0)], "root": 0}
+        raise _as_parse_error(exc, entity) from None
+
+
+def _parse_legacy_eq(text: str, entity: str, errors: list[dict] | None) -> dict:
+    from ._expr_compat import LegacyParseError, parse_equation
+
+    try:
+        return parse_equation(text)
+    except LegacyParseError as exc:
+        if errors is not None:
+            errors.append(exc.to_diagnostic(entity))
+            return {"ops": [("num", 0.0)], "lhs": 0, "rel": "=", "rhs": 0}
+        raise _as_parse_error(exc, entity) from None
+
+
+def _parse_legacy_obj(text: str, entity: str, errors: list[dict] | None) -> dict:
+    from ._expr_compat import LegacyParseError, parse_objective
+
+    try:
+        return parse_objective(text)
+    except LegacyParseError as exc:
+        if errors is not None:
+            errors.append(exc.to_diagnostic(entity))
+            return {"sense": "minimize", "ops": [("num", 0.0)], "root": 0}
+        raise _as_parse_error(exc, entity) from None
+
+
+def _as_parse_error(exc: Any, entity: str) -> Exception:
+    from ._native import ParseError
+
+    diag = exc.to_diagnostic(entity)
+    err = ParseError(diag["text"])
+    err.diagnostics = [diag]
+    return err
+
+
+def _value(raw_value: Any, entity: str = "", errors: list[dict] | None = None) -> Any:
+    """GK_Value.value -> float | list[float] | dict (AST)."""
+    to_ops = getattr(raw_value, "to_ops", None)
+    if callable(to_ops):
+        return to_ops()
     from gekko.gk_operators import GK_Operators
 
     if isinstance(raw_value, GK_Operators):
-        return str(raw_value)
+        return _parse_legacy_expr(str(raw_value), entity, errors)
     if isinstance(raw_value, str):
-        return raw_value
+        return _parse_legacy_expr(raw_value, entity, errors)
     if hasattr(raw_value, "tolist") and getattr(raw_value, "ndim", 0) > 0:
         return [_number(x) for x in raw_value.tolist()]
     if isinstance(raw_value, (list, tuple)):
@@ -106,15 +154,53 @@ def _value(raw_value: Any) -> Any:
     return _number(raw_value)
 
 
-def _constant(c: Any) -> dict:
+def _intermediate_expr(eq: Any, entity: str, errors: list[dict] | None) -> dict:
+    """Intermediate definition -> flat AST dict."""
+    to_ops = getattr(eq, "to_ops", None)
+    if callable(to_ops):
+        return to_ops()
+    if isinstance(eq, str):
+        return _parse_legacy_expr(eq, entity, errors)
+    try:
+        return {"ops": [("num", _number(eq))], "root": 0}
+    except TypeError:
+        return _parse_legacy_expr(str(eq), entity, errors)
+
+
+def _equation(eq: Any, entity: str, errors: list[dict] | None) -> dict:
+    """EquationObj -> flat AST equation dict."""
+    to_ops = getattr(eq, "to_ops", None)
+    if callable(to_ops):
+        res = to_ops()
+        if isinstance(res, dict):
+            return res
+        return _parse_legacy_eq(str(res), entity, errors)
+    return _parse_legacy_eq(str(eq.value), entity, errors)
+
+
+def _objective(obj: Any, entity: str, errors: list[dict] | None) -> dict:
+    """ObjectiveObj or string -> flat AST objective dict."""
+    to_ops = getattr(obj, "to_ops", None)
+    if callable(to_ops):
+        res = to_ops()
+        if isinstance(res, dict):
+            return res
+        return _parse_legacy_obj(str(res), entity, errors)
+    return _parse_legacy_obj(str(obj), entity, errors)
+
+
+def _constant(c: Any, errors: list[dict] | None = None) -> dict:
     """GEKKO writes ``const.value`` to the model file. Assigning ``c.value = ...`` after
     ``m.Const`` stores a lower-case ``value`` attribute that shadows ``VALUE``; the value may also
     be an expression of other constants (contracts §3, A-17)."""
+    name = c.__dict__["NAME"]
     v = c.__dict__["value"] if "value" in c.__dict__ else c.__dict__["VALUE"].value
-    v = _value(v.value if hasattr(v, "value") and not hasattr(v, "NAME") else v)
+    if not callable(getattr(v, "to_ops", None)):
+        v = v.value if hasattr(v, "value") and not hasattr(v, "NAME") else v
+    v = _value(v, f"constant {name}", errors)
     if isinstance(v, list):
-        raise TypeError(f"constant {c.__dict__['NAME']} has an array value")
-    return {"name": c.__dict__["NAME"], "value": v}
+        raise TypeError(f"constant {name} has an array value")
+    return {"name": name, "value": v}
 
 
 def _change(change: Any) -> Any:
@@ -151,7 +237,7 @@ def _bound(v: Any) -> Any:
         return float("nan")  # array/symbolic bounds: Rust rejects NaN bounds as invalid
 
 
-def _entity(e: Any, is_parameter: bool) -> dict:
+def _entity(e: Any, is_parameter: bool, errors: list[dict] | None = None) -> dict:
     from gekko.properties import parameter_options, variable_options
 
     d = e.__dict__
@@ -173,7 +259,7 @@ def _entity(e: Any, is_parameter: bool) -> dict:
         "name": name,
         "class": gtype if gtype is not None else ("Param" if is_parameter else "Var"),
         "integer": bool(d.get("integer", False)) or name.startswith("int_"),
-        "value": _value(gk_value.value),
+        "value": _value(gk_value.value, f"entity {name}", errors),
         "change": _change(gk_value.__dict__.get("change", False)),
         "lower": _bound(d.get("LOWER")),
         "upper": _bound(d.get("UPPER")),
@@ -181,8 +267,13 @@ def _entity(e: Any, is_parameter: bool) -> dict:
     }
 
 
-def extract(m: Any) -> dict:
-    """Read a GEKKO model into a ``raw-gekko/0`` dictionary without side effects."""
+def extract(m: Any, errors: list[dict] | None = None) -> dict:
+    """Read a GEKKO model into a ``raw-gekko/0`` dictionary without side effects.
+
+    AST-enabled ``python/gekko`` models emit flat operation lists directly (no string parsing).
+    Legacy string expressions are converted into the same AST form via ``_expr_compat``; when
+    ``errors`` is provided, legacy parse errors are appended to it rather than raised.
+    """
     from gekko.gk_global_options import global_options_inout, global_options_inputs
 
     version = check_gekko_version()
@@ -204,15 +295,22 @@ def extract(m: Any) -> dict:
             "model_name": str(m._model_name),
         },
         "remote": bool(m._remote),
-        "constants": [_constant(c) for c in m._constants],
-        "parameters": [_entity(p, True) for p in m._parameters],
-        "variables": [_entity(v, False) for v in m._variables],
+        "constants": [_constant(c, errors) for c in m._constants],
+        "parameters": [_entity(p, True, errors) for p in m._parameters],
+        "variables": [_entity(v, False, errors) for v in m._variables],
         "intermediates": [
-            {"name": i.__dict__["NAME"], "expr": str(eq)}
+            {
+                "name": i.__dict__["NAME"],
+                "expr": _intermediate_expr(eq, f"intermediate {i.__dict__['NAME']}", errors),
+            }
             for i, eq in zip(m._intermediates, m._inter_equations)
         ],
-        "equations": [str(e.value) for e in m._equations],
-        "objectives": [str(o) for o in m._objectives],
+        "equations": [
+            _equation(e, f"equation {k + 1}", errors) for k, e in enumerate(m._equations)
+        ],
+        "objectives": [
+            _objective(o, f"objective {k + 1}", errors) for k, o in enumerate(m._objectives)
+        ],
         "connections": [str(c) for c in m._connections],
         "objects": [str(o) for o in m._objects],
         "time": None if time is None else [_number(t) for t in list(time)],

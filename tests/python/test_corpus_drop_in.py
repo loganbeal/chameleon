@@ -32,7 +32,9 @@ RESULTS = {}
 
 def _solve(i):
     if i not in RESULTS:
-        raw = CORPUS[i]["raw"]
+        from gekko_rust._expr_compat import normalize_raw
+
+        raw = normalize_raw(CORPUS[i]["raw"])
         g = raw["global_options"]
         compiled = gekko_rust._native.compile_raw(raw, "solve")
         r = compiled.solve(

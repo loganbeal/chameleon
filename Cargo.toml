@@ -1,6 +1,5 @@
 [workspace]
 resolver = "2"
-exclude = ["fuzz"]
 members = ["crates/gekko-rs-core", "crates/gekko-rs-autodiff", "crates/gekko-rs-linalg", "crates/gekko-rs-solvers", "crates/gekko-rs-gekko"]
 
 [workspace.package]

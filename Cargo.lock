@@ -152,7 +152,6 @@ dependencies = [
  "gekko-rs-autodiff",
  "gekko-rs-core",
  "gekko-rs-solvers",
- "proptest",
  "pyo3",
  "serde",
  "serde_json",

@@ -7,8 +7,9 @@ SPEC.md/ADR wins and this file must be fixed.
 ## What this project is
 
 A Rust-native numerical backend for Python GEKKO (pinned reference: **gekko 1.3.3**) that never
-runs APMonitor or talks to an APMonitor server. Python adapter → Rust frontend (GEKKO string
-parser + semantics) → GEKKO-independent IR → compiler → numerical crates → results back to GEKKO.
+runs APMonitor or talks to an APMonitor server. AST-enabled `python/gekko` + Python adapter →
+Rust frontend (direct AST lowering + GEKKO semantics, ADR-0018) → GEKKO-independent IR →
+compiler → numerical crates → results back to GEKKO.
 
 **Current phase:** Phase 9 next. Done: steady-state models (IMODE 1/3), dynamic simulation
 (IMODE 4, Gauss–Lobatto collocation, [collocation.md](docs/numerical/collocation.md)), IMODE 6
@@ -109,7 +110,8 @@ Paste real command output into reports.
   `crates/gekko-rs-{core,autodiff,linalg,solvers,gekko}`, Python package in `python/gekko_rust/`.
 - Keep `examples/rust/` (ADR-0014) building with no Python: if a feature is reachable only through
   the GEKKO frontend, fix the core.
-- Grammar changes: update `docs/architecture/expression-grammar.md` and contract tests together (ADR-0013).
+- AST schema changes: update `docs/architecture/model-schema.md`, `python/gekko/gk_operators.py`,
+  and `crates/gekko-rs-gekko/src/{raw,lower,python}.rs` together (ADR-0018).
 - CI never runs APMonitor; compare against frozen fixtures in `tests/fixtures/reference/` (ADR-0011).
   Regenerating fixtures is a deliberate, reviewed change.
 - Report the drop-in rate (roadmap §6) in every phase report once Phase 3 lands.

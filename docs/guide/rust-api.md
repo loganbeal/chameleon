@@ -18,7 +18,7 @@ problems from a plain Rust program. This page is a tour of that API. It is the s
 | `gekko-rs-autodiff` | `DiffModel`: gradients, Jacobian, Hessian of a compiled model, with sparsity patterns | core |
 | `gekko-rs-linalg` | Dense LU, dense and sparse `LDLᵀ` with inertia, used by the solvers | nothing in the workspace |
 | `gekko-rs-solvers` | Interior-point NLP solver (`solve`), integrators, shooting, branch and bound for integer variables | core, autodiff, linalg |
-| `gekko-rs-gekko` | GEKKO 1.3.3 compatibility layer: expression-string parser and lowering of a captured GEKKO model into the core IR. Also builds the Python extension (feature `python`) | core, autodiff, solvers |
+| `gekko-rs-gekko` | GEKKO compatibility layer: lowers a captured GEKKO model (flat AST operation lists + GEKKO semantics) into the core IR. Also builds the Python extension (feature `python`) | core, autodiff, solvers |
 
 Dependencies only point down this list; core, autodiff, linalg and solvers never depend on
 GEKKO or Python. See the [architecture overview](../architecture/overview.md) and
@@ -388,27 +388,29 @@ let traj = trajectories(&t, &r.x); // traj[0][k] is x at time[k]
 See [shooting](../numerical/shooting.md) and [integer variables](../numerical/minlp.md) for
 the methods and their settings. Integer variables are marked on the builder with `integer`.
 
-## Parsing GEKKO model strings without Python
+## Lowering GEKKO AST models without Python
 
 `gekko-rs-gekko` is pure Rust unless you enable its `python` feature (off by default), so you
 can use the GEKKO frontend directly.
 
-- `gekko_rs_gekko::parser::{parse_expression, parse_equation, parse_objective}` parse GEKKO
-  expression strings into an AST. They return `Result<_, Diagnostic>` with the source text and
-  the byte span of the problem. The grammar is in
-  [expression grammar](../architecture/expression-grammar.md).
+- `gekko_rs_gekko::raw` defines `RawModel` and the flat AST types (`RawOp`, `RawExpr`,
+  `RawEquation`, `RawObjective`, `Rel`, `ObjSense`) produced by AST-enabled `python/gekko`
+  ([ADR-0018](../decisions/0018-direct-ast-from-gekko.md), [model schema](../architecture/model-schema.md)).
 - `gekko_rs_gekko::lower(&RawModel, LowerPurpose::{Evaluate, Solve}) -> Result<Model, ModelError>`
-  turns a `RawModel` (a plain-data description of a GEKKO model: variables, parameters,
-  equation strings, objectives, time grid, options) into the core IR. `RawModel` is
-  `Serialize`/`Deserialize`, so you can also load one from JSON with `serde_json`.
-  `LowerPurpose::Solve` is stricter than `Evaluate` (for example, unknown solver options are
-  rejected).
+  turns a `RawModel` (variables, parameters, AST equations and objectives, time grid, options)
+  into the core IR with no string parsing. `RawModel` is `Serialize`/`Deserialize`, so you can
+  also load one from JSON with `serde_json`. `LowerPurpose::Solve` is stricter than `Evaluate`
+  (for example, unknown solver options are rejected).
 
 ```rust
 use std::collections::BTreeMap;
+use gekko_rs_core::expr::BinaryOp;
 use gekko_rs_core::CompiledModel;
 use gekko_rs_gekko::lower::{lower, LowerPurpose};
-use gekko_rs_gekko::raw::{EntityClass, RawChange, RawEntity, RawModel, RawValue, RAW_SCHEMA_VERSION};
+use gekko_rs_gekko::raw::{
+    EntityClass, RawChange, RawEntity, RawEquation, RawModel, RawOp, RawValue, Rel,
+    RAW_SCHEMA_VERSION,
+};
 
 fn var(name: &str, v: f64) -> RawEntity {
     RawEntity {
@@ -425,7 +427,20 @@ fn var(name: &str, v: f64) -> RawEntity {
 
 let mut raw = RawModel { schema_version: RAW_SCHEMA_VERSION.into(), ..Default::default() };
 raw.variables = vec![var("v1", 2.0), var("v2", 3.0)];
-raw.equations = vec!["(((v1)^(2))+v2)=7".into()]; // GEKKO's own string form
+// v1^2 + v2 = 7 as a flat topological operation list
+raw.equations = vec![RawEquation {
+    ops: vec![
+        RawOp::Name("v1".into()),
+        RawOp::Num(2.0),
+        RawOp::Binary(BinaryOp::Pow, 0, 1),
+        RawOp::Name("v2".into()),
+        RawOp::Binary(BinaryOp::Add, 2, 3),
+        RawOp::Num(7.0),
+    ],
+    lhs: 4,
+    rel: Some(Rel::Eq),
+    rhs: 5,
+}];
 let model = lower(&raw, LowerPurpose::Evaluate).unwrap();
 let compiled = CompiledModel::new(model).unwrap();
 ```
@@ -452,7 +467,7 @@ statuses in the report, not errors.
 
 | Kind | Meaning |
 |---|---|
-| `ParseError` | Malformed expression text |
+| `ParseError` | Malformed expression or AST (missing/nested relation, or bad raw string) |
 | `UnknownName` | A name that matches no model entity |
 | `DuplicateName` | Two entities share a name |
 | `UnsupportedFeature` | Outside the supported scope (see the compatibility manifest) |

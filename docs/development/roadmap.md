@@ -11,7 +11,7 @@ Release numbers are feature goals, not schedule commitments (spec §23).
 | GEKKO 1.3.3 source audit (Phase 0 tasks 1–3) | ✅ first pass — [integration contracts](../compatibility/gekko-1.3.3-integration-contracts.md) |
 | Architecture, crate boundaries, schema (tasks 4–6) | ✅ implemented — [overview](../architecture/overview.md), [schema](../architecture/model-schema.md), 5-crate workspace |
 | Compatibility manifest (tasks 4, 9) | ✅ Phase 1–5 scope `supported-limited` with tests (steady-state solve from Phase 3, IMODE 4 from Phase 5); loader test passes |
-| ADRs (task 10) | ✅ 0000–0014 — [decisions/](../decisions/) |
+| ADRs (task 10) | ✅ 0000–0018 — [decisions/](../decisions/) (0018 supersedes 0003 & 0013 with direct AST interchange) |
 | Cargo/Python packaging, CI (tasks 7–8) | ✅ local; CI workflow written but **not yet run on GitHub**; Windows/macOS unverified |
 | Phase 0 open items | 🟡 P0-15 (object data): ADR-0009 accepted (option A, read the files GEKKO lists in `m._extra_files`); `state_space`, `cspline`, `bspline` (knots form) and `pwl` (exact interpolant, no APMonitor objective terms) supported (A-29, A-30, A-32, ADR-0015, [object-data.md](../numerical/object-data.md)); `bspline` data=True (A-40) and `arx` (A-38) done in Phase 9. P0-16 done as a **static** scan — [corpus report](../compatibility/corpus-report.md) |
 | Phase 1 (expression compiler) | ✅ vertical slice done — [phase-1 report](reports/phase-1.md); P1-4a done ([corpus run](../compatibility/corpus-execution.md)); open: P1-16 limitations page, P1-19 upstream issue (needs owner go-ahead) |
@@ -33,7 +33,7 @@ SPEC.md stays verbatim; deviations and additions are recorded as ADRs and folded
 
 | # | Amendment | Where |
 |---|---|---|
-| 1 | Expression grammar is a foundational artifact: full EBNF of everything GEKKO 1.3.3 emits, corpus round-trip, property tests and fuzzing | ADR-0013; P0-17, P1-4a…P1-4d |
+| 1 | Direct AST operation lists from `python/gekko` replace the Rust string lexer/parser/fuzzer; legacy string fallback lives in `python/gekko_rust/_expr_compat.py` | ADR-0018 (supersedes ADR-0003, ADR-0013) |
 | 2 | Resolve object-data acquisition (ADR-0009) in Phase 0 | P0-15 |
 | 3 | Interim dense solvers behind the final traits to reach IMODE 1/3 sooner; robust IPM afterwards | ADR-0007; Phase 3 / 4 |
 | 4 | Freeze APMonitor reference results as fixtures before Phase 3; CI never runs APMonitor | ADR-0011; P2-R |

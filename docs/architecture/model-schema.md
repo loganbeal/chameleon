@@ -5,8 +5,9 @@
 There are two related representations:
 
 1. **`RawModel` (frontend input)** — a faithful, GEKKO-shaped capture of what the Python adapter
-   read: names, strings, values, options. Versioned as `raw-gekko/0`. Serializable (serde) for
-   fixtures and bug reports; transferred natively via PyO3 in production (no JSON in the hot path).
+   read: names, flat AST operation lists, values, options (ADR-0006, ADR-0018). Versioned as
+   `raw-gekko/0`. Serializable (serde) for fixtures and bug reports; transferred natively via
+   PyO3 in production (no JSON in the hot path, no string parsing in Rust).
 2. **`ir::Model` (mathematical IR)** — GEKKO-independent. Versioned as `ir/0`. Serializable for
    golden tests and diagnostics.
 
@@ -20,12 +21,12 @@ Both carry `schema_version` and are rejected on mismatch with a clear error.
 RawModel
 ├── schema_version: "raw-gekko/0"
 ├── source: { gekko_version: "1.3.3", adapter_version, model_name }
-├── constants:     [ RawConst { name, value: f64, expr?: string } ]   # expr: symbolic value (A-17), value = NaN
+├── constants:     [ RawConst { name, value: f64, expr?: RawExpr } ]   # expr: symbolic value (A-17), value = NaN
 ├── parameters:    [ RawEntity ]          # Param / FV / MV, declaration order
 ├── variables:     [ RawEntity ]          # Var / SV / CV, declaration order
-├── intermediates: [ RawIntermediate { name, expr: String } ]
-├── equations:     [ String ]             # EquationObj.value
-├── objectives:    [ String ]             # "minimize …" / "maximize …"
+├── intermediates: [ RawIntermediate { name, expr: RawExpr } ]
+├── equations:     [ RawEquation ]        # { ops, lhs, rel, rhs } (direct AST, ADR-0018)
+├── objectives:    [ RawObjective ]       # { sense, ops, root } (direct AST, ADR-0018)
 ├── connections:   [ String ]             # verbatim
 ├── objects:       [ String ]             # verbatim "name = type(args)"
 ├── time:          Option<Vec<f64>>
@@ -34,15 +35,27 @@ RawModel
 ├── global_options:{ NAME: OptionValue }  # inputs + inouts only
 └── solver_options:[ String ]
 
+RawOp (topologically ordered; child indices < current index)
+├── Num(f64)                              # Python wire tuple: ("num", float)
+├── Name(String)                          # ("name", str)
+├── Deriv(String)                         # ("deriv", str)
+├── Neg(usize)                            # ("neg", int)
+├── Binary(BinaryOp, usize, usize)        # ("+" | "-" | "*" | "/" | "^", int, int)
+├── Call(String, usize)                   # ("call", str, int)
+└── Rel(Rel, usize, usize)                # ("rel", "="|"<"|"<="|">"|">=", int, int) — rejected in expressions
+
+RawExpr      = { ops: [RawOp], root: usize }
+RawEquation  = { ops: [RawOp], lhs: usize, rel: Option<Rel>, rhs: usize }
+RawObjective = { sense: Minimize | Maximize, ops: [RawOp], root: usize }
+
 RawEntity
 ├── name: String
 ├── class: Param | FV | MV | Var | SV | CV
 ├── integer: bool                         # from .integer; cross-checked with "int_" prefix
-├── value: RawValue                       # Scalar(f64) | Array(Vec<f64>) | Symbolic(String)
+├── value: RawValue                       # Scalar(f64) | Array(Vec<f64>) | Symbolic(RawExpr)
 ├── change: Unchanged | All | Indices(Vec<usize>)   # GK_Value.change
 ├── lower: Option<f64>, upper: Option<f64>
-├── options: { NAME: OptionValue }        # type's input/inout options that are not None
-└── override_csv: [ (position, f64) ]     # from _override_csv
+└── options: { NAME: OptionValue }        # type's input/inout options that are not None
 
 OptionValue = Int(i64) | Float(f64) | Str(String) | Bool(bool) | Array(Vec<f64>)
 ```

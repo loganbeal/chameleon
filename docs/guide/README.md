@@ -32,7 +32,7 @@ GEKKO-RS, but it explains how and why things work the way they do.
 | Folder | Contents |
 |---|---|
 | [`numerical/`](../numerical/) | The mathematics: interior point, filter line search, collocation, shooting, automatic differentiation, integer variables, estimation, MPC option semantics, each with literature references |
-| [`architecture/`](../architecture/) | Layers, crates, the model schema and the GEKKO expression grammar |
+| [`architecture/`](../architecture/) | Layers, crates, the direct-AST model schema (ADR-0018) and legacy expression grammar reference |
 | [`compatibility/`](../compatibility/) | The support manifest, the GEKKO 1.3.3 integration contracts and assumptions, and the generated drop-in and reference-agreement reports |
 | [`decisions/`](../decisions/README.md) | Architecture decision records (ADRs) |
 | [`development/`](../development/) | Roadmap, phase reports and reviews |

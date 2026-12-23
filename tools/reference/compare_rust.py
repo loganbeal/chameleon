@@ -121,8 +121,10 @@ def rust_solve(raw):
         files = object_files(raw)
         if files:
             raw["object_files"] = files
+    from gekko_rust._expr_compat import normalize_raw
+
     try:
-        compiled = gekko_rust._native.compile_raw(raw, "solve")
+        compiled = gekko_rust._native.compile_raw(normalize_raw(raw), "solve")
     except gekko_rust.ModelError as e:
         feats = sorted({d["feature"] or d["kind"] for d in getattr(e, "diagnostics", [])})
         return None, {"blocked": feats}

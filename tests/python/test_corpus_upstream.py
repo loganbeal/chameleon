@@ -21,7 +21,7 @@ import pathlib
 
 import pytest
 
-from gekko_rust import _native
+from gekko_rust import _expr_compat, _native
 
 CORPUS = pathlib.Path(__file__).resolve().parents[1] / "corpus" / "gekko-upstream.json"
 DATA = json.loads(CORPUS.read_text(encoding="utf-8"))
@@ -33,17 +33,19 @@ def test_corpus_is_substantial():
     assert len(DATA["models"]) >= 80
 
 
-def test_every_expression_parses_and_prints_to_a_fixed_point():
+def test_every_expression_converts_to_valid_ast():
+    parsers = {
+        "expression": _expr_compat.parse_expression,
+        "equation": _expr_compat.parse_equation,
+        "objective": _expr_compat.parse_objective,
+    }
     failures = []
     for e in DATA["expressions"]:
         try:
-            once = _native.canonical_expression(e["text"], e["kind"])
-            twice = _native.canonical_expression(once, e["kind"])
+            ast_dict = parsers[e["kind"]](e["text"])
+            assert ast_dict["ops"], "empty ops"
         except Exception as exc:  # noqa: BLE001 - collected and reported together
             failures.append((e["text"][:120], e["files"][0], f"{type(exc).__name__}: {exc}"))
-            continue
-        if once != twice:
-            failures.append((e["text"][:120], e["files"][0], f"not a fixed point: {once!r}"))
     assert not failures, f"{len(failures)} of {len(DATA['expressions'])} failed: {failures[:5]}"
 
 
@@ -162,7 +164,7 @@ STEADY = [
 )
 def test_rust_evaluation_matches_independent_evaluator(entry):
     raw = entry["raw"]
-    c = _native.compile_raw(raw, "evaluate")
+    c = _native.compile_raw(_expr_compat.normalize_raw(raw), "evaluate")
     compared = skipped = 0
     for k in range(3):
         x = [_point(n, k) for n in c.variable_names]

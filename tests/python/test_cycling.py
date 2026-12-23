@@ -312,7 +312,9 @@ def test_square_simulation_stops_when_feasible(no_apmonitor):
     doc = json.loads(path.read_text(encoding="utf-8"))
     (entry,) = [e for e in doc["models"] if e.get("model_serial", 0) == 0 and e["call"] == 5]
     assert entry["imode"] == 4
-    raw = dict(entry["raw"], remote=False, solver_options=[])
+    from gekko_rust._expr_compat import normalize_raw
+
+    raw = normalize_raw(dict(entry["raw"], remote=False, solver_options=[]))
     compiled = gekko_rust._native.compile_raw(raw, "solve")
     r = compiled.solve(tol=1e-6, max_iter=250, log=False, linear_solver="dense")
     assert r["status"] == "converged", r["message"]

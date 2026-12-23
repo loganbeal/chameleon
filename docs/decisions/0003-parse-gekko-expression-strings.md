@@ -1,6 +1,6 @@
 # ADR-0003: Extract the in-memory model and parse GEKKO expression strings in Rust
 
-- **Status:** Accepted
+- **Status:** Superseded by [ADR-0018](0018-direct-ast-from-gekko.md)
 - **Date:** 2026-11-22
 - **Spec refs:** §4.2, §4.3, §5.1, §5.5
 

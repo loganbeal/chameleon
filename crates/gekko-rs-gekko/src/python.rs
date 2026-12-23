@@ -9,10 +9,10 @@ use crate::lower::{
     check, cold_start, connection_aliases, data_rows, imode, lower, lower_dynamic_parts,
     minlp_settings, next_reference_start, shooting_settings, LowerPurpose, ShootingHessian,
 };
-use crate::parser::parse_expression;
 use crate::raw::*;
 use gekko_rs_autodiff::DiffModel;
 use gekko_rs_core::diag::{Diagnostic, ErrorKind, ModelError as CoreError};
+use gekko_rs_core::expr::BinaryOp;
 use gekko_rs_core::CompiledModel;
 use gekko_rs_solvers::integrate::{Dae, IntegratorOptions, Method, TIME_LIMIT_MESSAGE};
 use gekko_rs_solvers::minlp::{solve_minlp, MinlpOptions, MinlpStats};
@@ -47,7 +47,7 @@ create_exception!(
     _native,
     ParseError,
     ModelError,
-    "A GEKKO expression string could not be parsed."
+    "A GEKKO expression or AST is malformed."
 );
 create_exception!(
     _native,
@@ -166,6 +166,154 @@ fn options(v: &Bound<'_, PyAny>) -> PyResult<BTreeMap<String, OptionValue>> {
     Ok(m)
 }
 
+fn rel_from_str(s: &str) -> PyResult<Rel> {
+    match s {
+        "=" => Ok(Rel::Eq),
+        "<" => Ok(Rel::Lt),
+        "<=" => Ok(Rel::Le),
+        ">" => Ok(Rel::Gt),
+        ">=" => Ok(Rel::Ge),
+        other => Err(PyValueError::new_err(format!(
+            "unknown relational operator '{other}'"
+        ))),
+    }
+}
+
+fn raw_op_from_seq<'py>(items: &[Bound<'py, PyAny>]) -> PyResult<RawOp> {
+    if items.is_empty() {
+        return Err(PyValueError::new_err("empty operation in AST"));
+    }
+    let tag_str = items[0].downcast::<PyString>()?;
+    let tag_cow = tag_str.to_cow()?;
+    let tag: &str = tag_cow.as_ref();
+    match tag {
+        "num" => {
+            if items.len() != 2 {
+                return Err(PyValueError::new_err("'num' op expects 2 items"));
+            }
+            Ok(RawOp::Num(items[1].extract()?))
+        }
+        "name" => {
+            if items.len() != 2 {
+                return Err(PyValueError::new_err("'name' op expects 2 items"));
+            }
+            Ok(RawOp::Name(items[1].extract()?))
+        }
+        "deriv" => {
+            if items.len() != 2 {
+                return Err(PyValueError::new_err("'deriv' op expects 2 items"));
+            }
+            Ok(RawOp::Deriv(items[1].extract()?))
+        }
+        "neg" => {
+            if items.len() != 2 {
+                return Err(PyValueError::new_err("'neg' op expects 2 items"));
+            }
+            Ok(RawOp::Neg(items[1].extract()?))
+        }
+        "+" | "-" | "*" | "/" | "^" => {
+            if items.len() != 3 {
+                return Err(PyValueError::new_err(format!("'{tag}' op expects 3 items")));
+            }
+            let bin = match tag {
+                "+" => BinaryOp::Add,
+                "-" => BinaryOp::Sub,
+                "*" => BinaryOp::Mul,
+                "/" => BinaryOp::Div,
+                _ => BinaryOp::Pow,
+            };
+            Ok(RawOp::Binary(bin, items[1].extract()?, items[2].extract()?))
+        }
+        "call" => {
+            if items.len() != 3 {
+                return Err(PyValueError::new_err("'call' op expects 3 items"));
+            }
+            Ok(RawOp::Call(items[1].extract()?, items[2].extract()?))
+        }
+        "rel" => {
+            if items.len() != 4 {
+                return Err(PyValueError::new_err("'rel' op expects 4 items"));
+            }
+            let rel_str = items[1].downcast::<PyString>()?;
+            let rel_cow = rel_str.to_cow()?;
+            let rel = rel_from_str(rel_cow.as_ref())?;
+            Ok(RawOp::Rel(rel, items[2].extract()?, items[3].extract()?))
+        }
+        other => Err(PyValueError::new_err(format!("unknown AST op '{other}'"))),
+    }
+}
+
+fn raw_ops_from_py(v: &Bound<'_, PyAny>) -> PyResult<Vec<RawOp>> {
+    let mut ops = Vec::new();
+    let mut buf = Vec::with_capacity(4);
+    for entry in v.try_iter()? {
+        let entry = entry?;
+        buf.clear();
+        if let Ok(tup) = entry.downcast::<PyTuple>() {
+            for item in tup.iter() {
+                buf.push(item);
+            }
+        } else if let Ok(lst) = entry.downcast::<PyList>() {
+            for item in lst.iter() {
+                buf.push(item);
+            }
+        } else {
+            return Err(PyTypeError::new_err(
+                "AST operation must be a tuple or list",
+            ));
+        }
+        ops.push(raw_op_from_seq(&buf)?);
+    }
+    Ok(ops)
+}
+
+fn raw_expr_from_py(v: &Bound<'_, PyAny>) -> PyResult<RawExpr> {
+    let d = v.downcast::<PyDict>()?;
+    Ok(RawExpr {
+        ops: raw_ops_from_py(&item(d, "ops")?)?,
+        root: item(d, "root")?.extract()?,
+    })
+}
+
+fn raw_equation_from_py(v: &Bound<'_, PyAny>) -> PyResult<RawEquation> {
+    let d = v.downcast::<PyDict>()?;
+    let rel_val = item(d, "rel")?;
+    let rel = if rel_val.is_none() {
+        None
+    } else {
+        let s = rel_val.downcast::<PyString>()?;
+        let rel_cow = s.to_cow()?;
+        Some(rel_from_str(rel_cow.as_ref())?)
+    };
+    Ok(RawEquation {
+        ops: raw_ops_from_py(&item(d, "ops")?)?,
+        lhs: item(d, "lhs")?.extract()?,
+        rel,
+        rhs: item(d, "rhs")?.extract()?,
+    })
+}
+
+fn raw_objective_from_py(v: &Bound<'_, PyAny>) -> PyResult<RawObjective> {
+    let d = v.downcast::<PyDict>()?;
+    let sense_val = item(d, "sense")?;
+    let sense_str = sense_val.downcast::<PyString>()?;
+    let sense_cow = sense_str.to_cow()?;
+    let sense = match sense_cow.as_ref() {
+        "minimize" => ObjSense::Minimize,
+        "maximize" => ObjSense::Maximize,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "unknown objective sense '{other}'"
+            )))
+        }
+    };
+    Ok(RawObjective {
+        sense,
+        ops: raw_ops_from_py(&item(d, "ops")?)?,
+        root: item(d, "root")?.extract()?,
+    })
+}
+
 fn entity(v: &Bound<'_, PyAny>) -> PyResult<RawEntity> {
     let d = v.downcast::<PyDict>()?;
     let class: String = item(d, "class")?.extract()?;
@@ -183,8 +331,8 @@ fn entity(v: &Bound<'_, PyAny>) -> PyResult<RawEntity> {
         }
     };
     let val = item(d, "value")?;
-    let value = if val.is_instance_of::<PyString>() {
-        RawValue::Symbolic(val.extract()?)
+    let value = if val.is_instance_of::<PyDict>() {
+        RawValue::Symbolic(raw_expr_from_py(&val)?)
     } else if val.is_instance_of::<PyList>() || val.is_instance_of::<PyTuple>() {
         RawValue::Array(val.extract()?)
     } else {
@@ -220,9 +368,10 @@ fn raw_from_py(d: &Bound<'_, PyDict>) -> PyResult<RawModel> {
         let c = c?;
         let c = c.downcast::<PyDict>()?;
         let v = item(c, "value")?;
-        let (value, expr) = match v.extract::<f64>() {
-            Ok(x) => (x, None),
-            Err(_) => (f64::NAN, Some(v.extract::<String>()?)),
+        let (value, expr) = if v.is_instance_of::<PyDict>() {
+            (f64::NAN, Some(raw_expr_from_py(&v)?))
+        } else {
+            (v.extract::<f64>()?, None)
         };
         constants.push(RawConst {
             name: item(c, "name")?.extract()?,
@@ -236,9 +385,17 @@ fn raw_from_py(d: &Bound<'_, PyDict>) -> PyResult<RawModel> {
         let c = c.downcast::<PyDict>()?;
         intermediates.push(RawIntermediate {
             name: item(c, "name")?.extract()?,
-            expr: item(c, "expr")?.extract()?,
+            expr: raw_expr_from_py(&item(c, "expr")?)?,
         });
     }
+    let equations = item(d, "equations")?
+        .try_iter()?
+        .map(|e| raw_equation_from_py(&e?))
+        .collect::<PyResult<Vec<_>>>()?;
+    let objectives = item(d, "objectives")?
+        .try_iter()?
+        .map(|o| raw_objective_from_py(&o?))
+        .collect::<PyResult<Vec<_>>>()?;
     let entities = |k: &str| -> PyResult<Vec<RawEntity>> {
         item(d, k)?.try_iter()?.map(|e| entity(&e?)).collect()
     };
@@ -255,8 +412,8 @@ fn raw_from_py(d: &Bound<'_, PyDict>) -> PyResult<RawModel> {
         parameters: entities("parameters")?,
         variables: entities("variables")?,
         intermediates,
-        equations: str_list(&item(d, "equations")?)?,
-        objectives: str_list(&item(d, "objectives")?)?,
+        equations,
+        objectives,
         connections: str_list(&item(d, "connections")?)?,
         objects: str_list(&item(d, "objects")?)?,
         time: if time.is_none() {
@@ -1849,45 +2006,6 @@ fn raw_to_json(raw: &Bound<'_, PyDict>) -> PyResult<String> {
     })
 }
 
-/// Parse a GEKKO string and return its fully parenthesized canonical text (testing aid).
-/// `kind` is "expression", "equation" (one top-level relation) or "objective" (minimize/maximize).
-#[pyfunction]
-#[pyo3(signature = (text, kind="expression"))]
-fn canonical_expression(py: Python<'_>, text: &str, kind: &str) -> PyResult<String> {
-    use crate::lexer::Rel;
-    use crate::parser::{parse_equation, parse_objective, ObjSense};
-    guarded(|| match kind {
-        "expression" => {
-            let (ast, root) =
-                parse_expression(text).map_err(|d| model_error_to_py(py, &d.into()))?;
-            Ok(ast.print(root))
-        }
-        "equation" => {
-            let e = parse_equation(text).map_err(|d| model_error_to_py(py, &d.into()))?;
-            let rel = match e.rel {
-                Rel::Eq => "=",
-                Rel::Lt => "<",
-                Rel::Le => "<=",
-                Rel::Gt => ">",
-                Rel::Ge => ">=",
-            };
-            Ok(format!("{}{rel}{}", e.ast.print(e.lhs), e.ast.print(e.rhs)))
-        }
-        "objective" => {
-            let (sense, ast, root, _) =
-                parse_objective(text).map_err(|d| model_error_to_py(py, &d.into()))?;
-            let word = match sense {
-                ObjSense::Minimize => "minimize",
-                ObjSense::Maximize => "maximize",
-            };
-            Ok(format!("{word} {}", ast.print(root)))
-        }
-        other => Err(PyValueError::new_err(format!(
-            "kind must be 'expression', 'equation' or 'objective', not {other:?}"
-        ))),
-    })
-}
-
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = m.py();
@@ -1910,6 +2028,5 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compile_raw, m)?)?;
     m.add_function(wrap_pyfunction!(check_raw, m)?)?;
     m.add_function(wrap_pyfunction!(raw_to_json, m)?)?;
-    m.add_function(wrap_pyfunction!(canonical_expression, m)?)?;
     Ok(())
 }

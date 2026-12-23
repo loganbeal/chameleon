@@ -36,6 +36,6 @@ Build output never belongs in the source folder (the folder itself is about 0.5 
 - The workspace `Cargo.toml` already trims debug info (`line-tables-only`, none for dependencies)
   and disables incremental caches, which cut a full debug build plus clippy from ~760 MB to ~190 MB.
 - Reclaim space with `cargo clean` (everything) or `cargo clean -p gekko-rs-core` (one crate).
-- Python virtual environments (`.venv/`) and fuzz output (`fuzz/target`, `fuzz/corpus`) are
-  gitignored; keep the venv outside the folder too if size matters.
+- Python virtual environments (`.venv/`) are gitignored; keep the venv outside the folder too
+  if size matters.
 - New dependencies need a reason (CLAUDE.md workflow step 3); check `cargo tree` before adding one.

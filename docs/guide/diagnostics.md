@@ -15,7 +15,7 @@ top-level package (`from gekko_rust import ModelError, SolveError, ...`).
 Exception
 ├── GekkoRustError
 │   ├── ModelError                  model cannot be compiled (invalid or unsupported)
-│   │   ├── ParseError              a GEKKO expression string could not be parsed
+│   │   ├── ParseError              a GEKKO expression or AST is malformed
 │   │   └── UnsupportedFeatureError the model uses a feature outside the supported scope
 │   ├── DomainEvaluationError       a function was evaluated outside its domain
 │   ├── InternalError               a defect in gekko_rust itself
@@ -28,7 +28,7 @@ Exception
 |---|---|---|
 | `GekkoRustError` | base class | catch this to handle everything below except `UnsupportedGekkoVersion` |
 | `ModelError` | before solving | unknown or duplicate name, invalid model structure, a bad option value (for example `RTOL <= 0`, `MAX_ITER` not a whole number) |
-| `ParseError` | before solving | an expression string of the model is malformed |
+| `ParseError` | before solving | an expression or AST of the model is malformed (for example, an equation without a relational operator or a malformed raw string) |
 | `UnsupportedFeatureError` | before solving | the model uses something the Rust path rejects, such as `GEKKO(remote=True)`, `m.Raw`, chemical compounds, or an unsupported option string |
 | `DomainEvaluationError` | before or during solving | `log(0)`, `sqrt(-1)`, division by zero or a non-finite value at the starting point or at the data you supplied. Values are never silently replaced by zero |
 | `InternalError` | any time | a bug in `gekko_rust` (including a caught Rust panic). Please report it with the model |
@@ -87,7 +87,7 @@ Diagnostic kinds (`ErrorKind` in `crates/gekko-rs-core/src/diag.rs`):
 
 | `kind` | Meaning | Raised as |
 |---|---|---|
-| `ParseError` | Malformed expression text | `ParseError` |
+| `ParseError` | Malformed expression or AST (missing/nested relation, or bad raw string) | `ParseError` |
 | `UnknownName` | A name that does not refer to any model entity | `ModelError` |
 | `DuplicateName` | The same name is used by two entities | `ModelError` |
 | `UnsupportedFeature` | A feature outside the supported scope | `UnsupportedFeatureError` |

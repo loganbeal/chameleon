@@ -1,11 +1,17 @@
-# GEKKO 1.3.3 Expression Grammar
+# GEKKO 1.3.3 Expression Grammar (Legacy Reference)
 
-**Status:** v1, implemented by `crates/gekko-rs-gekko/src/{lexer,parser}.rs` · **ADRs:** 0003, 0013
+**Status:** Superseded by direct AST interchange ([ADR-0018](../decisions/0018-direct-ast-from-gekko.md));
+kept as reference for legacy string compatibility (`python/gekko_rust/_expr_compat.py`) and lazy
+`.apm` formatting in `python/gekko/gk_operators.py`. · **ADRs:** 0003 (superseded), 0013 (superseded), 0018
 **Evidence:** GEKKO 1.3.3 source (`gk_operators.py`, `gekko.py`) and the probe output in
 `docs/compatibility/audit/gekko-1.3.3-probe-output.txt`.
 
-This is the authoritative grammar of the strings GEKKO 1.3.3 stores for equations, intermediates,
-and objectives. A change to the parser requires a change here and to contract tests C-01/C-02.
+> **Note:** The Rust frontend (`crates/gekko-rs-gekko`) no longer lexes or parses expression
+> strings. `python/gekko` builds flat AST operation lists directly (see
+> [model-schema.md](model-schema.md) and [ADR-0018](../decisions/0018-direct-ast-from-gekko.md)).
+> The grammar below documents the legacy GEKKO 1.3.3 text format handled on the Python side by
+> `python/gekko_rust/_expr_compat.py` for user-supplied string equations, unpatched GEKKO 1.3.3,
+> and frozen reference fixtures.
 
 ## 1. Lexical grammar
 

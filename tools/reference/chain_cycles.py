@@ -30,9 +30,11 @@ OBJ_TOL = 1e-5
 def solve(raw, state):
     import gekko_rust
 
+    from gekko_rust._expr_compat import normalize_raw
+
     raw = dict(raw, remote=False, solver_options=[], **state)
     try:
-        compiled = gekko_rust._native.compile_raw(raw, "solve")
+        compiled = gekko_rust._native.compile_raw(normalize_raw(raw), "solve")
     except gekko_rust.ModelError as e:
         feats = sorted({d["feature"] or d["kind"] for d in getattr(e, "diagnostics", [])})
         return None, {"blocked": feats}, None

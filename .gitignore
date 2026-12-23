@@ -10,9 +10,6 @@ dist/
 .hypothesis/
 .ruff_cache/
 *.egg-info/
-fuzz/target/
-fuzz/corpus/
-fuzz/artifacts/
 *.tar.gz
 
 # From the GitHub Rust template (initial commit of the GitHub repo)
