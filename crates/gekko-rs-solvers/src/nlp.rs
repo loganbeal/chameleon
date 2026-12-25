@@ -48,6 +48,12 @@ pub trait Nlp {
     fn objective_scale(&self) -> f64 {
         1.0
     }
+    /// Number of leading primal variables that receive quasi-Newton curvature under BFGS /
+    /// L-BFGS (default: all [`Nlp::n`] variables). Trailing linear slacks (such as inequality
+    /// slacks in [`ModelNlp`] or elastic slacks in [`RestorationNlp`]) keep exact zero curvature.
+    fn bfgs_dim(&self) -> usize {
+        self.n()
+    }
     /// For a restoration problem: the inner problem's objective and residuals at the inner part
     /// of `w`. `None` for any other NLP.
     fn inner_point(&mut self, _w: &[f64]) -> Option<Result<(f64, Vec<f64>), ModelError>> {
@@ -334,6 +340,9 @@ impl Nlp for ModelNlp<'_> {
     fn objective_scale(&self) -> f64 {
         self.obj_scale
     }
+    fn bfgs_dim(&self) -> usize {
+        self.free.len()
+    }
     fn hessian(
         &mut self,
         z: &[f64],
@@ -387,6 +396,17 @@ pub const RESTORATION_RHO: f64 = 1000.0;
 impl<'a, P: Nlp + ?Sized> RestorationNlp<'a, P> {
     /// Restoration problem of `inner` at `z_ref` for barrier parameter `mu`.
     pub fn new(inner: &'a mut P, z_ref: &[f64], mu: f64) -> Self {
+        Self::with_hessian(inner, z_ref, mu, true)
+    }
+
+    /// Restoration problem of `inner` at `z_ref` for barrier parameter `mu`, skipping
+    /// `inner.hessian_structure()` when `exact_hessian` is false (BFGS / L-BFGS mode).
+    pub(crate) fn with_hessian(
+        inner: &'a mut P,
+        z_ref: &[f64],
+        mu: f64,
+        exact_hessian: bool,
+    ) -> Self {
         let (n, m) = (inner.n(), inner.m());
         let mut lo = inner.lower().to_vec();
         let mut hi = inner.upper().to_vec();
@@ -397,11 +417,16 @@ impl<'a, P: Nlp + ?Sized> RestorationNlp<'a, P> {
             jac_struct.push((r, n + r)); // −p
             jac_struct.push((r, n + m + r)); // +n
         }
-        let mut hess_struct = inner.hessian_structure().to_vec();
-        let inner_hess_len = hess_struct.len();
-        for i in 0..n {
-            hess_struct.push((i, i));
-        }
+        let (hess_struct, inner_hess_len) = if exact_hessian {
+            let mut hs = inner.hessian_structure().to_vec();
+            let k = hs.len();
+            for i in 0..n {
+                hs.push((i, i));
+            }
+            (hs, k)
+        } else {
+            (Vec::new(), 0)
+        };
         let d2 = z_ref
             .iter()
             .map(|v| {
@@ -500,6 +525,9 @@ impl<P: Nlp + ?Sized> Nlp for RestorationNlp<'_, P> {
             vals[k + 2 * r + 1] = 1.0;
         }
         Ok(())
+    }
+    fn bfgs_dim(&self) -> usize {
+        self.inner.n()
     }
     fn inner_point(&mut self, w: &[f64]) -> Option<Result<(f64, Vec<f64>), ModelError>> {
         Some(self.inner_values(w))

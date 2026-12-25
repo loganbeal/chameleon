@@ -22,6 +22,7 @@ use gekko_rs_linalg::{
     DenseMatrix, Inertia, Ldlt, LinalgError, PivotPolicy, SparseLdlt, MAX_DENSE_N, PIVOT_TOLERANCE,
 };
 
+use crate::bfgs::LowRankHessian;
 use crate::ipm::LinearSolver;
 
 /// Iterative refinement steps inside a sparse solve (on the scaled matrix). None: [`Kkt::solve`]
@@ -51,6 +52,15 @@ enum Backend {
     Sparse(Box<SparseLdlt>),
 }
 
+/// Sherman–Morrison–Woodbury state for `K = K_0 − W̃ M⁻¹ W̃ᵀ`, where `K_0` is the base KKT
+/// matrix (diagonal Hessian `σ I` on `0..nb`), `W̃ = [W; 0]`, `Z = K_0⁻¹ W̃`, and
+/// `C = M − W̃ᵀ Z` is the `(2 l) × (2 l)` capacitance matrix.
+struct LowRankState {
+    hess: LowRankHessian,
+    z_cols: Vec<Vec<f64>>,
+    c_factor: Ldlt,
+}
+
 /// KKT matrix with its current factorization.
 pub(crate) struct Kkt {
     n: usize,
@@ -65,6 +75,8 @@ pub(crate) struct Kkt {
     /// The values of the last factorization, when it was of the Ruiz-scaled `D K D` (for
     /// [`Kkt::increase_quality`]); empty when it was of `K` itself.
     scaled_values: Vec<f64>,
+    /// Active compact L-BFGS Woodbury state when factored via [`Kkt::factor_lbfgs`].
+    low_rank: Option<LowRankState>,
 }
 
 /// Whether a symmetric system of dimension `dim` is factored by the sparse `LDLᵀ` under
@@ -152,6 +164,7 @@ impl Kkt {
             backend,
             factorizations: 0,
             scaled_values: Vec::new(),
+            low_rank: None,
         })
     }
 
@@ -179,24 +192,10 @@ impl Kkt {
         }
     }
 
-    /// Set the values for Hessian `hv`, barrier diagonal `sigma`, Jacobian `jv` and the
-    /// regularizations, then factor. Returns the inertia.
-    pub(crate) fn factor(
-        &mut self,
-        hv: &[f64],
-        sigma: &[f64],
-        jv: &[f64],
-        dw: f64,
-        dc: f64,
-    ) -> Result<Inertia, LinalgError> {
-        let (n, m, nh) = (self.n, self.m, self.n_hess);
-        let nj = self.coords.len() - nh - n - m;
-        self.values[..nh].copy_from_slice(hv);
-        for (v, s) in self.values[nh..nh + n].iter_mut().zip(sigma) {
-            *v = s + dw;
-        }
-        self.values[nh + n..nh + n + nj].copy_from_slice(jv);
-        self.values[nh + n + nj..].iter_mut().for_each(|v| *v = -dc);
+    /// Factor `self.values` on the underlying backend, falling back to symmetric Ruiz
+    /// equilibration when zero pivots appear (except for sparse zero pivots with `dc == 0` and
+    /// constraints present, review R-01).
+    fn factor_base(&mut self, dc: f64) -> Result<Inertia, LinalgError> {
         self.d.iter_mut().for_each(|v| *v = 1.0);
         self.scaled_values.clear();
         // Unscaled first: for the dense code scaling changes Bunch–Kaufman's pivot order and
@@ -210,10 +209,10 @@ impl Kkt {
         // almost always structural (a zero constraint diagonal met before the rows that fill it,
         // as there is no pivoting), and scaling cannot fix a structural zero. Report them now and
         // let the caller add δc instead of spending a second factorization.
-        if dc == 0.0 && m > 0 && matches!(self.backend, Backend::Sparse(_)) {
+        if dc == 0.0 && self.m > 0 && matches!(self.backend, Backend::Sparse(_)) {
             return Ok(inr);
         }
-        let dim = n + m;
+        let dim = self.n + self.m;
         let mut vals = self.values.clone();
         let mut r = vec![0.0f64; dim];
         for _ in 0..PASSES {
@@ -240,9 +239,135 @@ impl Kkt {
             }
         }
         self.factorizations += 1;
-        let r = factor_values(&mut self.backend, &self.coords, &vals);
+        let res = factor_values(&mut self.backend, &self.coords, &vals);
         self.scaled_values = vals;
-        r
+        res
+    }
+
+    /// Attach a compact L-BFGS low-rank term `−W̃ M⁻¹ W̃ᵀ` to the already-factored nonsingular base
+    /// matrix `K_0` (with inertia `inr0`), building `Z = K_0⁻¹ W̃` and factoring the capacitance
+    /// matrix `C = M − W̃ᵀ Z`. Returns the inertia of `K = K_0 − W̃ M⁻¹ W̃ᵀ` via Haynsworth's
+    /// inertia additivity formula: `In(K) = In(K_0) + In(C) − In(M)`.
+    fn attach_low_rank(
+        &mut self,
+        hess: LowRankHessian,
+        inr0: Inertia,
+    ) -> Result<Inertia, LinalgError> {
+        let dim = self.n + self.m;
+        let nb = hess.nb;
+        let rank = hess.rank();
+        let l = hess.pairs();
+        let mut z_cols = Vec::with_capacity(rank);
+        for w_col in &hess.w_cols {
+            let mut z = vec![0.0; dim];
+            z[..nb].copy_from_slice(w_col);
+            self.solve_base_once(&mut z)?;
+            if z.iter().any(|v| !v.is_finite()) {
+                return Err(LinalgError::NonFinite);
+            }
+            z_cols.push(z);
+        }
+        let mut c_mat = DenseMatrix::zeros(rank);
+        for i in 0..rank {
+            for j in 0..=i {
+                let wtz_ij: f64 = hess.w_cols[i]
+                    .iter()
+                    .zip(&z_cols[j][..nb])
+                    .map(|(a, b)| a * b)
+                    .sum();
+                let wtz_ji: f64 = if i == j {
+                    wtz_ij
+                } else {
+                    hess.w_cols[j]
+                        .iter()
+                        .zip(&z_cols[i][..nb])
+                        .map(|(a, b)| a * b)
+                        .sum()
+                };
+                let val = hess.m_mat.get(i, j) - 0.5 * (wtz_ij + wtz_ji);
+                c_mat.set(i, j, val);
+                c_mat.set(j, i, val);
+            }
+        }
+        let c_factor = Ldlt::factor(&c_mat)?;
+        let inr_c = c_factor.inertia();
+        let total_pos = inr0.positive + inr_c.positive;
+        let total_neg = inr0.negative + inr_c.negative;
+        let inr = if inr_c.zero > 0 || total_pos < l || total_neg < l {
+            Inertia {
+                positive: total_pos.saturating_sub(l),
+                negative: total_neg.saturating_sub(l),
+                zero: inr0.zero + inr_c.zero.max(1),
+            }
+        } else {
+            Inertia {
+                positive: total_pos - l,
+                negative: total_neg - l,
+                zero: inr0.zero,
+            }
+        };
+        self.low_rank = Some(LowRankState {
+            hess,
+            z_cols,
+            c_factor,
+        });
+        Ok(inr)
+    }
+
+    /// Set the values for Hessian `hv`, barrier diagonal `sigma`, Jacobian `jv` and the
+    /// regularizations, then factor. Returns the inertia.
+    pub(crate) fn factor(
+        &mut self,
+        hv: &[f64],
+        sigma: &[f64],
+        jv: &[f64],
+        dw: f64,
+        dc: f64,
+    ) -> Result<Inertia, LinalgError> {
+        let (n, m, nh) = (self.n, self.m, self.n_hess);
+        let nj = self.coords.len() - nh - n - m;
+        self.values[..nh].copy_from_slice(hv);
+        for (v, s) in self.values[nh..nh + n].iter_mut().zip(sigma) {
+            *v = s + dw;
+        }
+        self.values[nh + n..nh + n + nj].copy_from_slice(jv);
+        self.values[nh + n + nj..].iter_mut().for_each(|v| *v = -dc);
+        self.low_rank = None;
+        self.factor_base(dc)
+    }
+
+    /// Factor the KKT system with a compact L-BFGS Hessian `B = sigma_diag I − W M⁻¹ Wᵀ` on the
+    /// leading `nb` variables (`self.n_hess` must be 0). When `low_rank` is `Some`, solves
+    /// `Z = K_0⁻¹ W̃` and factors `C = M − W̃ᵀ Z` for Sherman–Morrison–Woodbury solves.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn factor_lbfgs(
+        &mut self,
+        sigma_diag: f64,
+        nb: usize,
+        low_rank: Option<&LowRankHessian>,
+        sigma: &[f64],
+        jv: &[f64],
+        dw: f64,
+        dc: f64,
+    ) -> Result<Inertia, LinalgError> {
+        debug_assert_eq!(self.n_hess, 0);
+        let (n, m) = (self.n, self.m);
+        let nj = self.coords.len() - n - m;
+        for (k, (v, &s)) in self.values[..n].iter_mut().zip(sigma).enumerate() {
+            let h_diag = if k < nb { sigma_diag } else { 0.0 };
+            *v = h_diag + s + dw;
+        }
+        self.values[n..n + nj].copy_from_slice(jv);
+        self.values[n + nj..].iter_mut().for_each(|v| *v = -dc);
+        self.low_rank = None;
+        let inr0 = self.factor_base(dc)?;
+        if inr0.zero > 0 {
+            return Ok(inr0);
+        }
+        match low_rank {
+            Some(lr) if lr.rank() > 0 => self.attach_low_rank(lr.clone(), inr0),
+            _ => Ok(inr0),
+        }
     }
 
     /// Refactor the same matrix with threshold pivoting on every unstable pivot, when the last
@@ -251,28 +376,40 @@ impl Kkt {
     /// or `None` when there is nothing to improve (dense backend, pivoting off, a stable or
     /// already pivoted factor) or the pivoted elimination gave up and the static factor stays.
     pub(crate) fn increase_quality(&mut self) -> Result<Option<Inertia>, LinalgError> {
-        let Backend::Sparse(s) = &mut self.backend else {
-            return Ok(None);
+        let inr0 = {
+            let Backend::Sparse(s) = &mut self.backend else {
+                return Ok(None);
+            };
+            if !s.static_unstable() {
+                return Ok(None);
+            }
+            let policy = s.pivot_policy();
+            s.set_pivot_policy(PivotPolicy::Always);
+            let vals = if self.scaled_values.is_empty() {
+                &self.values
+            } else {
+                &self.scaled_values
+            };
+            self.factorizations += 1;
+            let r = s.factor(vals);
+            s.set_pivot_policy(policy);
+            let inr = r?;
+            if s.pivot_stats().is_none() {
+                return Ok(None);
+            }
+            inr
         };
-        if !s.static_unstable() {
-            return Ok(None);
+        if let Some(prev) = self.low_rank.take() {
+            if inr0.zero > 0 {
+                return Ok(Some(inr0));
+            }
+            return Ok(Some(self.attach_low_rank(prev.hess, inr0)?));
         }
-        let policy = s.pivot_policy();
-        s.set_pivot_policy(PivotPolicy::Always);
-        let vals = if self.scaled_values.is_empty() {
-            &self.values
-        } else {
-            &self.scaled_values
-        };
-        self.factorizations += 1;
-        let r = s.factor(vals);
-        s.set_pivot_policy(policy);
-        let inr = r?;
-        Ok(s.pivot_stats().is_some().then_some(inr))
+        Ok(Some(inr0))
     }
 
-    /// One solve with the last factorization (of `D K D` when it was rescaled).
-    fn solve_once(&self, b: &mut [f64]) -> Result<(), LinalgError> {
+    /// One solve with the base factorization `K_0` (of `D K_0 D` when it was rescaled).
+    fn solve_base_once(&self, b: &mut [f64]) -> Result<(), LinalgError> {
         for (v, d) in b.iter_mut().zip(&self.d) {
             *v *= d;
         }
@@ -289,13 +426,52 @@ impl Kkt {
         Ok(())
     }
 
-    /// `K x` with the unscaled values of the last factorization.
+    /// One solve with the last factorization (including Sherman–Morrison–Woodbury when L-BFGS is
+    /// active).
+    fn solve_once(&self, b: &mut [f64]) -> Result<(), LinalgError> {
+        self.solve_base_once(b)?;
+        if let Some(lr) = &self.low_rank {
+            let nb = lr.hess.nb;
+            let mut v: Vec<f64> = lr
+                .hess
+                .w_cols
+                .iter()
+                .map(|col| -col.iter().zip(&b[..nb]).map(|(a, c)| a * c).sum::<f64>())
+                .collect();
+            lr.c_factor.solve(&mut v)?;
+            for (z_col, &vi) in lr.z_cols.iter().zip(&v) {
+                for (bi, &zi) in b.iter_mut().zip(z_col) {
+                    *bi -= vi * zi;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `K x` with the unscaled values of the last factorization (including the L-BFGS low-rank
+    /// term `−W M⁻¹ Wᵀ` when active).
     fn mul(&self, x: &[f64]) -> Vec<f64> {
         let mut y = vec![0.0; x.len()];
         for (&(i, j), &v) in self.coords.iter().zip(&self.values) {
             y[i] += v * x[j];
             if i != j {
                 y[j] += v * x[i];
+            }
+        }
+        if let Some(lr) = &self.low_rank {
+            let nb = lr.hess.nb;
+            let mut wt_x: Vec<f64> = lr
+                .hess
+                .w_cols
+                .iter()
+                .map(|col| col.iter().zip(&x[..nb]).map(|(a, c)| a * c).sum::<f64>())
+                .collect();
+            if lr.hess.m_factor.solve(&mut wt_x).is_ok() {
+                for (col, &c) in lr.hess.w_cols.iter().zip(&wt_x) {
+                    for (yi, &wi) in y[..nb].iter_mut().zip(col) {
+                        *yi -= wi * c;
+                    }
+                }
             }
         }
         y
@@ -506,5 +682,73 @@ mod tests {
         k.factor(&[], &[1.0, 1.0], &[], 0.0, 0.0).unwrap();
         let mut b = [f64::NAN, 1.0];
         assert!(matches!(k.solve(&mut b), Err(LinalgError::NonFinite)));
+    }
+
+    /// Compact L-BFGS via Sherman–Morrison–Woodbury matches an explicit KKT assembly of
+    /// `[[B + Σ + δw I, Jᵀ], [J, −δc I]]` (with `B` on the leading `nb` variables and 0 on
+    /// trailing slacks) in inertia, `K x`, and solved vector across every linear solver backend.
+    #[test]
+    fn factor_lbfgs_matches_explicit_kkt_on_all_backends() {
+        use crate::bfgs::CompactLbfgs;
+
+        let (n, nb, m) = (4, 3, 2); // 3 primal variables + 1 slack, 2 constraints
+        let jac_coords = [(0, 0), (0, 1), (0, 3), (1, 1), (1, 2)];
+        let jv = [1.5, -0.7, -1.0, 0.8, 2.0];
+        let sigma = [0.5, 2.0, 0.1, 3.0];
+        let (dw, dc) = (0.05, 1e-6);
+
+        let mut lbfgs = CompactLbfgs::new(nb, 4);
+        lbfgs.update(&[1.0, 0.2, -0.3], &[3.0, 1.1, -0.8], 1.0);
+        lbfgs.update(&[-0.4, 1.2, 0.5], &[-0.9, 4.2, 1.7], 1.0);
+        let lr = lbfgs.low_rank().expect("two pairs");
+
+        // Build explicit dense K = [[B + Σ + δw I, Jᵀ], [J, −δc I]].
+        let mut explicit = DenseMatrix::zeros(n + m);
+        for col in 0..nb {
+            let mut e = vec![0.0; nb];
+            e[col] = 1.0;
+            let b_col = lr.mul_vec(&e);
+            for (row, &val) in b_col.iter().enumerate() {
+                explicit.set(row, col, val);
+            }
+        }
+        for (i, &s) in sigma.iter().enumerate() {
+            explicit.add(i, i, s + dw);
+        }
+        for (&(r, c), &v) in jac_coords.iter().zip(&jv) {
+            explicit.set(n + r, c, v);
+            explicit.set(c, n + r, v);
+        }
+        for r in 0..m {
+            explicit.set(n + r, n + r, -dc);
+        }
+        let fac_exp = Ldlt::factor(&explicit).unwrap();
+        let b = [1.0, -2.5, 0.7, 3.1, -0.4, 1.8];
+        let mut x_exp = b.to_vec();
+        fac_exp.solve(&mut x_exp).unwrap();
+
+        for choice in [
+            LinearSolver::Dense,
+            LinearSolver::Sparse,
+            LinearSolver::SparseStatic,
+        ] {
+            let mut k = Kkt::new(n, m, &[], &jac_coords, choice).unwrap();
+            let inr = k
+                .factor_lbfgs(lbfgs.sigma(), nb, Some(&lr), &sigma, &jv, dw, dc)
+                .unwrap();
+            assert_eq!(inr, fac_exp.inertia(), "{choice:?}");
+            // Matrix-vector product K x_exp == b.
+            let kx = k.mul(&x_exp);
+            for (a, c) in kx.iter().zip(&b) {
+                assert!((a - c).abs() < 1e-11, "{choice:?}: {kx:?} vs {b:?}");
+            }
+            // Solve K x == b matches explicit solve.
+            let mut x = b.to_vec();
+            let ratio = k.solve(&mut x).unwrap();
+            assert!(ratio <= RESIDUAL_RATIO_MAX, "{choice:?}: ratio {ratio:e}");
+            for (a, c) in x.iter().zip(&x_exp) {
+                assert!((a - c).abs() < 1e-11, "{choice:?}: {x:?} vs {x_exp:?}");
+            }
+        }
     }
 }

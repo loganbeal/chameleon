@@ -172,7 +172,9 @@ def _print_log(res: RustSolveResult, compiled: Any) -> None:
     print("-" * 74)
     print(f" gekko_rust: Rust interior-point solver ({res.options['algorithm']} method, ADR-0007)")
     print(f" Variables: {n_free}   Constraints: {compiled.num_constraints}")
-    print(f" Options: tol={res.options['tol']:g} max_iter={res.options['max_iter']}")
+    hess = res.options.get("hessian_approximation", "exact")
+    hess_note = f" hessian={hess}" if hess != "exact" else ""
+    print(f" Options: tol={res.options['tol']:g} max_iter={res.options['max_iter']}{hess_note}")
     cold = getattr(compiled, "cold_start", None)
     if cold is not None:
         n, failed = cold
@@ -323,6 +325,8 @@ def solve(
     debug: int = 1,
     algorithm: str = "filter",
     linear_solver: str = "auto",
+    hessian_approximation: str | None = None,
+    limited_memory_max_history: int | None = None,
 ) -> RustSolveResult:
     """Solve the GEKKO model ``m`` in Rust (IMODE 1 to 9) and write the results back.
 
@@ -339,6 +343,9 @@ def solve(
     ``linear_solver`` is ``"auto"`` (dense up to n + m = 50, sparse above), ``"dense"``,
     ``"sparse"`` (with a threshold-pivoting fallback for zero and small pivots; ADR-0016) or
     ``"sparse-static"`` (the sparse factorization without pivoting).
+    ``hessian_approximation`` is ``"exact"`` (default), ``"limited-memory"`` (compact L-BFGS)
+    or ``"bfgs"`` (dense damped BFGS); ``None`` honours ``m.solver_options`` (default ``"exact"``).
+    ``limited_memory_max_history`` sets the L-BFGS memory length (default 6).
     """
     raw = extract(m)
     compiled = _native.compile_raw(raw, "solve")
@@ -357,10 +364,21 @@ def solve(
         log=True,
         algorithm=algorithm,
         linear_solver=linear_solver,
+        hessian_approximation=hessian_approximation,
+        limited_memory_max_history=limited_memory_max_history,
     )
+    options["hessian_approximation"] = report.get("hessian_approximation", "exact")
     retry = None
     if algorithm == "filter" and not report["success"]:
-        retried = _sequential_retry(raw, compiled, report, options, linear_solver)
+        retried = _sequential_retry(
+            raw,
+            compiled,
+            report,
+            options,
+            linear_solver,
+            hessian_approximation=hessian_approximation,
+            limited_memory_max_history=limited_memory_max_history,
+        )
         if retried is not None:
             report, retry = retried
     res = RustSolveResult(report, compiled, p, options)
@@ -439,7 +457,15 @@ def _global(raw: dict, name: str, default: float) -> float:
         return default
 
 
-def _sequential_retry(raw: dict, compiled: Any, report: dict, options: dict, linear_solver: str):
+def _sequential_retry(
+    raw: dict,
+    compiled: Any,
+    report: dict,
+    options: dict,
+    linear_solver: str,
+    hessian_approximation: str | None = None,
+    limited_memory_max_history: int | None = None,
+):
     """IMODE 4 only (assumption A-31): a simulation whose simultaneous solve ends
     ``locally_infeasible`` from GEKKO's starting point is solved once more, starting from the
     interval-by-interval solution that COLDSTART = 2 computes (``gekko_rs_solvers::sequential``).
@@ -481,6 +507,8 @@ def _sequential_retry(raw: dict, compiled: Any, report: dict, options: dict, lin
         max_iter=iters_left,
         max_time=time_left,
         linear_solver=linear_solver,
+        hessian_approximation=hessian_approximation,
+        limited_memory_max_history=limited_memory_max_history,
     )
     start = seq.solve(log=False, **kw)
     retry["sequential_status"] = start["status"]

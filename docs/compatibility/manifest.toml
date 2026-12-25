@@ -2078,9 +2078,10 @@ status = "supported-limited"
 tests = [
   "tests/python/test_integer.py::test_minlp_options_from_the_corpus_are_read",
   "tests/python/test_integer.py::test_unknown_solver_option_is_rejected",
+  "tests/python/test_solve.py::test_hessian_approximation_via_solver_options",
 ]
-limitations = "Only APOPT's minlp_* keys and nlp_maximum_iterations (A-39), and the shooting keys in IMODE 7-9 (A-35); any other string is rejected by name"
-notes = "IPOPT options (linear_solver, hessian_approximation, ...) are not forwarded"
+limitations = "Only APOPT's minlp_* keys and nlp_maximum_iterations (A-39), IPOPT's hessian_approximation and limited_memory_max_history, nlp_starts (A-51), and the shooting keys in IMODE 7-9 (A-35); any other string is rejected by name"
+notes = "Other IPOPT options (linear_solver, max_iter, ...) are not forwarded"
 
 
 # ======================================================================

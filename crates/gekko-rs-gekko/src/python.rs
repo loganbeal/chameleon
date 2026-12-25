@@ -23,7 +23,10 @@ use gekko_rs_solvers::shooting::{simulate_shooting, solve_bvp, Shooting, Shootin
 use gekko_rs_solvers::shooting_ocp::{
     solve_shooting, HessianMode, InputSource, OcpLayout, ShootingOcp,
 };
-use gekko_rs_solvers::{Algorithm, LinearSolver, MuStrategy, SolveOptions, SolveStatus};
+use gekko_rs_solvers::{
+    Algorithm, HessianApproximation, LinearSolver, MuStrategy, SolveOptions, SolveStatus,
+    DEFAULT_LBFGS_HISTORY,
+};
 use pyo3::create_exception;
 use pyo3::exceptions::{PyException, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -513,6 +516,8 @@ pub struct PyCompiledModel {
     minlp: MinlpOptions,
     /// Starting points of a model without integer variables (`nlp_starts`, A-51).
     nlp_starts: usize,
+    /// Lagrangian Hessian approximation from `m.solver_options`.
+    hessian_approximation: HessianApproximation,
     /// Remarks of the transcription (a tie dropped because both sides are one copy).
     notes: Vec<String>,
 }
@@ -1393,8 +1398,22 @@ impl PyCompiledModel {
     /// stored initial point is used unless `x` is given. Never raises on a solver failure: the
     /// caller decides (the GEKKO adapter raises when `debug >= 1`). `mu_strategy` is `"adaptive"`
     /// (IPOPT's adaptive barrier update with the probing oracle), `"adaptive-quality-function"`
-    /// (the same with IPOPT's quality-function oracle) or `"monotone"`.
-    #[pyo3(signature = (x=None, p=None, tol=1e-6, max_iter=250, max_time=1e20, log=true, algorithm="filter", linear_solver="auto", mu_strategy="adaptive"))]
+    /// (the same with IPOPT's quality-function oracle) or `"monotone"`. `hessian_approximation`
+    /// is `"exact"`, `"limited-memory"` (L-BFGS) or `"bfgs"` (dense damped BFGS); `None` uses
+    /// whatever `m.solver_options` set (default `"exact"`).
+    #[pyo3(signature = (
+        x=None,
+        p=None,
+        tol=1e-6,
+        max_iter=250,
+        max_time=1e20,
+        log=true,
+        algorithm="filter",
+        linear_solver="auto",
+        mu_strategy="adaptive",
+        hessian_approximation=None,
+        limited_memory_max_history=None
+    ))]
     #[allow(clippy::too_many_arguments)]
     fn solve<'py>(
         &self,
@@ -1408,6 +1427,8 @@ impl PyCompiledModel {
         algorithm: &str,
         linear_solver: &str,
         mu_strategy: &str,
+        hessian_approximation: Option<&str>,
+        limited_memory_max_history: Option<usize>,
     ) -> PyResult<Bound<'py, PyDict>> {
         guarded(|| {
             let (x, p) = self.point(x, p);
@@ -1453,6 +1474,35 @@ impl PyCompiledModel {
                     )))
                 }
             };
+            if matches!(limited_memory_max_history, Some(0)) {
+                return Err(PyValueError::new_err(
+                    "limited_memory_max_history must be a whole number >= 1",
+                ));
+            }
+            let default_history = match self.hessian_approximation {
+                HessianApproximation::LimitedMemory { history } => history,
+                _ => DEFAULT_LBFGS_HISTORY,
+            };
+            let hessian_approximation = match hessian_approximation {
+                None => match self.hessian_approximation {
+                    HessianApproximation::LimitedMemory { history } => {
+                        HessianApproximation::LimitedMemory {
+                            history: limited_memory_max_history.unwrap_or(history),
+                        }
+                    }
+                    other => other,
+                },
+                Some("exact") => HessianApproximation::Exact,
+                Some("limited-memory") => HessianApproximation::LimitedMemory {
+                    history: limited_memory_max_history.unwrap_or(default_history),
+                },
+                Some("bfgs") => HessianApproximation::Bfgs,
+                Some(other) => {
+                    return Err(PyValueError::new_err(format!(
+                        "hessian_approximation must be 'exact', 'limited-memory' or 'bfgs', got {other:?}"
+                    )))
+                }
+            };
             if let Some(plan) = &self.shooting {
                 return self.shoot(py, plan, &x, &p, tol, max_time);
             }
@@ -1464,6 +1514,7 @@ impl PyCompiledModel {
                 algorithm,
                 linear_solver,
                 mu_strategy,
+                hessian_approximation,
             };
             let mut stats = None;
             let mut costates: Vec<Vec<f64>> = Vec::new();
@@ -1548,6 +1599,12 @@ impl PyCompiledModel {
             d.set_item("complementarity", r.complementarity)?;
             d.set_item("scaled_error", r.scaled_error)?;
             d.set_item("solve_time", r.solve_time)?;
+            let hess_label = match opts.hessian_approximation {
+                HessianApproximation::Exact => "exact",
+                HessianApproximation::LimitedMemory { .. } => "limited-memory",
+                HessianApproximation::Bfgs => "bfgs",
+            };
+            d.set_item("hessian_approximation", hess_label)?;
             let rows = PyList::empty(py);
             for it in &r.log {
                 rows.append((
@@ -1655,6 +1712,7 @@ fn compile_raw(
         // Errors in the options are reported by lowering (LowerPurpose::Solve).
         let minlp = minlp_settings(&raw, &mut Vec::new());
         let nlp_starts = crate::lower::nlp_starts(&raw);
+        let hessian_approximation = crate::lower::hessian_approximation(&raw);
         let purpose = self::purpose(purpose)?;
         // IMODE 8 and 9 build the IMODE 5 and 6 problems on the grid points (NODES = 2) and
         // solve them by shooting (shooting.md §5, A-36).
@@ -1734,6 +1792,7 @@ fn compile_raw(
                         .map_or(500, |v| v as usize),
                     max_time,
                     log: false,
+                    hessian_approximation,
                     ..SolveOptions::default()
                 };
                 if let Some(s) = py
@@ -1975,6 +2034,7 @@ fn compile_raw(
             ocp,
             minlp,
             nlp_starts,
+            hessian_approximation,
             notes,
         })
     })

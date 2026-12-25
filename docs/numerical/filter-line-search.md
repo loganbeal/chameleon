@@ -130,6 +130,34 @@ zero-pivot policy of ADR-0016 pivots only on zero pivots) is refactored once per
 threshold pivoting on every unstable pivot (`Kkt::increase_quality`), and the solve is repeated.
 If the pivoted factor shows a different inertia, the inertia correction goes on from it.
 
+### 3.1 Optional quasi-Newton Hessian approximations (`bfgs.rs`)
+
+By default (`HessianApproximation::Exact`) the KKT matrix uses exact second derivatives from
+`Nlp::hessian`. Two derivative-free second-order options avoid evaluating `Nlp::hessian` altogether
+(both in the main loop and inside feasibility restoration), using the primal step
+`s_k = z_{k+1} − z_k` and Lagrangian gradient difference
+`y_k = (∇f(z_{k+1}) + J(z_{k+1})ᵀ λ_{k+1}) − (∇f(z_k) + J(z_k)ᵀ λ_{k+1})` on the leading
+`nb = nlp.bfgs_dim()` variables (leaving trailing linear inequality and elastic slacks at exact
+zero curvature):
+
+- **Limited-memory BFGS** (`HessianApproximation::LimitedMemory { history }`, default `history = 6`;
+  IPOPT `hessian_approximation limited-memory`, `limited_memory_max_history N`): compact
+  representation `B_k = σ_k I − W_k M_k⁻¹ W_kᵀ` of R. H. Byrd, J. Nocedal, and R. B. Schnabel,
+  *Math. Program.* 63 (1994) 129–156, Theorem 2.2. Each stored pair is normalized by
+  `1 / √(s_jᵀ r_j)` so `M_k` stays `O(1)`. Steps with clear positive curvature
+  (`sᵀy > 1e-8 ‖s‖ ‖y‖`) enter undamped with Shanno–Phua scaling `σ = clamp(yᵀy / sᵀy, 1e-8, 1e8)`;
+  non-positive or near-zero curvature steps use Powell damping against `B_k s` so `B_k ≻ 0` is
+  preserved. The KKT system is factored on the diagonal-Hessian base matrix `K_0` (no Hessian
+  fill-in) and solved via Sherman–Morrison–Woodbury with the `(2 l) × (2 l)` capacitance matrix
+  `C = M_k − W̃ᵀ K_0⁻¹ W̃`; exact inertia is tracked by Haynsworth's formula
+  `In(K) = In(K_0) + In(C) − In(M_k)`. Iterative refinement checks the exact residual against
+  `K = K_0 − W̃ M_k⁻¹ W̃ᵀ`.
+- **Full damped BFGS** (`HessianApproximation::Bfgs`; `hessian_approximation bfgs`): dense
+  `nb × nb` damped BFGS (Powell 1978; Nocedal & Wright, Procedure 18.2, with Shanno–Phua initial
+  scaling).
+
+Both approximations reset on feasibility-restoration return and watchdog rollback.
+
 ## 4. Filter line search (W&B §2.3–2.4)
 
 θ(z) = ‖g(z)‖₁, φ_μ(z) = f(z) − μ Σ ln(bound distances) + κ_d μ Σ (distance to the one finite

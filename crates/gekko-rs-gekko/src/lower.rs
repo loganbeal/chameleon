@@ -20,6 +20,7 @@ use gekko_rs_core::model::{
 use gekko_rs_core::transcribe::{replicate, transcribe, Transcription};
 use gekko_rs_core::{Func, Model, ModelBuilder, Table};
 use gekko_rs_solvers::minlp::{BranchMethod, MinlpOptions};
+use gekko_rs_solvers::{HessianApproximation, DEFAULT_LBFGS_HISTORY};
 use std::collections::{BTreeMap, HashMap};
 
 /// Why the model is being lowered; some checks only matter for solving.
@@ -1958,9 +1959,38 @@ pub fn nlp_starts(raw: &RawModel) -> usize {
         .map_or(1, |x| x as usize)
 }
 
-/// The branch-and-bound settings from APOPT's `minlp_*` and `nlp_maximum_iterations` strings in
-/// `m.solver_options` (contracts A-39, ADR-0017), with the defaults of [`MinlpOptions`]. Any
-/// other string is reported in `diags`: IPOPT/APOPT options are not forwarded.
+/// Lagrangian Hessian approximation from `m.solver_options` (`hessian_approximation
+/// exact|limited-memory|bfgs` and `limited_memory_max_history N`). Defaults to
+/// [`HessianApproximation::Exact`]; invalid entries are reported by [`minlp_settings`].
+pub fn hessian_approximation(raw: &RawModel) -> HessianApproximation {
+    let mut mode: Option<&str> = None;
+    let mut history = DEFAULT_LBFGS_HISTORY;
+    for opt in &raw.solver_options {
+        let words: Vec<&str> = opt.split_whitespace().collect();
+        match words.as_slice() {
+            ["hessian_approximation", v @ ("exact" | "limited-memory" | "bfgs")] => {
+                mode = Some(*v);
+            }
+            ["limited_memory_max_history", v] => {
+                if let Ok(x) = v.parse::<f64>() {
+                    if x >= 1.0 && x.fract() == 0.0 {
+                        history = x as usize;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    match mode {
+        Some("limited-memory") => HessianApproximation::LimitedMemory { history },
+        Some("bfgs") => HessianApproximation::Bfgs,
+        _ => HessianApproximation::Exact,
+    }
+}
+
+/// The branch-and-bound and NLP solver settings from `m.solver_options` (contracts A-39,
+/// ADR-0017, A-51), with the defaults of [`MinlpOptions`]. Any other string is reported in
+/// `diags`: unrecognized IPOPT/APOPT options are not forwarded.
 pub fn minlp_settings(raw: &RawModel, diags: &mut Vec<Diagnostic>) -> MinlpOptions {
     let mut o = MinlpOptions::default();
     for opt in &raw.solver_options {
@@ -1971,7 +2001,7 @@ pub fn minlp_settings(raw: &RawModel, diags: &mut Vec<Diagnostic>) -> MinlpOptio
                 "model.solver_options",
             )
             .entity("m.solver_options")
-            .remedy("the Rust solver reads only minlp_maximum_iterations, minlp_max_iter_with_int_sol, minlp_as_nlp, minlp_branch_method, minlp_integer_tol, minlp_gap_tol, minlp_print_level, nlp_maximum_iterations and the Rust-only minlp_root_starts, minlp_node_starts and nlp_starts")
+            .remedy("the Rust solver reads only minlp_maximum_iterations, minlp_max_iter_with_int_sol, minlp_as_nlp, minlp_branch_method, minlp_integer_tol, minlp_gap_tol, minlp_print_level, nlp_maximum_iterations, hessian_approximation, limited_memory_max_history and the Rust-only minlp_root_starts, minlp_node_starts and nlp_starts")
         };
         let count = |v: &str| {
             v.parse::<f64>()
@@ -2008,6 +2038,15 @@ pub fn minlp_settings(raw: &RawModel, diags: &mut Vec<Diagnostic>) -> MinlpOptio
                 Some(x) if x > 1.0 && raw.variables.iter().chain(&raw.parameters).any(|e| e.integer) => diags.push(bad(
                     "a model with integer variables is searched by branch and bound; use minlp_root_starts and minlp_node_starts",
                 )),
+                Some(_) => {}
+                None => diags.push(bad("expected a whole number ≥ 1")),
+            },
+            // Lagrangian Hessian approximation (read by `hessian_approximation`).
+            ["hessian_approximation", "exact" | "limited-memory" | "bfgs"] => {}
+            ["hessian_approximation", _] => {
+                diags.push(bad("expected 'exact', 'limited-memory' or 'bfgs'"))
+            }
+            ["limited_memory_max_history", v] => match count(v) {
                 Some(_) => {}
                 None => diags.push(bad("expected a whole number ≥ 1")),
             },
@@ -6216,6 +6255,70 @@ mod tests {
         let mut diags = Vec::new();
         minlp_settings(&r, &mut diags);
         assert!(diags.is_empty());
+    }
+
+    #[test]
+    fn hessian_approximation_is_read_and_validated() {
+        let mut r = base();
+        assert_eq!(hessian_approximation(&r), HessianApproximation::Exact);
+
+        r.solver_options = vec!["hessian_approximation limited-memory".into()];
+        let mut diags = Vec::new();
+        minlp_settings(&r, &mut diags);
+        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(
+            hessian_approximation(&r),
+            HessianApproximation::LimitedMemory {
+                history: DEFAULT_LBFGS_HISTORY
+            }
+        );
+
+        r.solver_options = vec![
+            "hessian_approximation limited-memory".into(),
+            "limited_memory_max_history 12".into(),
+        ];
+        minlp_settings(&r, &mut diags);
+        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(
+            hessian_approximation(&r),
+            HessianApproximation::LimitedMemory { history: 12 }
+        );
+
+        r.solver_options = vec!["hessian_approximation bfgs".into()];
+        minlp_settings(&r, &mut diags);
+        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(hessian_approximation(&r), HessianApproximation::Bfgs);
+
+        r.solver_options = vec!["hessian_approximation exact".into()];
+        minlp_settings(&r, &mut diags);
+        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(hessian_approximation(&r), HessianApproximation::Exact);
+
+        for (opt, text) in [
+            (
+                "hessian_approximation sr1",
+                "expected 'exact', 'limited-memory' or 'bfgs'",
+            ),
+            (
+                "limited_memory_max_history 0",
+                "expected a whole number ≥ 1",
+            ),
+            (
+                "limited_memory_max_history 2.5",
+                "expected a whole number ≥ 1",
+            ),
+        ] {
+            r.solver_options = vec![opt.into()];
+            let mut diags = Vec::new();
+            minlp_settings(&r, &mut diags);
+            assert_eq!(diags.len(), 1, "{opt}");
+            assert_eq!(diags[0].feature.as_deref(), Some("model.solver_options"));
+            assert!(
+                diags[0].message.contains(text),
+                "{opt}: {}",
+                diags[0].message
+            );
+        }
     }
 
     /// Lower IMODE 6 with equation `eq` over Var `x`, Var `y` (after `tweak`) and return

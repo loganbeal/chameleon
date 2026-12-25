@@ -16,6 +16,8 @@ use gekko_rs_autodiff::{AdWorkspace, DiffModel};
 use gekko_rs_core::diag::{Diagnostic, ErrorKind, ModelError};
 use gekko_rs_linalg::{DenseMatrix, Ldlt, LinalgError};
 
+use crate::bfgs::HessianApproximation;
+
 /// Solver options (GEKKO option names in parentheses).
 #[derive(Clone, Debug)]
 pub struct SolveOptions {
@@ -33,6 +35,8 @@ pub struct SolveOptions {
     pub linear_solver: LinearSolver,
     /// Barrier parameter update of the filter method (default: adaptive, as APMonitor's IPOPT).
     pub mu_strategy: MuStrategy,
+    /// Lagrangian Hessian approximation of the filter method (default: exact second derivatives).
+    pub hessian_approximation: HessianApproximation,
 }
 
 /// Barrier parameter update of the filter method (IPOPT option `mu_strategy`;
@@ -85,6 +89,7 @@ impl Default for SolveOptions {
             algorithm: Algorithm::Filter,
             linear_solver: LinearSolver::Auto,
             mu_strategy: MuStrategy::Adaptive,
+            hessian_approximation: HessianApproximation::Exact,
         }
     }
 }
@@ -444,6 +449,14 @@ fn solve_impl(
             "complementarity conditions (GEKKO pwl objects) need the filter method; the interim method is an oracle for smooth models only",
         )
         .feature("solver.interim_complementarity")
+        .into());
+    }
+    if opts.hessian_approximation != HessianApproximation::Exact {
+        return Err(Diagnostic::new(
+            ErrorKind::UnsupportedFeature,
+            "BFGS / limited-memory Hessian approximations need the filter method; the interim method is an oracle with exact Hessians only",
+        )
+        .feature("solver.interim_hessian_approximation")
         .into());
     }
     let start = Instant::now();

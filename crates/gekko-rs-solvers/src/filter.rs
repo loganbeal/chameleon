@@ -20,6 +20,7 @@ use gekko_rs_autodiff::DiffModel;
 use gekko_rs_core::diag::ModelError;
 use gekko_rs_linalg::{DenseMatrix, Ldlt, LinalgError, SparseLdlt};
 
+use crate::bfgs::{CompactLbfgs, DenseBfgs, HessianApproximation, LowRankHessian};
 use crate::kkt::{Kkt, RESIDUAL_RATIO_MAX, RESIDUAL_RATIO_SINGULAR};
 
 /// A solve whose residual ratio stays above this after refinement, stronger pivoting and one
@@ -822,6 +823,54 @@ fn quality_function_mu<'a>(
     })
 }
 
+/// Per-run Hessian state for [`run`]: exact second derivatives, dense damped BFGS, or compact
+/// limited-memory BFGS.
+enum HessianState {
+    Exact { hv: Vec<f64>, hv_next: Vec<f64> },
+    DenseBfgs { bfgs: DenseBfgs, hv: Vec<f64> },
+    Lbfgs { lbfgs: CompactLbfgs },
+}
+
+impl HessianState {
+    fn reset(&mut self) {
+        match self {
+            HessianState::Exact { .. } => {}
+            HessianState::DenseBfgs { bfgs, .. } => bfgs.reset(),
+            HessianState::Lbfgs { lbfgs } => lbfgs.reset(),
+        }
+    }
+
+    /// Update the quasi-Newton Hessian approximation after moving from `(z_old, e_old)` to
+    /// `(z_new, e_new)` with updated constraint multipliers `lambda_new`.
+    #[allow(clippy::too_many_arguments)]
+    fn update(
+        &mut self,
+        nlp: &dyn Nlp,
+        nb_bfgs: usize,
+        z_old: &[f64],
+        e_old: &Ev,
+        z_new: &[f64],
+        e_new: &Ev,
+        lambda_new: &[f64],
+    ) {
+        if matches!(self, HessianState::Exact { .. }) || nb_bfgs == 0 {
+            return;
+        }
+        let jt_old = jt_mul(nlp, &e_old.jac, lambda_new);
+        let jt_new = jt_mul(nlp, &e_new.jac, lambda_new);
+        let s: Vec<f64> = (0..nb_bfgs).map(|k| z_new[k] - z_old[k]).collect();
+        let y: Vec<f64> = (0..nb_bfgs)
+            .map(|k| (e_new.grad[k] + jt_new[k]) - (e_old.grad[k] + jt_old[k]))
+            .collect();
+        let z_scale = inf_norm(&z_new[..nb_bfgs]);
+        match self {
+            HessianState::DenseBfgs { bfgs, .. } => bfgs.update(&s, &y, z_scale),
+            HessianState::Lbfgs { lbfgs } => lbfgs.update(&s, &y, z_scale),
+            HessianState::Exact { .. } => {}
+        }
+    }
+}
+
 /// One run of Algorithm A on `nlp`. With a `hook` the run is a restoration phase: it returns
 /// [`Exit::Returned`] as soon as the inner point is acceptable, and a failed line search ends it
 /// instead of starting another restoration.
@@ -855,12 +904,36 @@ fn run(
         theta_max: 1e4 * theta0.max(1.0),
     };
     let mut delta_w_last = 0.0;
-    let mut hv = vec![0.0; nlp.hessian_structure().len()];
-    let mut hv_next = hv.clone();
+    let nb_bfgs = nlp.bfgs_dim().min(n);
+    let (hess_struct, mut hess_state) = match opts.hessian_approximation {
+        HessianApproximation::Exact => {
+            let hs = nlp.hessian_structure().to_vec();
+            let hv = vec![0.0; hs.len()];
+            let hv_next = hv.clone();
+            (hs, HessianState::Exact { hv, hv_next })
+        }
+        HessianApproximation::Bfgs => {
+            let hs = DenseBfgs::lower_triangle_structure(nb_bfgs);
+            let hv = vec![0.0; hs.len()];
+            (
+                hs,
+                HessianState::DenseBfgs {
+                    bfgs: DenseBfgs::new(nb_bfgs),
+                    hv,
+                },
+            )
+        }
+        HessianApproximation::LimitedMemory { history } => (
+            Vec::new(),
+            HessianState::Lbfgs {
+                lbfgs: CompactLbfgs::new(nb_bfgs, history),
+            },
+        ),
+    };
     let mut kkt = match Kkt::new(
         n,
         m,
-        nlp.hessian_structure(),
+        &hess_struct,
         nlp.jacobian_structure(),
         opts.linear_solver,
     ) {
@@ -1125,6 +1198,7 @@ fn run(
                 }
                 shortened = 0;
                 force_ls = true;
+                hess_state.reset();
                 last = (0.0, 0.0, 0, 0.0);
                 continue;
             } else {
@@ -1138,10 +1212,22 @@ fn run(
         };
 
         // ---- primal-dual system ----
-        // A Hessian that cannot be evaluated here (finite first but infinite second derivatives,
-        // e.g. y^1.5 at 0) keeps the previous one; the inertia correction still applies (R-05).
-        if nlp.hessian(&z, 1.0, &lambda, &mut hv_next).is_ok() {
-            std::mem::swap(&mut hv, &mut hv_next);
+        let mut lbfgs_lr: Option<LowRankHessian> = None;
+        match &mut hess_state {
+            HessianState::Exact { hv, hv_next } => {
+                // A Hessian that cannot be evaluated here (finite first but infinite second
+                // derivatives, e.g. y^1.5 at 0) keeps the previous one; the inertia correction
+                // still applies (R-05).
+                if nlp.hessian(&z, 1.0, &lambda, hv_next).is_ok() {
+                    std::mem::swap(hv, hv_next);
+                }
+            }
+            HessianState::DenseBfgs { bfgs, hv } => {
+                bfgs.write_lower_triangle(hv);
+            }
+            HessianState::Lbfgs { lbfgs } => {
+                lbfgs_lr = lbfgs.low_rank();
+            }
         }
         let sigma: Vec<f64> = (0..n)
             .map(|k| {
@@ -1189,7 +1275,20 @@ fn run(
         let mut sol: Vec<f64> = Vec::new();
         let factored = loop {
             let t0 = std::time::Instant::now();
-            let fr = kkt.factor(&hv, &sigma, &e.jac, dw, dc);
+            let fr = match &hess_state {
+                HessianState::Exact { hv, .. } | HessianState::DenseBfgs { hv, .. } => {
+                    kkt.factor(hv, &sigma, &e.jac, dw, dc)
+                }
+                HessianState::Lbfgs { lbfgs } => kkt.factor_lbfgs(
+                    lbfgs.sigma(),
+                    lbfgs.nb(),
+                    lbfgs_lr.as_ref(),
+                    &sigma,
+                    &e.jac,
+                    dw,
+                    dc,
+                ),
+            };
             if dbg {
                 eprintln!(
                     "factor {:.4}s dw {dw:.2e} dc {dc:.2e} inertia {fr:?} ({}, {} factorizations, pivoting {:?})",
@@ -1576,6 +1675,7 @@ fn run(
                     let now = pd_error(nlp, &e, &z, &lambda, &vl, &vu, &lo, &hi, mu_pd);
                     let then = pd_error(nlp, &et, &zt, &lt, &vlt, &vut, &lo, &hi, mu_pd);
                     if then.is_finite() && then <= SOFT_RESTO_FACTOR * now {
+                        hess_state.update(nlp, nb_bfgs, &z, &e, &zt, &et, &lt);
                         z = zt;
                         lambda = lt;
                         vl = vlt;
@@ -1601,7 +1701,12 @@ fn run(
                 hi: hi.clone(),
             };
             let (r, back) = {
-                let mut rn = RestorationNlp::new(&mut *nlp, &z, mu_r);
+                let mut rn = RestorationNlp::with_hessian(
+                    &mut *nlp,
+                    &z,
+                    mu_r,
+                    opts.hessian_approximation == HessianApproximation::Exact,
+                );
                 let w0 = rn.initial(mu_r)?;
                 let nr = w0.len();
                 let mut rvl = vec![0.0; nr];
@@ -1669,6 +1774,7 @@ fn run(
             lambda = ls_multipliers(nlp, &e, &vl, &vu, opts.linear_solver, &mut ls)
                 .filter(|l| inf_norm(l) <= LAMBDA_MAX)
                 .unwrap_or_else(|| vec![0.0; m]);
+            hess_state.reset();
             last = (0.0, 0.0, 0, 0.0);
             local_iter += 1;
             continue;
@@ -1713,7 +1819,7 @@ fn run(
                 (dls.to_vec(), dvl_s, dvu_s, a)
             }
         };
-        z = zt;
+        let z_old = std::mem::replace(&mut z, zt);
         for r in 0..m {
             lambda[r] += alpha * dl[r];
         }
@@ -1733,7 +1839,7 @@ fn run(
         tiny_last = tiny;
         ctx.iter += 1;
         local_iter += 1;
-        e = et;
+        let e_old = std::mem::replace(&mut e, et);
         // Multiplier reset as in the interim method (interior-point.md §5).
         if m > 0 && inf_norm(&lambda) > LAMBDA_RESET {
             if let Some(l) = ls_multipliers(nlp, &e, &vl, &vu, opts.linear_solver, &mut ls) {
@@ -1742,6 +1848,7 @@ fn run(
                 }
             }
         }
+        hess_state.update(nlp, nb_bfgs, &z_old, &e_old, &z, &e, &lambda);
     }
 }
 

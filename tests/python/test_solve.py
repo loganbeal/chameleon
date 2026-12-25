@@ -88,6 +88,52 @@ def test_linear_solver_choice(no_apmonitor, ext, ls):
     no_apmonitor.assert_clean(m)
 
 
+@pytest.mark.parametrize("hess", ["exact", "limited-memory", "bfgs"])
+def test_hessian_approximation_choice(no_apmonitor, ext, hess):
+    # gekko_rust.solve(..., hessian_approximation=...) selects exact, L-BFGS or dense BFGS.
+    m = _m()
+    x = _hs071(m)
+    r = gekko_rust.solve(m, disp=False, hessian_approximation=hess)
+    assert r.success
+    assert r.options["hessian_approximation"] == hess
+    for xi, ref in zip(x, HS071_X):
+        assert xi.value[0] == pytest.approx(ref, abs=1e-4)
+    assert m.options.OBJFCNVAL == pytest.approx(HS071_F, rel=1e-5)
+    with pytest.raises(ValueError):
+        gekko_rust.solve(m, disp=False, hessian_approximation="other")
+    with pytest.raises(ValueError):
+        gekko_rust.solve(
+            m, disp=False, hessian_approximation="limited-memory", limited_memory_max_history=0
+        )
+    no_apmonitor.assert_clean(m)
+
+
+@pytest.mark.parametrize(
+    "opts,expected",
+    [
+        (["hessian_approximation limited-memory"], "limited-memory"),
+        (
+            ["hessian_approximation limited-memory", "limited_memory_max_history 10"],
+            "limited-memory",
+        ),
+        (["hessian_approximation bfgs"], "bfgs"),
+        (["hessian_approximation exact"], "exact"),
+    ],
+)
+def test_hessian_approximation_via_solver_options(no_apmonitor, ext, opts, expected):
+    # m.solver_options accepts IPOPT's hessian_approximation and limited_memory_max_history keys.
+    m = _m()
+    x = _hs071(m)
+    m.solver_options = opts
+    m.options.SOLVER_EXTENSION = "RUST"
+    m.solve(disp=False)
+    assert m._rust_result.success
+    assert m._rust_result.options["hessian_approximation"] == expected
+    for xi, ref in zip(x, HS071_X):
+        assert xi.value[0] == pytest.approx(ref, abs=1e-4)
+    no_apmonitor.assert_clean(m)
+
+
 def test_numeric_solver_option_is_ignored_on_rust_path(no_apmonitor, ext):
     # Unpatched GEKKO raises for a numeric SOLVER with an extension (contracts §11.3).
     m = _m()

@@ -265,10 +265,12 @@ UnsupportedFeature: m.solver_options entry "max_iter 10": not an option the Rust
 are separated by white space and are case-sensitive. Entries are only checked when you solve, not
 by `gekko_rust.check(m)` with its default purpose.
 
-### IMODE 1 to 6: several starting points (models without integer variables)
+### IMODE 1 to 6: NLP options
 
 | Entry | Accepted values | Default | Meaning |
 |---|---|---|---|
+| `hessian_approximation <mode>` | `exact`, `limited-memory`, `bfgs` | `exact` | Lagrangian Hessian used by the filter interior-point solver. `exact` uses exact second derivatives; `limited-memory` uses compact L-BFGS solved via Sherman–Morrison–Woodbury (scales to large sparse models without evaluating second derivatives); `bfgs` uses full dense damped BFGS. See [filter-line-search.md](../numerical/filter-line-search.md#31-optional-quasi-newton-hessian-approximations-bfgsrs). |
+| `limited_memory_max_history N` | whole number >= 1 | 6 | Number of recent curvature pairs stored when `hessian_approximation limited-memory` is active. |
 | `nlp_starts N` | whole number >= 1 | 1 | Rust only. Solve the model from your start and from N − 1 more points (the middle of each variable's bounds, then fixed-seed points in them; a side without a bound uses your value ± 10·max(1, \|value\|)), and return your start's answer unless another start converges to an objective lower by more than 1e-6·max(1, \|f\|). The answer is still a local optimum. Costs up to N solves; `m.options.ITERATIONS` is the total, `m._rust_result.multistart` lists each start's objective. A model with integer variables refuses N > 1: use `minlp_root_starts`. See [multistart.md](../numerical/multistart.md). |
 
 ### IMODE 1 to 6: integer variables (branch and bound)
@@ -293,14 +295,15 @@ Error texts (all `UnsupportedFeature`, feature `model.solver_options`):
 
 | Bad entry | Message |
 |---|---|
-| `minlp_maximum_iterations 0` (or 1.5, `nlp_maximum_iterations 0`, `minlp_root_starts 0`, `minlp_node_starts 0`, `nlp_starts 0`, ...) | `m.solver_options entry "minlp_maximum_iterations 0": expected a whole number ≥ 1` |
+| `minlp_maximum_iterations 0` (or 1.5, `nlp_maximum_iterations 0`, `limited_memory_max_history 0`, `minlp_root_starts 0`, `minlp_node_starts 0`, `nlp_starts 0`, ...) | `m.solver_options entry "minlp_maximum_iterations 0": expected a whole number ≥ 1` |
+| `hessian_approximation sr1` | `... expected 'exact', 'limited-memory' or 'bfgs'` |
 | `minlp_branch_method 9` | `... expected 1 (depth first), 2 (breadth first), 3 (lowest leaf) or 4 (highest leaf)` |
 | `minlp_integer_tol 0.7` | `... expected a number in (0, 0.5)` |
 | `minlp_gap_tol -1` | `... expected a positive number` |
 | `nlp_starts 3` on a model with integer variables | `... a model with integer variables is searched by branch and bound; use minlp_root_starts and minlp_node_starts` |
 | anything else (also a wrong word count, `minlp_as_nlp 2`) | `... not an option the Rust solver reads` |
 
-The hint printed with them lists the eleven accepted keys.
+The hint printed with them lists the thirteen accepted keys.
 
 ### IMODE 7, 8 and 9: shooting
 
@@ -351,7 +354,15 @@ gekko_rust.install_extension()            # once per process, unless GEKKO is pa
 ### `gekko_rust.solve`
 
 ```python
-gekko_rust.solve(m, disp=True, debug=1, algorithm="filter", linear_solver="auto")
+gekko_rust.solve(
+    m,
+    disp=True,
+    debug=1,
+    algorithm="filter",
+    linear_solver="auto",
+    hessian_approximation=None,
+    limited_memory_max_history=None,
+)
 ```
 
 Solves the GEKKO model `m` in Rust and writes the results back. Equivalent to `m.solve(disp, debug)`
@@ -365,8 +376,10 @@ stored as `m._rust_result`.
 | `debug` | 1 (default), 0 | With 1 or more, a failed solve raises `SolveError`. With 0 it does not; check `m.options.APPSTATUS` or `m._rust_result.success`. Errors before solving (`ModelError`) are raised regardless. |
 | `algorithm` | `"filter"` (default), `"interim"` | `"filter"`: the robust interior-point method with filter line search, feasibility restoration and inertia correction; this is what `m.solve()` uses, and the only one with the IMODE 4 sequential retry. `"interim"`: the earlier plain method, kept as an independent check. Anything else: `ValueError: algorithm must be 'filter' or 'interim', got 'newton'`. |
 | `linear_solver` | `"auto"` (default), `"dense"`, `"sparse"`, `"sparse-static"` | Linear algebra of the Newton steps. `"auto"`: dense when `n + m <= 50`, sparse above. `"dense"`: dense factorization. `"sparse"`: sparse LDL^T with a threshold-pivoting fallback for zero and small pivots (ADR-0016). `"sparse-static"`: the sparse factorization without pivoting. Anything else: `ValueError: linear_solver must be 'auto', 'dense', 'sparse' or 'sparse-static', got 'ma57'`. |
+| `hessian_approximation` | `None` (default), `"exact"`, `"limited-memory"`, `"bfgs"` | Overrides `m.solver_options` for the Lagrangian Hessian approximation of the filter method (`None` honours `m.solver_options`, default `"exact"`). Anything else raises `ValueError`. |
+| `limited_memory_max_history` | `None` (default), whole number >= 1 | Overrides the L-BFGS curvature history length (default 6). Values `< 1` raise `ValueError`. |
 
-`m.solve()` always uses the defaults (`filter`, `auto`). Tolerance, iteration and time limits are
+`m.solve()` always uses the defaults (`filter`, `auto`, and whatever `m.solver_options` sets for the Hessian). Tolerance, iteration and time limits are
 taken from `m.options` as in [section 1](#1-global-options-moptions). `gekko_rust.solver_options(m)`
 returns the settings that will be used, as `{"tol": ..., "max_iter": ..., "max_time": ...}`.
 In IMODE 7 (integration, no NLP) `algorithm` and `linear_solver` have no effect.

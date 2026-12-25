@@ -20,6 +20,7 @@
 
 #![allow(clippy::result_large_err)] // ModelError is the cold error path.
 
+pub mod bfgs;
 pub mod filter;
 pub mod integrate;
 pub mod ipm;
@@ -31,6 +32,7 @@ pub mod sequential;
 pub mod shooting;
 pub mod shooting_ocp;
 
+pub use bfgs::{HessianApproximation, DEFAULT_LBFGS_HISTORY};
 pub use ipm::{
     solve, solve_from, Algorithm, IterationRecord, LinearSolver, MuStrategy, SolveOptions,
     SolveReport, SolveStatus,
