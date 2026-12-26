@@ -2349,6 +2349,7 @@ fn solve_once(
         mu: f64::NAN,
         solve_time: started.elapsed().as_secs_f64(),
         log: rep.log,
+        halley_stats: rep.halley_stats,
         message,
     };
     Ok(ShootingSolve {

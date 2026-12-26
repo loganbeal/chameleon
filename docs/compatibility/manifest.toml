@@ -2079,8 +2079,9 @@ tests = [
   "tests/python/test_integer.py::test_minlp_options_from_the_corpus_are_read",
   "tests/python/test_integer.py::test_unknown_solver_option_is_rejected",
   "tests/python/test_solve.py::test_hessian_approximation_via_solver_options",
+  "tests/python/test_solve.py::test_higher_order_solver_options_and_lbfgs_schnabel_frank",
 ]
-limitations = "Only APOPT's minlp_* keys and nlp_maximum_iterations (A-39), IPOPT's hessian_approximation and limited_memory_max_history, nlp_starts (A-51), and the shooting keys in IMODE 7-9 (A-35); any other string is rejected by name"
+limitations = "Only APOPT's minlp_* keys and nlp_maximum_iterations (A-39), IPOPT's hessian_approximation and limited_memory_max_history, Rust higher-order keys (step_method, third_order, third_order_history, higher_order_gate/tol/ratio/warmup), nlp_starts (A-51), and the shooting keys in IMODE 7-9 (A-35); any other string is rejected by name"
 notes = "Other IPOPT options (linear_solver, max_iter, ...) are not forwarded"
 
 
@@ -2112,3 +2113,14 @@ tests = [
   "tests/python/test_derivatives.py::test_derivatives_match_finite_differences",
 ]
 limitations = "Direct recovery from one HVP per color; the distance-2 or the star coloring, whichever needs fewer colors"
+
+[[feature]]
+id = "ad.third_order"
+category = "derivatives"
+gekko_api = "(internal) directional constraint curvature and third-order Lagrangian contraction"
+status = "supported-limited"
+tests = [
+  "crates/gekko-rs-autodiff/tests/derivatives.rs::random_models_all_modes_agree_with_finite_differences",
+  "crates/gekko-rs-solvers/tests/halley.rs::observed_cubic_convergence_on_constrained_nlp",
+]
+limitations = "Directional contraction ∇³L[d, d] + 2∇²(Δλᵀg)d and constraint curvature dᵀ∇²gᵣd in one O(tape) forward+reverse sweep; full sparse 3-tensor assembly is intentionally omitted"

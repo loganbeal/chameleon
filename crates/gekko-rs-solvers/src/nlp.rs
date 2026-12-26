@@ -59,6 +59,50 @@ pub trait Nlp {
     fn inner_point(&mut self, _w: &[f64]) -> Option<Result<(f64, Vec<f64>), ModelError>> {
         None
     }
+    /// Directional Jacobian-vector product `J(z) d` (`out.len() == m`), when directly supported
+    /// without forming `J` explicitly. Default `None`.
+    fn jvp(&mut self, _z: &[f64], _d: &[f64], _out: &mut [f64]) -> Option<Result<(), ModelError>> {
+        None
+    }
+    /// Directional Hessian-vector product `(σ ∇²f(z) + Σ λᵣ ∇²gᵣ(z)) d` (`out.len() == n`), when
+    /// directly supported without forming the full Hessian. Default `None`.
+    fn hvp(
+        &mut self,
+        _z: &[f64],
+        _sigma: f64,
+        _lambda: &[f64],
+        _d: &[f64],
+        _out: &mut [f64],
+    ) -> Option<Result<(), ModelError>> {
+        None
+    }
+    /// Directional constraint curvature `c_dd[r] = dᵀ ∇²gᵣ(z) d` (`c_dd.len() == m`) in a single
+    /// second-order forward pass, when supported. Default `None`.
+    fn constraint_curvature(
+        &mut self,
+        _z: &[f64],
+        _d: &[f64],
+        _c_dd: &mut [f64],
+    ) -> Option<Result<(), ModelError>> {
+        None
+    }
+    /// Exact directional third-order Lagrangian derivative and constraint curvature along
+    /// `(dz, dlambda)` in a single AD pass:
+    /// `c_dd[r] = dzᵀ ∇²gᵣ(z) dz` and
+    /// `tvvp = ∇³L(z, λ)[dz, dz] + 2 Σ dlambdaᵣ ∇²gᵣ(z) dz`. Default `None`.
+    #[allow(clippy::too_many_arguments)]
+    fn third_order_directional(
+        &mut self,
+        _z: &[f64],
+        _sigma: f64,
+        _lambda: &[f64],
+        _dz: &[f64],
+        _dlambda: &[f64],
+        _c_dd: &mut [f64],
+        _tvvp: &mut [f64],
+    ) -> Option<Result<(), ModelError>> {
+        None
+    }
 }
 
 // ---- a compiled model ------------------------------------------------------------------------
@@ -91,6 +135,8 @@ pub struct ModelNlp<'a> {
     ws: AdWorkspace,
     buf_x: Vec<f64>,
     buf_gx: Vec<f64>,
+    buf_dx: Vec<f64>,
+    buf_hx: Vec<f64>,
     buf_c: Vec<f64>,
     buf_jac: Vec<f64>,
     buf_hess: Vec<f64>,
@@ -196,6 +242,8 @@ impl<'a> ModelNlp<'a> {
             ws: d.workspace(),
             buf_x: vec![0.0; nx],
             buf_gx: vec![0.0; nx],
+            buf_dx: vec![0.0; nx],
+            buf_hx: vec![0.0; nx],
             buf_c: vec![0.0; model.constraints.len()],
             buf_jac: vec![0.0; jp.nnz()],
             buf_hess: vec![0.0; hp.nnz()],
@@ -363,6 +411,105 @@ impl Nlp for ModelNlp<'_> {
             *v = self.buf_hess[k];
         }
         Ok(())
+    }
+    fn jvp(&mut self, z: &[f64], d: &[f64], out: &mut [f64]) -> Option<Result<(), ModelError>> {
+        self.fill_x(z);
+        self.buf_dx.fill(0.0);
+        for (k, &i) in self.free.iter().enumerate() {
+            self.buf_dx[i] = d[k];
+        }
+        if let Err(err) = self
+            .d
+            .jvp(&self.buf_x, &self.p, &self.buf_dx, &mut self.ws, out)
+        {
+            return Some(Err(err));
+        }
+        for (r, slack) in self.slack_of.iter().enumerate() {
+            if let Some(s) = *slack {
+                out[r] -= d[s];
+            }
+        }
+        Some(Ok(()))
+    }
+    fn hvp(
+        &mut self,
+        z: &[f64],
+        sigma: f64,
+        lambda: &[f64],
+        d: &[f64],
+        out: &mut [f64],
+    ) -> Option<Result<(), ModelError>> {
+        self.fill_x(z);
+        self.buf_dx.fill(0.0);
+        for (k, &i) in self.free.iter().enumerate() {
+            self.buf_dx[i] = d[k];
+        }
+        if let Err(err) = self.d.hvp(
+            &self.buf_x,
+            &self.p,
+            sigma * self.obj_scale,
+            lambda,
+            &self.buf_dx,
+            &mut self.ws,
+            &mut self.buf_hx,
+        ) {
+            return Some(Err(err));
+        }
+        out.fill(0.0);
+        for (k, &i) in self.free.iter().enumerate() {
+            out[k] = self.buf_hx[i];
+        }
+        Some(Ok(()))
+    }
+    fn constraint_curvature(
+        &mut self,
+        z: &[f64],
+        d: &[f64],
+        c_dd: &mut [f64],
+    ) -> Option<Result<(), ModelError>> {
+        self.fill_x(z);
+        self.buf_dx.fill(0.0);
+        for (k, &i) in self.free.iter().enumerate() {
+            self.buf_dx[i] = d[k];
+        }
+        Some(
+            self.d
+                .constraint_curvature(&self.buf_x, &self.p, &self.buf_dx, &mut self.ws, c_dd),
+        )
+    }
+    fn third_order_directional(
+        &mut self,
+        z: &[f64],
+        sigma: f64,
+        lambda: &[f64],
+        dz: &[f64],
+        dlambda: &[f64],
+        c_dd: &mut [f64],
+        tvvp: &mut [f64],
+    ) -> Option<Result<(), ModelError>> {
+        self.fill_x(z);
+        self.buf_dx.fill(0.0);
+        for (k, &i) in self.free.iter().enumerate() {
+            self.buf_dx[i] = dz[k];
+        }
+        if let Err(err) = self.d.third_order_directional(
+            &self.buf_x,
+            &self.p,
+            sigma * self.obj_scale,
+            lambda,
+            &self.buf_dx,
+            dlambda,
+            &mut self.ws,
+            c_dd,
+            &mut self.buf_hx,
+        ) {
+            return Some(Err(err));
+        }
+        tvvp.fill(0.0);
+        for (k, &i) in self.free.iter().enumerate() {
+            tvvp[k] = self.buf_hx[i];
+        }
+        Some(Ok(()))
     }
 }
 

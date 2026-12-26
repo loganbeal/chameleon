@@ -92,6 +92,8 @@ class RustSolveResult:
         self.z_upper: list = list(report["z_upper"])
         self.log: list = [dict(zip(LOG_COLUMNS, row)) for row in report["log"]]
         self.options: dict = dict(options)
+        self.halley_attempted: int = int(report.get("halley_attempted", 0))
+        self.halley_accepted: int = int(report.get("halley_accepted", 0))
         # Dynamic modes (IMODE 4): the time grid and each GEKKO entity's values on it.
         # COLDSTART = 2: (intervals solved one at a time, interval that failed), else None.
         self.cold_start = getattr(compiled, "cold_start", None)
@@ -174,7 +176,13 @@ def _print_log(res: RustSolveResult, compiled: Any) -> None:
     print(f" Variables: {n_free}   Constraints: {compiled.num_constraints}")
     hess = res.options.get("hessian_approximation", "exact")
     hess_note = f" hessian={hess}" if hess != "exact" else ""
-    print(f" Options: tol={res.options['tol']:g} max_iter={res.options['max_iter']}{hess_note}")
+    step = res.options.get("step_method", "newton")
+    third = res.options.get("third_order", "exact")
+    step_note = f" step={step}({third})" if step != "newton" else ""
+    print(
+        f" Options: tol={res.options['tol']:g} max_iter={res.options['max_iter']}"
+        f"{hess_note}{step_note}"
+    )
     cold = getattr(compiled, "cold_start", None)
     if cold is not None:
         n, failed = cold
@@ -230,6 +238,8 @@ def _print_log(res: RustSolveResult, compiled: Any) -> None:
     print("-" * 74)
     print(f" Status:        {res.status} ({res.message})")
     print(f" Iterations:    {res.iterations}")
+    if res.halley_attempted > 0:
+        print(f" Higher-order:  {res.halley_accepted}/{res.halley_attempted} accepted")
     print(f" Objective:     {res.objective:.10e}")
     print(f" Primal infeas: {res.primal_infeasibility:.3e}")
     print(f" Dual infeas:   {res.dual_infeasibility:.3e}")
@@ -325,8 +335,16 @@ def solve(
     debug: int = 1,
     algorithm: str = "filter",
     linear_solver: str = "auto",
+    mu_strategy: str = "adaptive",
     hessian_approximation: str | None = None,
     limited_memory_max_history: int | None = None,
+    step_method: str | None = None,
+    third_order: str | None = None,
+    third_order_history: int | None = None,
+    higher_order_gate: str | None = None,
+    higher_order_tol: float | None = None,
+    higher_order_ratio: float | None = None,
+    higher_order_warmup: int | None = None,
 ) -> RustSolveResult:
     """Solve the GEKKO model ``m`` in Rust (IMODE 1 to 9) and write the results back.
 
@@ -343,9 +361,15 @@ def solve(
     ``linear_solver`` is ``"auto"`` (dense up to n + m = 50, sparse above), ``"dense"``,
     ``"sparse"`` (with a threshold-pivoting fallback for zero and small pivots; ADR-0016) or
     ``"sparse-static"`` (the sparse factorization without pivoting).
+    ``mu_strategy`` is ``"adaptive"`` (default), ``"adaptive-quality-function"`` or ``"monotone"``.
     ``hessian_approximation`` is ``"exact"`` (default), ``"limited-memory"`` (compact L-BFGS)
     or ``"bfgs"`` (dense damped BFGS); ``None`` honours ``m.solver_options`` (default ``"exact"``).
     ``limited_memory_max_history`` sets the L-BFGS memory length (default 6).
+    ``step_method`` is ``"newton"`` (default), ``"chebyshev"``, ``"halley"`` (rational/subspace
+    Halley) or ``"full-halley"`` (midpoint matrix Halley); ``third_order`` is ``"exact"``
+    (default), ``"hosu"``, ``"schnabel-frank"`` or ``"fd"``; ``higher_order_gate`` is
+    ``"adaptive"`` (default), ``"always"``, ``"residual"`` or ``"ratio"``. ``None`` honours
+    ``m.solver_options``.
     """
     raw = extract(m)
     compiled = _native.compile_raw(raw, "solve")
@@ -357,6 +381,18 @@ def solve(
     # MAX_TIME and is reported in SOLVETIME (review S-11). Their iterations are per interval,
     # each under MAX_ITER, and are not added to ITERATIONS (they would exceed MAX_ITER).
     _cold_iters, cold_secs = getattr(compiled, "cold_start_used", (0, 0.0))
+    extra_kw = dict(
+        mu_strategy=mu_strategy,
+        hessian_approximation=hessian_approximation,
+        limited_memory_max_history=limited_memory_max_history,
+        step_method=step_method,
+        third_order=third_order,
+        third_order_history=third_order_history,
+        higher_order_gate=higher_order_gate,
+        higher_order_tol=higher_order_tol,
+        higher_order_ratio=higher_order_ratio,
+        higher_order_warmup=higher_order_warmup,
+    )
     report = compiled.solve(
         tol=options["tol"],
         max_iter=options["max_iter"],
@@ -364,10 +400,11 @@ def solve(
         log=True,
         algorithm=algorithm,
         linear_solver=linear_solver,
-        hessian_approximation=hessian_approximation,
-        limited_memory_max_history=limited_memory_max_history,
+        **extra_kw,
     )
     options["hessian_approximation"] = report.get("hessian_approximation", "exact")
+    options["step_method"] = report.get("step_method", "newton")
+    options["third_order"] = report.get("third_order", "exact")
     retry = None
     if algorithm == "filter" and not report["success"]:
         retried = _sequential_retry(
@@ -376,8 +413,7 @@ def solve(
             report,
             options,
             linear_solver,
-            hessian_approximation=hessian_approximation,
-            limited_memory_max_history=limited_memory_max_history,
+            **extra_kw,
         )
         if retried is not None:
             report, retry = retried
@@ -463,8 +499,7 @@ def _sequential_retry(
     report: dict,
     options: dict,
     linear_solver: str,
-    hessian_approximation: str | None = None,
-    limited_memory_max_history: int | None = None,
+    **extra_kw: Any,
 ):
     """IMODE 4 only (assumption A-31): a simulation whose simultaneous solve ends
     ``locally_infeasible`` from GEKKO's starting point is solved once more, starting from the
@@ -507,8 +542,7 @@ def _sequential_retry(
         max_iter=iters_left,
         max_time=time_left,
         linear_solver=linear_solver,
-        hessian_approximation=hessian_approximation,
-        limited_memory_max_history=limited_memory_max_history,
+        **extra_kw,
     )
     start = seq.solve(log=False, **kw)
     retry["sequential_status"] = start["status"]

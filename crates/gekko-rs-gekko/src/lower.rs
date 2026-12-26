@@ -20,7 +20,10 @@ use gekko_rs_core::model::{
 use gekko_rs_core::transcribe::{replicate, transcribe, Transcription};
 use gekko_rs_core::{Func, Model, ModelBuilder, Table};
 use gekko_rs_solvers::minlp::{BranchMethod, MinlpOptions};
-use gekko_rs_solvers::{HessianApproximation, DEFAULT_LBFGS_HISTORY};
+use gekko_rs_solvers::{
+    HessianApproximation, HigherOrderGate, StepMethod, ThirdOrderSource, DEFAULT_LBFGS_HISTORY,
+    DEFAULT_THIRD_ORDER_HISTORY,
+};
 use std::collections::{BTreeMap, HashMap};
 
 /// Why the model is being lowered; some checks only matter for solving.
@@ -1988,6 +1991,102 @@ pub fn hessian_approximation(raw: &RawModel) -> HessianApproximation {
     }
 }
 
+/// Higher-order step settings from `m.solver_options`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HigherOrderSettings {
+    pub step_method: StepMethod,
+    pub third_order: ThirdOrderSource,
+    pub gate: HigherOrderGate,
+}
+
+impl Default for HigherOrderSettings {
+    fn default() -> Self {
+        Self {
+            step_method: StepMethod::Newton,
+            third_order: ThirdOrderSource::Exact,
+            gate: HigherOrderGate::Adaptive,
+        }
+    }
+}
+
+/// Higher-order (Chebyshev / Halley) step settings from `m.solver_options`:
+/// `step_method newton|chebyshev|halley|full-halley`, `third_order exact|hosu|schnabel-frank|fd`,
+/// `third_order_history N`, `higher_order_gate always|residual|ratio|adaptive`,
+/// `higher_order_tol X`, `higher_order_ratio X`, `higher_order_warmup N`.
+pub fn higher_order_settings(raw: &RawModel) -> HigherOrderSettings {
+    let mut step_method = StepMethod::Newton;
+    let mut third_mode: Option<&str> = None;
+    let mut history = DEFAULT_THIRD_ORDER_HISTORY;
+    let mut gate_mode: Option<&str> = None;
+    let mut tol = 1.0_f64;
+    let mut ratio = 0.5_f64;
+    let mut warmup = 1_usize;
+    for opt in &raw.solver_options {
+        let words: Vec<&str> = opt.split_whitespace().collect();
+        match words.as_slice() {
+            ["step_method", "newton"] => step_method = StepMethod::Newton,
+            ["step_method", "chebyshev"] => step_method = StepMethod::Chebyshev,
+            ["step_method", "halley"] => step_method = StepMethod::Halley,
+            ["step_method", "full-halley"] => step_method = StepMethod::FullHalley,
+            ["third_order", v @ ("exact" | "hosu" | "schnabel-frank" | "fd")] => {
+                third_mode = Some(*v);
+            }
+            ["third_order_history", v] => {
+                if let Ok(x) = v.parse::<f64>() {
+                    if x >= 1.0 && x.fract() == 0.0 {
+                        history = x as usize;
+                    }
+                }
+            }
+            ["higher_order_gate", v @ ("always" | "residual" | "ratio" | "adaptive")] => {
+                gate_mode = Some(*v);
+            }
+            ["higher_order_tol", v] => {
+                if let Ok(x) = v.parse::<f64>() {
+                    if x > 0.0 && x.is_finite() {
+                        tol = x;
+                    }
+                }
+            }
+            ["higher_order_ratio", v] => {
+                if let Ok(x) = v.parse::<f64>() {
+                    if x > 0.0 && x.is_finite() {
+                        ratio = x;
+                    }
+                }
+            }
+            ["higher_order_warmup", v] => {
+                if let Ok(x) = v.parse::<f64>() {
+                    if x >= 0.0 && x.fract() == 0.0 {
+                        warmup = x as usize;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let third_order = match third_mode {
+        Some("hosu") => ThirdOrderSource::Hosu { history },
+        Some("schnabel-frank") => ThirdOrderSource::SchnabelFrank { history },
+        Some("fd") => ThirdOrderSource::FiniteDifference,
+        _ => ThirdOrderSource::Exact,
+    };
+    let gate = match gate_mode {
+        Some("always") => HigherOrderGate::Always,
+        Some("residual") => HigherOrderGate::ResidualThreshold(tol),
+        Some("ratio") => HigherOrderGate::CurvatureRatio {
+            max_ratio: ratio,
+            warmup,
+        },
+        _ => HigherOrderGate::Adaptive,
+    };
+    HigherOrderSettings {
+        step_method,
+        third_order,
+        gate,
+    }
+}
+
 /// The branch-and-bound and NLP solver settings from `m.solver_options` (contracts A-39,
 /// ADR-0017, A-51), with the defaults of [`MinlpOptions`]. Any other string is reported in
 /// `diags`: unrecognized IPOPT/APOPT options are not forwarded.
@@ -2001,12 +2100,17 @@ pub fn minlp_settings(raw: &RawModel, diags: &mut Vec<Diagnostic>) -> MinlpOptio
                 "model.solver_options",
             )
             .entity("m.solver_options")
-            .remedy("the Rust solver reads only minlp_maximum_iterations, minlp_max_iter_with_int_sol, minlp_as_nlp, minlp_branch_method, minlp_integer_tol, minlp_gap_tol, minlp_print_level, nlp_maximum_iterations, hessian_approximation, limited_memory_max_history and the Rust-only minlp_root_starts, minlp_node_starts and nlp_starts")
+            .remedy("the Rust solver reads only minlp_maximum_iterations, minlp_max_iter_with_int_sol, minlp_as_nlp, minlp_branch_method, minlp_integer_tol, minlp_gap_tol, minlp_print_level, nlp_maximum_iterations, hessian_approximation, limited_memory_max_history, step_method, third_order, third_order_history, higher_order_gate, higher_order_tol, higher_order_ratio, higher_order_warmup and the Rust-only minlp_root_starts, minlp_node_starts and nlp_starts")
         };
         let count = |v: &str| {
             v.parse::<f64>()
                 .ok()
                 .filter(|x| *x >= 1.0 && x.fract() == 0.0)
+        };
+        let nonneg_count = |v: &str| {
+            v.parse::<f64>()
+                .ok()
+                .filter(|x| *x >= 0.0 && x.fract() == 0.0)
         };
         let positive = |v: &str| v.parse::<f64>().ok().filter(|x| *x > 0.0 && x.is_finite());
         match words.as_slice() {
@@ -2049,6 +2153,35 @@ pub fn minlp_settings(raw: &RawModel, diags: &mut Vec<Diagnostic>) -> MinlpOptio
             ["limited_memory_max_history", v] => match count(v) {
                 Some(_) => {}
                 None => diags.push(bad("expected a whole number ≥ 1")),
+            },
+            // Higher-order step method, third-order source and gate (read by `higher_order_settings`).
+            ["step_method", "newton" | "chebyshev" | "halley" | "full-halley"] => {}
+            ["step_method", _] => {
+                diags.push(bad("expected 'newton', 'chebyshev', 'halley' or 'full-halley'"))
+            }
+            ["third_order", "exact" | "hosu" | "schnabel-frank" | "fd"] => {}
+            ["third_order", _] => {
+                diags.push(bad("expected 'exact', 'hosu', 'schnabel-frank' or 'fd'"))
+            }
+            ["third_order_history", v] => match count(v) {
+                Some(_) => {}
+                None => diags.push(bad("expected a whole number ≥ 1")),
+            },
+            ["higher_order_gate", "always" | "residual" | "ratio" | "adaptive"] => {}
+            ["higher_order_gate", _] => {
+                diags.push(bad("expected 'always', 'residual', 'ratio' or 'adaptive'"))
+            }
+            ["higher_order_tol", v] => match positive(v) {
+                Some(_) => {}
+                None => diags.push(bad("expected a positive number")),
+            },
+            ["higher_order_ratio", v] => match positive(v) {
+                Some(_) => {}
+                None => diags.push(bad("expected a positive number")),
+            },
+            ["higher_order_warmup", v] => match nonneg_count(v) {
+                Some(_) => {}
+                None => diags.push(bad("expected a whole number ≥ 0")),
             },
             ["minlp_as_nlp", v @ ("0" | "1")] => o.relax = *v == "1",
             ["minlp_branch_method", v] => match *v {
@@ -6307,6 +6440,100 @@ mod tests {
                 "limited_memory_max_history 2.5",
                 "expected a whole number ≥ 1",
             ),
+        ] {
+            r.solver_options = vec![opt.into()];
+            let mut diags = Vec::new();
+            minlp_settings(&r, &mut diags);
+            assert_eq!(diags.len(), 1, "{opt}");
+            assert_eq!(diags[0].feature.as_deref(), Some("model.solver_options"));
+            assert!(
+                diags[0].message.contains(text),
+                "{opt}: {}",
+                diags[0].message
+            );
+        }
+    }
+
+    #[test]
+    fn higher_order_settings_are_read_and_validated() {
+        let mut r = base();
+        assert_eq!(higher_order_settings(&r), HigherOrderSettings::default());
+
+        r.solver_options = vec![
+            "step_method halley".into(),
+            "third_order hosu".into(),
+            "third_order_history 8".into(),
+            "higher_order_gate ratio".into(),
+            "higher_order_ratio 0.75".into(),
+            "higher_order_warmup 2".into(),
+        ];
+        let mut diags = Vec::new();
+        minlp_settings(&r, &mut diags);
+        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(
+            higher_order_settings(&r),
+            HigherOrderSettings {
+                step_method: StepMethod::Halley,
+                third_order: ThirdOrderSource::Hosu { history: 8 },
+                gate: HigherOrderGate::CurvatureRatio {
+                    max_ratio: 0.75,
+                    warmup: 2,
+                },
+            }
+        );
+
+        r.solver_options = vec![
+            "step_method chebyshev".into(),
+            "third_order schnabel-frank".into(),
+            "higher_order_gate residual".into(),
+            "higher_order_tol 0.25".into(),
+        ];
+        minlp_settings(&r, &mut diags);
+        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(
+            higher_order_settings(&r),
+            HigherOrderSettings {
+                step_method: StepMethod::Chebyshev,
+                third_order: ThirdOrderSource::SchnabelFrank {
+                    history: DEFAULT_THIRD_ORDER_HISTORY,
+                },
+                gate: HigherOrderGate::ResidualThreshold(0.25),
+            }
+        );
+
+        r.solver_options = vec![
+            "step_method full-halley".into(),
+            "third_order fd".into(),
+            "higher_order_gate always".into(),
+        ];
+        minlp_settings(&r, &mut diags);
+        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(
+            higher_order_settings(&r),
+            HigherOrderSettings {
+                step_method: StepMethod::FullHalley,
+                third_order: ThirdOrderSource::FiniteDifference,
+                gate: HigherOrderGate::Always,
+            }
+        );
+
+        for (opt, text) in [
+            (
+                "step_method householder",
+                "expected 'newton', 'chebyshev', 'halley' or 'full-halley'",
+            ),
+            (
+                "third_order magic",
+                "expected 'exact', 'hosu', 'schnabel-frank' or 'fd'",
+            ),
+            ("third_order_history 0", "expected a whole number ≥ 1"),
+            (
+                "higher_order_gate sometimes",
+                "expected 'always', 'residual', 'ratio' or 'adaptive'",
+            ),
+            ("higher_order_tol -1", "expected a positive number"),
+            ("higher_order_ratio 0", "expected a positive number"),
+            ("higher_order_warmup -1", "expected a whole number ≥ 0"),
         ] {
             r.solver_options = vec![opt.into()];
             let mut diags = Vec::new();

@@ -158,6 +158,15 @@ zero curvature):
 
 Both approximations reset on feasibility-restoration return and watchdog rollback.
 
+### 3.2 Optional third-order Halley-family steps (`halley.rs`)
+
+By default (`StepMethod::Newton`) the solver takes standard second-order primal-dual Newton steps.
+Optional third-order methods (`StepMethod::Chebyshev`, `StepMethod::Halley`,
+`StepMethod::FullHalley`) paired with exact directional third-order AD, limited-memory PSB-HOSU
+(Welzel 2024), Schnabel–Frank (1984) low-rank tensors, or finite differences, and gated by
+`HigherOrderGate` with automatic filter-safeguarded fallback to Newton, are documented in full in
+[halley.md](halley.md).
+
 ## 4. Filter line search (W&B §2.3–2.4)
 
 θ(z) = ‖g(z)‖₁, φ_μ(z) = f(z) − μ Σ ln(bound distances) + κ_d μ Σ (distance to the one finite

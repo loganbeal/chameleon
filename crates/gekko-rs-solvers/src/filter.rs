@@ -17,10 +17,15 @@
 use std::time::Instant;
 
 use gekko_rs_autodiff::DiffModel;
-use gekko_rs_core::diag::ModelError;
+use gekko_rs_core::diag::{Diagnostic, ErrorKind, ModelError};
 use gekko_rs_linalg::{DenseMatrix, Ldlt, LinalgError, SparseLdlt};
 
 use crate::bfgs::{CompactLbfgs, DenseBfgs, HessianApproximation, LowRankHessian};
+use crate::halley::{
+    chebyshev_rhs, combine_corrector, full_halley_rhs, midpoint_state, recover_chebyshev_bounds,
+    recover_full_halley_bounds, sym_spmv, GateState, HigherOrderStats, HigherOrderStep,
+    LimitedHosu, SchnabelFrank, StepMethod, ThirdOrderSource,
+};
 use crate::kkt::{Kkt, RESIDUAL_RATIO_MAX, RESIDUAL_RATIO_SINGULAR};
 
 /// A solve whose residual ratio stays above this after refinement, stronger pivoting and one
@@ -282,6 +287,7 @@ struct Ctx {
     iter: usize,
     log: Vec<IterationRecord>,
     restorations: usize,
+    halley_stats: HigherOrderStats,
 }
 
 #[derive(Clone)]
@@ -871,6 +877,624 @@ impl HessianState {
     }
 }
 
+/// Validate that the requested higher-order step and third-order source are compatible with the
+/// selected Hessian approximation.
+fn validate_higher_order(opts: &SolveOptions) -> Result<(), ModelError> {
+    if opts.step_method == StepMethod::Newton {
+        return Ok(());
+    }
+    if opts.step_method == StepMethod::FullHalley {
+        if opts.hessian_approximation != HessianApproximation::Exact {
+            return Err(Diagnostic::new(
+                ErrorKind::UnsupportedFeature,
+                "full-matrix Halley requires exact Hessians; use step_method = chebyshev or halley with third_order = schnabel-frank for BFGS / L-BFGS",
+            )
+            .feature("solver.full_halley_hessian")
+            .into());
+        }
+        if opts.third_order != ThirdOrderSource::Exact {
+            return Err(Diagnostic::new(
+                ErrorKind::UnsupportedFeature,
+                "full-matrix Halley uses exact midpoint second derivatives (third_order = exact); use step_method = chebyshev or halley with hosu, schnabel-frank, or fd",
+            )
+            .feature("solver.full_halley_third_order")
+            .into());
+        }
+    }
+    if matches!(opts.third_order, ThirdOrderSource::Hosu { .. })
+        && opts.hessian_approximation != HessianApproximation::Exact
+    {
+        return Err(Diagnostic::new(
+            ErrorKind::UnsupportedFeature,
+            "HOSU third-order approximation updates from exact Hessian differences and requires exact Hessians; use third_order = schnabel-frank with BFGS / L-BFGS",
+        )
+        .feature("solver.hosu_hessian")
+        .into());
+    }
+    if opts.third_order == ThirdOrderSource::FiniteDifference
+        && opts.hessian_approximation != HessianApproximation::Exact
+    {
+        return Err(Diagnostic::new(
+            ErrorKind::UnsupportedFeature,
+            "finite-difference third-order derivatives require exact Hessians; use third_order = schnabel-frank with BFGS / L-BFGS",
+        )
+        .feature("solver.fd_third_order_hessian")
+        .into());
+    }
+    Ok(())
+}
+
+/// Per-run higher-order step state (HOSU tensor, Schnabel–Frank point history, midpoint KKT
+/// factorization for Full Matrix Halley, and adaptive gating backoff).
+struct HigherOrderState {
+    enabled: bool,
+    gate: GateState,
+    hosu: Option<LimitedHosu>,
+    /// Previous `(z, lambda, hv)` used to build `Y_k = H(z_{k+1}, λ_{k+1}) − H(z_k, λ_{k+1})`.
+    hosu_prev: Option<(Vec<f64>, Vec<f64>, Vec<f64>)>,
+    sf: Option<SchnabelFrank>,
+    kkt_mid: Option<Kkt>,
+}
+
+impl HigherOrderState {
+    fn new(
+        resto: bool,
+        opts: &SolveOptions,
+        n: usize,
+        m: usize,
+        hess_struct: &[(usize, usize)],
+        jac_struct: &[(usize, usize)],
+    ) -> Result<Self, LinalgError> {
+        let enabled = !resto && opts.step_method != StepMethod::Newton;
+        if !enabled {
+            return Ok(Self {
+                enabled: false,
+                gate: GateState::default(),
+                hosu: None,
+                hosu_prev: None,
+                sf: None,
+                kkt_mid: None,
+            });
+        }
+        let hosu = match opts.third_order {
+            ThirdOrderSource::Hosu { history }
+                if matches!(opts.step_method, StepMethod::Chebyshev | StepMethod::Halley) =>
+            {
+                Some(LimitedHosu::new(n, history, hess_struct.to_vec()))
+            }
+            _ => None,
+        };
+        let sf = match opts.third_order {
+            ThirdOrderSource::SchnabelFrank { history }
+                if matches!(opts.step_method, StepMethod::Chebyshev | StepMethod::Halley) =>
+            {
+                Some(SchnabelFrank::new(n, m, history, jac_struct.to_vec()))
+            }
+            _ => None,
+        };
+        let kkt_mid = if opts.step_method == StepMethod::FullHalley {
+            Some(Kkt::new(n, m, hess_struct, jac_struct, opts.linear_solver)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            enabled: true,
+            gate: GateState::default(),
+            hosu,
+            hosu_prev: None,
+            sf,
+            kkt_mid,
+        })
+    }
+
+    fn reset(&mut self) {
+        self.gate.reset();
+        if let Some(h) = &mut self.hosu {
+            h.reset();
+        }
+        self.hosu_prev = None;
+        if let Some(sf) = &mut self.sf {
+            sf.reset();
+        }
+    }
+
+    fn is_ready(&self, opts: &SolveOptions) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        match opts.step_method {
+            StepMethod::Newton => false,
+            StepMethod::FullHalley => self.kkt_mid.is_some(),
+            StepMethod::Chebyshev | StepMethod::Halley => match opts.third_order {
+                ThirdOrderSource::Exact | ThirdOrderSource::FiniteDifference => true,
+                ThirdOrderSource::Hosu { .. } => {
+                    self.hosu.as_ref().is_some_and(LimitedHosu::is_ready)
+                }
+                ThirdOrderSource::SchnabelFrank { .. } => {
+                    self.sf.as_ref().is_some_and(SchnabelFrank::is_ready)
+                }
+            },
+        }
+    }
+
+    /// Update HOSU at the top of an iteration right after `hv_now = H(z, lambda)` has been freshly
+    /// evaluated.
+    fn update_hosu(
+        &mut self,
+        nlp: &mut dyn Nlp,
+        z: &[f64],
+        lambda: &[f64],
+        hv_now: &[f64],
+        hv_fresh: bool,
+    ) {
+        let Some(hosu) = &mut self.hosu else {
+            return;
+        };
+        let Some((z_prev, lam_prev, hv_prev)) = self.hosu_prev.take() else {
+            return;
+        };
+        if !hv_fresh {
+            return;
+        }
+        let s: Vec<f64> = z.iter().zip(&z_prev).map(|(a, b)| a - b).collect();
+        let same_lam = lambda.is_empty()
+            || lambda
+                .iter()
+                .zip(&lam_prev)
+                .all(|(a, b)| (a - b).abs() <= 1e-15 * a.abs().max(b.abs()).max(1.0));
+        if same_lam {
+            let y_hess: Vec<f64> = hv_now.iter().zip(&hv_prev).map(|(a, b)| a - b).collect();
+            hosu.update(&s, &y_hess, inf_norm(z));
+        } else {
+            let mut hv_prev_at_new = vec![0.0; hv_now.len()];
+            if nlp
+                .hessian(&z_prev, 1.0, lambda, &mut hv_prev_at_new)
+                .is_ok()
+            {
+                let y_hess: Vec<f64> = hv_now
+                    .iter()
+                    .zip(&hv_prev_at_new)
+                    .map(|(a, b)| a - b)
+                    .collect();
+                hosu.update(&s, &y_hess, inf_norm(z));
+            }
+        }
+    }
+
+    fn save_hosu_prev(&mut self, z: &[f64], lambda: &[f64], hv: &[f64], hv_fresh: bool) {
+        if self.hosu.is_some() {
+            self.hosu_prev = if hv_fresh {
+                Some((z.to_vec(), lambda.to_vec(), hv.to_vec()))
+            } else {
+                None
+            };
+        }
+    }
+}
+
+/// Evaluate `J(z) d` via [`Nlp::jvp`] when available, otherwise via [`Nlp::jacobian`].
+fn eval_jvp(nlp: &mut dyn Nlp, z: &[f64], d: &[f64], out: &mut [f64]) -> bool {
+    if let Some(res) = nlp.jvp(z, d, out) {
+        return res.is_ok();
+    }
+    let m = nlp.m();
+    let mut g = vec![0.0; m];
+    let mut jv = vec![0.0; nlp.jacobian_structure().len()];
+    if nlp.jacobian(z, &mut g, &mut jv).is_err() {
+        return false;
+    }
+    out.fill(0.0);
+    for (&(r, c), &v) in nlp.jacobian_structure().iter().zip(&jv) {
+        out[r] += v * d[c];
+    }
+    true
+}
+
+/// Evaluate `H(z, sigma, lambda) d` via [`Nlp::hvp`] when available, otherwise via
+/// [`Nlp::hessian`].
+fn eval_hvp(
+    nlp: &mut dyn Nlp,
+    z: &[f64],
+    sigma: f64,
+    lambda: &[f64],
+    d: &[f64],
+    out: &mut [f64],
+) -> bool {
+    if let Some(res) = nlp.hvp(z, sigma, lambda, d, out) {
+        return res.is_ok();
+    }
+    let mut hv = vec![0.0; nlp.hessian_structure().len()];
+    if nlp.hessian(z, sigma, lambda, &mut hv).is_err() {
+        return false;
+    }
+    let res = sym_spmv(nlp.hessian_structure(), &hv, d, nlp.n());
+    out.copy_from_slice(&res);
+    true
+}
+
+/// Central directional finite-difference oracle for `c_dd[r] = dzᵀ ∇²gᵣ(z) dz` and
+/// `tvvp = ∇³L(z, λ)[dz, dz] + 2 ∇²(dlambdaᵀ g) dz`.
+#[allow(clippy::too_many_arguments)]
+fn fd_third_order(
+    nlp: &mut dyn Nlp,
+    z: &[f64],
+    lambda: &[f64],
+    dz: &[f64],
+    dlambda: &[f64],
+    c_dd: &mut [f64],
+    tvvp: &mut [f64],
+) -> bool {
+    let (n, m) = (z.len(), lambda.len());
+    let d_norm = dz.iter().map(|v| v * v).sum::<f64>().sqrt();
+    if !d_norm.is_finite() {
+        return false;
+    }
+    if d_norm <= 1e-30 {
+        c_dd.fill(0.0);
+        tvvp.fill(0.0);
+        return true;
+    }
+    let h = 1e-5 * inf_norm(z).max(1.0);
+    let t = h / d_norm;
+    let z_p: Vec<f64> = z.iter().zip(dz).map(|(a, b)| a + t * b).collect();
+    let z_m: Vec<f64> = z.iter().zip(dz).map(|(a, b)| a - t * b).collect();
+    let lam_p: Vec<f64> = lambda
+        .iter()
+        .zip(dlambda)
+        .map(|(a, b)| a + 2.0 * t * b)
+        .collect();
+    let lam_m: Vec<f64> = lambda
+        .iter()
+        .zip(dlambda)
+        .map(|(a, b)| a - 2.0 * t * b)
+        .collect();
+    let inv = 0.5 / t;
+    if m > 0 {
+        let mut jp = vec![0.0; m];
+        let mut jm = vec![0.0; m];
+        if !eval_jvp(nlp, &z_p, dz, &mut jp) || !eval_jvp(nlp, &z_m, dz, &mut jm) {
+            return false;
+        }
+        for r in 0..m {
+            c_dd[r] = (jp[r] - jm[r]) * inv;
+        }
+    }
+    let mut hp = vec![0.0; n];
+    let mut hm = vec![0.0; n];
+    if !eval_hvp(nlp, &z_p, 1.0, &lam_p, dz, &mut hp)
+        || !eval_hvp(nlp, &z_m, 1.0, &lam_m, dz, &mut hm)
+    {
+        return false;
+    }
+    for i in 0..n {
+        tvvp[i] = (hp[i] - hm[i]) * inv;
+    }
+    c_dd.iter().all(|v| v.is_finite()) && tvvp.iter().all(|v| v.is_finite())
+}
+
+/// Central directional finite-difference oracle for constraint curvature `c_dd[r] = dzᵀ ∇²gᵣ(z) dz`
+/// alone (used if a custom [`Nlp`] without `constraint_curvature` uses HOSU).
+fn fd_constraint_curvature(nlp: &mut dyn Nlp, z: &[f64], dz: &[f64], c_dd: &mut [f64]) -> bool {
+    let m = c_dd.len();
+    if m == 0 {
+        return true;
+    }
+    let d_norm = dz.iter().map(|v| v * v).sum::<f64>().sqrt();
+    if !d_norm.is_finite() {
+        return false;
+    }
+    if d_norm <= 1e-30 {
+        c_dd.fill(0.0);
+        return true;
+    }
+    let t = 1e-5 * inf_norm(z).max(1.0) / d_norm;
+    let z_p: Vec<f64> = z.iter().zip(dz).map(|(a, b)| a + t * b).collect();
+    let z_m: Vec<f64> = z.iter().zip(dz).map(|(a, b)| a - t * b).collect();
+    let mut jp = vec![0.0; m];
+    let mut jm = vec![0.0; m];
+    if !eval_jvp(nlp, &z_p, dz, &mut jp) || !eval_jvp(nlp, &z_m, dz, &mut jm) {
+        return false;
+    }
+    let inv = 0.5 / t;
+    for r in 0..m {
+        c_dd[r] = (jp[r] - jm[r]) * inv;
+    }
+    c_dd.iter().all(|v| v.is_finite())
+}
+
+/// Accepted higher-order step payload returned by [`try_higher_order_step`].
+struct AcceptedHigherOrder {
+    zt: Vec<f64>,
+    ftype: bool,
+    ev: Ev,
+    alpha: f64,
+    dl: Vec<f64>,
+    dvl: Vec<f64>,
+    dvu: Vec<f64>,
+    a_du: f64,
+}
+
+/// Attempt one higher-order (Chebyshev, Rational Halley, or Full Matrix Halley) candidate step
+/// against the filter. Returns `Some` if accepted (with fresh derivatives `ev`) or `None` to fall
+/// back cleanly to the standard Newton step.
+#[allow(clippy::too_many_arguments)]
+fn try_higher_order_step(
+    nlp: &mut dyn Nlp,
+    opts: &SolveOptions,
+    ho: &mut HigherOrderState,
+    hess_state: &HessianState,
+    hess_struct: &[(usize, usize)],
+    lbfgs_lr: Option<&LowRankHessian>,
+    kkt: &Kkt,
+    e: &Ev,
+    dual: &[f64],
+    z: &[f64],
+    lo: &[f64],
+    hi: &[f64],
+    has_lo: &[bool],
+    has_hi: &[bool],
+    lambda: &[f64],
+    vl: &[f64],
+    vu: &[f64],
+    mu: f64,
+    tau: f64,
+    dw: f64,
+    dc: f64,
+    dz: &[f64],
+    dl: &[f64],
+    dvl: &[f64],
+    dvu: &[f64],
+    a_max: f64,
+    rf: Ref,
+    filter: &Filter,
+    ctx: &mut Ctx,
+) -> Option<AcceptedHigherOrder> {
+    let (n, m) = (z.len(), lambda.len());
+    ctx.halley_stats.attempted += 1;
+
+    let step: HigherOrderStep = match opts.step_method {
+        StepMethod::Newton => return None,
+        StepMethod::Chebyshev | StepMethod::Halley => {
+            let mut c_dd = vec![0.0; m];
+            let mut tvvp = vec![0.0; n];
+            let ok = match opts.third_order {
+                ThirdOrderSource::Exact => match nlp
+                    .third_order_directional(z, 1.0, lambda, dz, dl, &mut c_dd, &mut tvvp)
+                {
+                    Some(Ok(())) => true,
+                    Some(Err(_)) => false,
+                    None => fd_third_order(nlp, z, lambda, dz, dl, &mut c_dd, &mut tvvp),
+                },
+                ThirdOrderSource::Hosu { .. } => {
+                    let hosu = ho.hosu.as_ref()?;
+                    tvvp = hosu.contract_dd(dz);
+                    let mut ok = tvvp.iter().all(|v| v.is_finite());
+                    if ok && m > 0 {
+                        ok = match nlp.constraint_curvature(z, dz, &mut c_dd) {
+                            Some(Ok(())) => true,
+                            Some(Err(_)) => false,
+                            None => fd_constraint_curvature(nlp, z, dz, &mut c_dd),
+                        };
+                        if ok && dl.iter().any(|&v| v != 0.0) {
+                            let mut cross = vec![0.0; n];
+                            ok = eval_hvp(nlp, z, 0.0, dl, dz, &mut cross);
+                            if ok {
+                                for i in 0..n {
+                                    tvvp[i] += 2.0 * cross[i];
+                                }
+                            }
+                        }
+                    }
+                    ok
+                }
+                ThirdOrderSource::SchnabelFrank { .. } => {
+                    let sf = ho.sf.as_ref()?;
+                    let hess_mul = |v: &[f64]| -> Vec<f64> {
+                        match hess_state {
+                            HessianState::Exact { hv, .. } | HessianState::DenseBfgs { hv, .. } => {
+                                sym_spmv(hess_struct, hv, v, n)
+                            }
+                            HessianState::Lbfgs { lbfgs } => {
+                                let nb_b = lbfgs.nb();
+                                let mut out = vec![0.0; n];
+                                if nb_b > 0 {
+                                    if let Some(lr) = lbfgs_lr {
+                                        let prod = lr.mul_vec(&v[..nb_b]);
+                                        out[..nb_b].copy_from_slice(&prod);
+                                    } else {
+                                        let sig = lbfgs.sigma();
+                                        for i in 0..nb_b {
+                                            out[i] = sig * v[i];
+                                        }
+                                    }
+                                }
+                                out
+                            }
+                        }
+                    };
+                    sf.evaluate(
+                        z, &e.grad, &e.g, &e.jac, lambda, dz, dl, hess_mul, &mut c_dd, &mut tvvp,
+                    )
+                }
+                ThirdOrderSource::FiniteDifference => {
+                    fd_third_order(nlp, z, lambda, dz, dl, &mut c_dd, &mut tvvp)
+                }
+            };
+            if !ok || c_dd.iter().any(|v| !v.is_finite()) || tvvp.iter().any(|v| !v.is_finite()) {
+                ho.gate.record_rejected();
+                return None;
+            }
+            let mut corr = chebyshev_rhs(z, lo, hi, dz, dvl, dvu, &tvvp, &c_dd);
+            if corr.iter().any(|v| !v.is_finite()) {
+                ho.gate.record_rejected();
+                return None;
+            }
+            match kkt.solve(&mut corr) {
+                Ok(ratio) if ratio < RESIDUAL_RATIO_SINGULAR => {}
+                _ => {
+                    ho.gate.record_rejected();
+                    return None;
+                }
+            }
+            let (dz_c, dl_c) = corr.split_at(n);
+            let (dvl_c, dvu_c) = recover_chebyshev_bounds(z, lo, hi, vl, vu, dz, dvl, dvu, dz_c);
+            combine_corrector(
+                opts.step_method,
+                z,
+                dz,
+                dl,
+                dvl,
+                dvu,
+                dz_c,
+                dl_c,
+                &dvl_c,
+                &dvu_c,
+            )
+        }
+        StepMethod::FullHalley => {
+            let Some(kkt_mid) = ho.kkt_mid.as_mut() else {
+                ho.gate.record_rejected();
+                return None;
+            };
+            let Some(mid) = midpoint_state(z, lo, hi, lambda, vl, vu, dz, dl, dvl, dvu) else {
+                ho.gate.record_rejected();
+                return None;
+            };
+            let mut g_mid = vec![0.0; m];
+            let mut jv_mid = vec![0.0; e.jac.len()];
+            let mut hv_mid = vec![0.0; hess_struct.len()];
+            if nlp.jacobian(&mid.z_mid, &mut g_mid, &mut jv_mid).is_err()
+                || nlp
+                    .hessian(&mid.z_mid, 1.0, &mid.lambda_mid, &mut hv_mid)
+                    .is_err()
+            {
+                ho.gate.record_rejected();
+                return None;
+            }
+            if jv_mid.iter().any(|v| !v.is_finite()) || hv_mid.iter().any(|v| !v.is_finite()) {
+                ho.gate.record_rejected();
+                return None;
+            }
+            let Ok(inr) = kkt_mid.factor(&hv_mid, &mid.sigma_mid, &jv_mid, dw, dc) else {
+                ho.gate.record_rejected();
+                return None;
+            };
+            if inr.positive != n || inr.negative != m || inr.zero != 0 {
+                ho.gate.record_rejected();
+                return None;
+            }
+            let dual_damped: Vec<f64> = (0..n)
+                .map(|k| dual[k] + damping(lo[k], hi[k], mu))
+                .collect();
+            let mut sol_h = full_halley_rhs(z, lo, hi, vl, vu, &dual_damped, &e.g, mu, &mid);
+            if sol_h.iter().any(|v| !v.is_finite()) {
+                ho.gate.record_rejected();
+                return None;
+            }
+            match kkt_mid.solve(&mut sol_h) {
+                Ok(ratio) if ratio < RESIDUAL_RATIO_SINGULAR => {}
+                _ => {
+                    ho.gate.record_rejected();
+                    return None;
+                }
+            }
+            let (dz_h, dl_h) = sol_h.split_at(n);
+            let (dvl_h, dvu_h) = recover_full_halley_bounds(z, lo, hi, vl, vu, mu, &mid, dz_h);
+            let mut diff2 = 0.0;
+            let mut base2 = 0.0;
+            for k in 0..n {
+                let s = 1.0 + z[k].abs();
+                let w = 1.0 / (s * s);
+                let df = dz_h[k] - dz[k];
+                diff2 += w * df * df;
+                base2 += w * dz[k] * dz[k];
+            }
+            let corr_ratio = if base2 > 0.0 {
+                (diff2 / base2).sqrt()
+            } else {
+                0.0
+            };
+            HigherOrderStep {
+                dz: dz_h.to_vec(),
+                dl: dl_h.to_vec(),
+                dvl: dvl_h,
+                dvu: dvu_h,
+                corr_ratio,
+            }
+        }
+    };
+
+    if !step.corr_ratio.is_finite()
+        || step.corr_ratio > GateState::max_ratio(opts.higher_order_gate)
+        || step.dz.iter().any(|v| !v.is_finite())
+        || step.dl.iter().any(|v| !v.is_finite())
+        || step.dvl.iter().any(|v| !v.is_finite())
+        || step.dvu.iter().any(|v| !v.is_finite())
+    {
+        ho.gate.record_rejected();
+        return None;
+    }
+
+    // Fraction-to-boundary for the candidate higher-order step.
+    let mut a_max_h: f64 = 1.0;
+    let mut a_du_h: f64 = 1.0;
+    for k in 0..n {
+        if has_lo[k] {
+            if step.dz[k] < 0.0 {
+                a_max_h = a_max_h.min(-tau * (z[k] - lo[k]) / step.dz[k]);
+            }
+            if step.dvl[k] < 0.0 {
+                a_du_h = a_du_h.min(-tau * vl[k] / step.dvl[k]);
+            }
+        }
+        if has_hi[k] {
+            if step.dz[k] > 0.0 {
+                a_max_h = a_max_h.min(tau * (hi[k] - z[k]) / step.dz[k]);
+            }
+            if step.dvu[k] < 0.0 {
+                a_du_h = a_du_h.min(-tau * vu[k] / step.dvu[k]);
+            }
+        }
+    }
+    // Reject if bounds clip the higher-order step far more aggressively than Newton.
+    if !a_max_h.is_finite() || a_max_h < 0.5 * a_max || !a_du_h.is_finite() {
+        ho.gate.record_rejected();
+        return None;
+    }
+
+    let zt: Vec<f64> = z
+        .iter()
+        .zip(&step.dz)
+        .map(|(a, b)| a + a_max_h * b)
+        .collect();
+    let Some((ft, gt)) = trial(nlp, &zt) else {
+        ho.gate.record_rejected();
+        return None;
+    };
+    let th = one_norm(&gt);
+    let ph = barrier(&zt, ft, lo, hi, mu);
+    let Some(ftype) = rf.accept(a_max_h, th, ph, filter) else {
+        ho.gate.record_rejected();
+        return None;
+    };
+    let Ok(ev) = eval(nlp, &zt) else {
+        ho.gate.record_rejected();
+        return None;
+    };
+    ctx.halley_stats.accepted += 1;
+    ho.gate.record_accepted();
+    Some(AcceptedHigherOrder {
+        zt,
+        ftype,
+        ev,
+        alpha: a_max_h,
+        dl: step.dl,
+        dvl: step.dvl,
+        dvu: step.dvu,
+        a_du: a_du_h,
+    })
+}
+
 /// One run of Algorithm A on `nlp`. With a `hook` the run is a restoration phase: it returns
 /// [`Exit::Returned`] as soon as the inner point is acceptable, and a failed line search ends it
 /// instead of starting another restoration.
@@ -959,6 +1583,30 @@ fn run(
             });
         }
     };
+    let mut ho_state =
+        match HigherOrderState::new(resto, opts, n, m, &hess_struct, nlp.jacobian_structure()) {
+            Ok(h) => h,
+            Err(err) => {
+                let msg = match err {
+                    LinalgError::ProblemTooLarge { n, limit } => {
+                        format!("KKT system of size {n} exceeds the dense limit {limit}")
+                    }
+                    other => other.to_string(),
+                };
+                return Ok(Out {
+                    z,
+                    lambda: lambda0.unwrap_or_else(|| vec![0.0; m]),
+                    vl,
+                    vu,
+                    mu,
+                    exit: Exit::LinearSolverFailed(msg),
+                    scaled_error: f64::INFINITY,
+                    inf_du: f64::INFINITY,
+                    compl: f64::INFINITY,
+                    acceptable: None,
+                });
+            }
+        };
     // The least-squares multiplier system has a subset of the KKT pattern, so it reuses the KKT
     // elimination order and is analyzed once per run: ordering its own pattern took 22 s of a
     // 37 s solve at n + m = 128 400 (review O-10).
@@ -970,6 +1618,7 @@ fn run(
             .unwrap_or_else(|| vec![0.0; m]),
     };
     let mut last = (0.0, 0.0, 0usize, 0.0);
+    let mut last_ho = false;
     let mut local_iter = 0usize;
     let mut shortened = 0usize;
     let mut watchdog: Option<Watchdog> = None;
@@ -1037,6 +1686,7 @@ fn run(
                 alpha_du: last.1,
                 ls_trials: last.2,
                 restoration: resto,
+                higher_order: last_ho,
             });
         }
         let c0 = compl(0.0);
@@ -1169,6 +1819,7 @@ fn run(
         } else if mu != mu_old {
             filter.entries.clear();
             watchdog = None;
+            ho_state.gate.reset();
         }
         // ---- watchdog check: is the current point acceptable for the saved iterate? ----
         if let Some(wd) = watchdog.take() {
@@ -1199,7 +1850,9 @@ fn run(
                 shortened = 0;
                 force_ls = true;
                 hess_state.reset();
+                ho_state.reset();
                 last = (0.0, 0.0, 0, 0.0);
+                last_ho = false;
                 continue;
             } else {
                 watchdog = Some(wd);
@@ -1213,6 +1866,7 @@ fn run(
 
         // ---- primal-dual system ----
         let mut lbfgs_lr: Option<LowRankHessian> = None;
+        let mut hv_fresh = false;
         match &mut hess_state {
             HessianState::Exact { hv, hv_next } => {
                 // A Hessian that cannot be evaluated here (finite first but infinite second
@@ -1220,7 +1874,9 @@ fn run(
                 // still applies (R-05).
                 if nlp.hessian(&z, 1.0, &lambda, hv_next).is_ok() {
                     std::mem::swap(hv, hv_next);
+                    hv_fresh = true;
                 }
+                ho_state.update_hosu(nlp, &z, &lambda, hv, hv_fresh);
             }
             HessianState::DenseBfgs { bfgs, hv } => {
                 bfgs.write_lower_triangle(hv);
@@ -1546,6 +2202,8 @@ fn run(
         let tiny = tiny && full_ev.is_some();
         let watchdog_step = watchdog_wanted && full_ev.is_some();
         let mut soc_step: Option<Vec<f64>> = None;
+        let mut ho_dual = None;
+        let mut ho_accepted = false;
         let accepted: Option<(Vec<f64>, bool, Ev)> = if tiny {
             full_ev.take().map(|ev| (full.clone(), true, ev))
         } else if watchdog_step {
@@ -1564,72 +2222,118 @@ fn run(
             wd.left -= 1;
             full_ev.take().map(|ev| (full.clone(), true, ev))
         } else {
-            'ls: loop {
-                let zt: Vec<f64> = z.iter().zip(dz).map(|(a, b)| a + alpha * b).collect();
-                if let Some((ft, gt)) = trial(nlp, &zt) {
-                    let th = one_norm(&gt);
-                    let ph = barrier(&zt, ft, &lo, &hi, mu);
-                    if let Some(ftype) = accept(alpha, th, ph, &filter) {
-                        if let Ok(ev) = eval(nlp, &zt) {
-                            break 'ls Some((zt, ftype, ev));
-                        }
-                    }
-                    // ---- second-order correction (W&B §2.4) ----
-                    if trials == 0 && th >= theta && m > 0 {
-                        let mut c_soc: Vec<f64> =
-                            e.g.iter().zip(&gt).map(|(a, b)| alpha * a + b).collect();
-                        let mut theta_old = th;
-                        for _ in 0..SOC_MAX {
-                            let mut s2: Vec<f64> = rhs_z
-                                .iter()
-                                .copied()
-                                .chain(c_soc.iter().map(|v| -v))
-                                .collect();
-                            // An inaccurate correction is not tried (review S-04).
-                            match kkt.solve(&mut s2) {
-                                Ok(ratio) if ratio < RESIDUAL_RATIO_SINGULAR => {}
-                                _ => break,
+            let ho_try = if ho_state.is_ready(opts)
+                && ho_state
+                    .gate
+                    .should_attempt(opts.higher_order_gate, local_iter, e0, dw, dc)
+            {
+                try_higher_order_step(
+                    nlp,
+                    opts,
+                    &mut ho_state,
+                    &hess_state,
+                    &hess_struct,
+                    lbfgs_lr.as_ref(),
+                    &kkt,
+                    &e,
+                    &dual,
+                    &z,
+                    &lo,
+                    &hi,
+                    &has_lo,
+                    &has_hi,
+                    &lambda,
+                    &vl,
+                    &vu,
+                    mu,
+                    tau,
+                    dw,
+                    dc,
+                    dz,
+                    dl,
+                    &dvl,
+                    &dvu,
+                    a_max,
+                    rf,
+                    &filter,
+                    ctx,
+                )
+            } else {
+                None
+            };
+            if let Some(ho) = ho_try {
+                alpha = ho.alpha;
+                ho_dual = Some((ho.dl, ho.dvl, ho.dvu, ho.a_du));
+                ho_accepted = true;
+                Some((ho.zt, ho.ftype, ho.ev))
+            } else {
+                'ls: loop {
+                    let zt: Vec<f64> = z.iter().zip(dz).map(|(a, b)| a + alpha * b).collect();
+                    if let Some((ft, gt)) = trial(nlp, &zt) {
+                        let th = one_norm(&gt);
+                        let ph = barrier(&zt, ft, &lo, &hi, mu);
+                        if let Some(ftype) = accept(alpha, th, ph, &filter) {
+                            if let Ok(ev) = eval(nlp, &zt) {
+                                break 'ls Some((zt, ftype, ev));
                             }
-                            let dsoc = &s2[..n];
-                            let a_soc = ftb(dsoc);
-                            let zs: Vec<f64> =
-                                z.iter().zip(dsoc).map(|(a, b)| a + a_soc * b).collect();
-                            let Some((fs, gs)) = trial(nlp, &zs) else {
-                                break;
-                            };
-                            let ths = one_norm(&gs);
-                            let phs = barrier(&zs, fs, &lo, &hi, mu);
-                            if let Some(ftype) = accept(alpha, ths, phs, &filter) {
-                                if let Ok(ev) = eval(nlp, &zs) {
-                                    alpha = a_soc;
-                                    soc_step = Some(s2);
-                                    break 'ls Some((zs, ftype, ev));
+                        }
+                        // ---- second-order correction (W&B §2.4) ----
+                        if trials == 0 && th >= theta && m > 0 {
+                            let mut c_soc: Vec<f64> =
+                                e.g.iter().zip(&gt).map(|(a, b)| alpha * a + b).collect();
+                            let mut theta_old = th;
+                            for _ in 0..SOC_MAX {
+                                let mut s2: Vec<f64> = rhs_z
+                                    .iter()
+                                    .copied()
+                                    .chain(c_soc.iter().map(|v| -v))
+                                    .collect();
+                                // An inaccurate correction is not tried (review S-04).
+                                match kkt.solve(&mut s2) {
+                                    Ok(ratio) if ratio < RESIDUAL_RATIO_SINGULAR => {}
+                                    _ => break,
                                 }
-                                break;
+                                let dsoc = &s2[..n];
+                                let a_soc = ftb(dsoc);
+                                let zs: Vec<f64> =
+                                    z.iter().zip(dsoc).map(|(a, b)| a + a_soc * b).collect();
+                                let Some((fs, gs)) = trial(nlp, &zs) else {
+                                    break;
+                                };
+                                let ths = one_norm(&gs);
+                                let phs = barrier(&zs, fs, &lo, &hi, mu);
+                                if let Some(ftype) = accept(alpha, ths, phs, &filter) {
+                                    if let Ok(ev) = eval(nlp, &zs) {
+                                        alpha = a_soc;
+                                        soc_step = Some(s2);
+                                        break 'ls Some((zs, ftype, ev));
+                                    }
+                                    break;
+                                }
+                                if ths > KAPPA_SOC * theta_old {
+                                    break;
+                                }
+                                theta_old = ths;
+                                c_soc = c_soc.iter().zip(&gs).map(|(a, b)| a_soc * a + b).collect();
                             }
-                            if ths > KAPPA_SOC * theta_old {
-                                break;
-                            }
-                            theta_old = ths;
-                            c_soc = c_soc.iter().zip(&gs).map(|(a, b)| a_soc * a + b).collect();
                         }
                     }
-                }
-                trials += 1;
-                alpha *= 0.5;
-                // With θ = 0, α_min of W&B eq. 23 is 0, and the halving went on until the trial
-                // point equalled the current one in floating point, which the Armijo test then
-                // accepted (φ ≤ φ + ηα∇φᵀd rounds to φ ≤ φ): a null step, repeated until
-                // MAX_ITER on a noisy objective. A step below the rounding level of z is a failed
-                // line search (found with the O-02 tests).
-                if alpha < alpha_min || alpha * rel_step <= 10.0 * f64::EPSILON {
-                    // Roundoff stall (deviation 4): x is feasible and the primal step is at the
-                    // level of the linear solve's rounding, so θ and φ only show noise; take the
-                    // step for the sake of its multiplier and barrier progress.
-                    if !resto && inf_pr <= opts.tol && rel_step <= STALL_STEP {
-                        break 'ls eval(nlp, &full).ok().map(|ev| (full.clone(), true, ev));
+                    trials += 1;
+                    alpha *= 0.5;
+                    // With θ = 0, α_min of W&B eq. 23 is 0, and the halving went on until the trial
+                    // point equalled the current one in floating point, which the Armijo test then
+                    // accepted (φ ≤ φ + ηα∇φᵀd rounds to φ ≤ φ): a null step, repeated until
+                    // MAX_ITER on a noisy objective. A step below the rounding level of z is a failed
+                    // line search (found with the O-02 tests).
+                    if alpha < alpha_min || alpha * rel_step <= 10.0 * f64::EPSILON {
+                        // Roundoff stall (deviation 4): x is feasible and the primal step is at the
+                        // level of the linear solve's rounding, so θ and φ only show noise; take the
+                        // step for the sake of its multiplier and barrier progress.
+                        if !resto && inf_pr <= opts.tol && rel_step <= STALL_STEP {
+                            break 'ls eval(nlp, &full).ok().map(|ev| (full.clone(), true, ev));
+                        }
+                        break 'ls None;
                     }
-                    break 'ls None;
                 }
             }
         };
@@ -1675,14 +2379,21 @@ fn run(
                     let now = pd_error(nlp, &e, &z, &lambda, &vl, &vu, &lo, &hi, mu_pd);
                     let then = pd_error(nlp, &et, &zt, &lt, &vlt, &vut, &lo, &hi, mu_pd);
                     if then.is_finite() && then <= SOFT_RESTO_FACTOR * now {
+                        if let HessianState::Exact { hv, .. } = &hess_state {
+                            ho_state.save_hosu_prev(&z, &lambda, hv, hv_fresh);
+                        }
                         hess_state.update(nlp, nb_bfgs, &z, &e, &zt, &et, &lt);
-                        z = zt;
+                        let z_old = std::mem::replace(&mut z, zt);
+                        let e_old = std::mem::replace(&mut e, et);
+                        if let Some(sf) = &mut ho_state.sf {
+                            sf.push(z_old, e_old.grad, e_old.g, e_old.jac);
+                        }
                         lambda = lt;
                         vl = vlt;
                         vu = vut;
-                        e = et;
                         soft += 1;
                         last = (a, a, trials, dw);
+                        last_ho = false;
                         ctx.iter += 1;
                         local_iter += 1;
                         continue;
@@ -1775,7 +2486,9 @@ fn run(
                 .filter(|l| inf_norm(l) <= LAMBDA_MAX)
                 .unwrap_or_else(|| vec![0.0; m]);
             hess_state.reset();
+            ho_state.reset();
             last = (0.0, 0.0, 0, 0.0);
+            last_ho = false;
             local_iter += 1;
             continue;
         };
@@ -1789,36 +2502,41 @@ fn run(
         }
 
         // ---- update (W&B eq. 14) ----
-        // After an accepted second-order correction every component moves along the SOC
-        // solution, as in IPOPT's `TrySecondOrderCorrection` (review R-06): λ by its λ part,
-        // the bound multipliers by the step their complementarity gives for the SOC primal step,
-        // with a fraction-to-boundary dual step length of their own.
-        let (dl, dvl, dvu, a_du) = match &soc_step {
-            None => (dl.to_vec(), dvl, dvu, a_du),
-            Some(s2) => {
-                let (ds, dls) = s2.split_at(n);
-                let mut dvl_s = vec![0.0; n];
-                let mut dvu_s = vec![0.0; n];
-                let mut a: f64 = 1.0;
-                for k in 0..n {
-                    if has_lo[k] {
-                        let s = z[k] - lo[k];
-                        dvl_s[k] = mu / s - vl[k] - vl[k] / s * ds[k];
-                        if dvl_s[k] < 0.0 {
-                            a = a.min(-tau * vl[k] / dvl_s[k]);
+        // After an accepted higher-order or second-order-correction step every component moves
+        // along that step's primal-dual direction (review R-06 for SOC).
+        let (dl, dvl, dvu, a_du) = if let Some(ho) = ho_dual {
+            ho
+        } else {
+            match &soc_step {
+                None => (dl.to_vec(), dvl, dvu, a_du),
+                Some(s2) => {
+                    let (ds, dls) = s2.split_at(n);
+                    let mut dvl_s = vec![0.0; n];
+                    let mut dvu_s = vec![0.0; n];
+                    let mut a: f64 = 1.0;
+                    for k in 0..n {
+                        if has_lo[k] {
+                            let s = z[k] - lo[k];
+                            dvl_s[k] = mu / s - vl[k] - vl[k] / s * ds[k];
+                            if dvl_s[k] < 0.0 {
+                                a = a.min(-tau * vl[k] / dvl_s[k]);
+                            }
+                        }
+                        if has_hi[k] {
+                            let s = hi[k] - z[k];
+                            dvu_s[k] = mu / s - vu[k] + vu[k] / s * ds[k];
+                            if dvu_s[k] < 0.0 {
+                                a = a.min(-tau * vu[k] / dvu_s[k]);
+                            }
                         }
                     }
-                    if has_hi[k] {
-                        let s = hi[k] - z[k];
-                        dvu_s[k] = mu / s - vu[k] + vu[k] / s * ds[k];
-                        if dvu_s[k] < 0.0 {
-                            a = a.min(-tau * vu[k] / dvu_s[k]);
-                        }
-                    }
+                    (dls.to_vec(), dvl_s, dvu_s, a)
                 }
-                (dls.to_vec(), dvl_s, dvu_s, a)
             }
         };
+        if let HessianState::Exact { hv, .. } = &hess_state {
+            ho_state.save_hosu_prev(&z, &lambda, hv, hv_fresh);
+        }
         let z_old = std::mem::replace(&mut z, zt);
         for r in 0..m {
             lambda[r] += alpha * dl[r];
@@ -1836,6 +2554,7 @@ fn run(
             }
         }
         last = (alpha, a_du, trials, dw);
+        last_ho = ho_accepted;
         tiny_last = tiny;
         ctx.iter += 1;
         local_iter += 1;
@@ -1849,6 +2568,9 @@ fn run(
             }
         }
         hess_state.update(nlp, nb_bfgs, &z_old, &e_old, &z, &e, &lambda);
+        if let Some(sf) = &mut ho_state.sf {
+            sf.push(z_old, e_old.grad, e_old.g, e_old.jac);
+        }
     }
 }
 
@@ -1923,6 +2645,7 @@ pub(crate) fn penalty_rounds<R>(
     let mut rho = PENALTY_WEIGHT0 * g0;
     let mut x: Option<Vec<f64>> = x0.map(<[f64]>::to_vec);
     let (mut iterations, mut log) = (0, Vec::new());
+    let mut halley_stats = HigherOrderStats::default();
     // The report of the last converged round: the next round starts from its primal and dual
     // point (review O-05).
     let mut warm: Option<SolveReport> = None;
@@ -1944,6 +2667,8 @@ pub(crate) fn penalty_rounds<R>(
                     log.push(rec);
                 }
                 iterations += r.iterations;
+                halley_stats.attempted += r.halley_stats.attempted;
+                halley_stats.accepted += r.halley_stats.accepted;
                 let cold = SolveOptions {
                     max_iter: opts.max_iter.saturating_sub(iterations),
                     max_time: opts.max_time - start.elapsed().as_secs_f64(),
@@ -1958,7 +2683,10 @@ pub(crate) fn penalty_rounds<R>(
             log.push(rec);
         }
         iterations += r.iterations;
+        halley_stats.attempted += r.halley_stats.attempted;
+        halley_stats.accepted += r.halley_stats.accepted;
         r.iterations = iterations;
+        r.halley_stats = halley_stats;
         r.solve_time = start.elapsed().as_secs_f64();
         let worst = slots.iter().map(|&i| r.x[i].abs()).fold(0.0, f64::max);
         let last = round_no + 1 == PENALTY_ROUNDS
@@ -2017,6 +2745,8 @@ pub struct NlpReport {
     pub primal_infeasibility: f64,
     /// Per-iteration log (when `opts.log`).
     pub log: Vec<IterationRecord>,
+    /// Higher-order step counters (attempted / accepted).
+    pub halley_stats: HigherOrderStats,
 }
 
 /// Solve a general [`Nlp`] (not a compiled model) with the filter method from `z0`, moved
@@ -2027,6 +2757,7 @@ pub fn solve_nlp(
     z0: &[f64],
     opts: &SolveOptions,
 ) -> Result<NlpReport, ModelError> {
+    validate_higher_order(opts)?;
     let mut z = z0.to_vec();
     push_inside(&mut z, nlp.lower(), nlp.upper());
     let mult = |b: &[f64]| -> Vec<f64> {
@@ -2040,6 +2771,7 @@ pub fn solve_nlp(
         iter: 0,
         log: Vec::new(),
         restorations: 0,
+        halley_stats: HigherOrderStats::default(),
     };
     let st = Start {
         z,
@@ -2078,6 +2810,7 @@ pub fn solve_nlp(
         restorations: ctx.restorations,
         primal_infeasibility: inf_norm(&g),
         log: ctx.log,
+        halley_stats: ctx.halley_stats,
     })
 }
 
@@ -2124,6 +2857,7 @@ fn solve_once(
     penalty_weight: f64,
     warm: Option<&SolveReport>,
 ) -> Result<SolveReport, ModelError> {
+    validate_higher_order(opts)?;
     let start = Instant::now();
     let mut nlp = ModelNlp::new(d, p, x0)?;
     let mut z = nlp.initial();
@@ -2197,6 +2931,7 @@ fn solve_once(
         iter: 0,
         log: Vec::new(),
         restorations: 0,
+        halley_stats: HigherOrderStats::default(),
     };
     let st = Start {
         z,
@@ -2291,6 +3026,7 @@ fn solve_once(
         mu: o.mu,
         solve_time: start.elapsed().as_secs_f64(),
         log: ctx.log,
+        halley_stats: ctx.halley_stats,
         message,
     })
 }

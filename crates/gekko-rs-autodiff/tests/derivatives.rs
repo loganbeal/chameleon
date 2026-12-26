@@ -336,6 +336,61 @@ fn check_all_modes(c: &Case, m: usize, seed: u64) {
             }
         }
         assert!(c.d.hessian_colors() <= n);
+
+        // Constraint curvature c_dd[r] = d^T ∇²c_r(x) d and third-order directional derivative
+        // tvvp = ∇³L(x, λ)[d, d] + 2 Σ d_lambda_r ∇²c_r(x) d against 4th-order central FD.
+        let d_lambda: Vec<f64> = (0..m).map(|i| -0.4 + 0.35 * i as f64).collect();
+        let mut c_dd = vec![0.0; m];
+        let mut c_dd_only = vec![0.0; m];
+        let mut tvvp = vec![0.0; n];
+        c.d.constraint_curvature(&c.x, &c.p, &d, &mut ws, &mut c_dd_only)
+            .unwrap();
+        c.d.third_order_directional(
+            &c.x, &c.p, sigma, &lambda, &d, &d_lambda, &mut ws, &mut c_dd, &mut tvvp,
+        )
+        .unwrap();
+        for r in 0..m {
+            assert_eq!(c_dd[r], c_dd_only[r], "seed {seed} c_dd[{r}]");
+        }
+        // Directional 4th-order central FD along `d`: d/dt [J(x + t d) d]|_{t=0} = c_dd
+        // and d/dt [∇²L(x + t d, λ + t d_lambda) d]|_{t=0} = ∇³L[d, d] + ∇²(d_lambda^T c) d.
+        // Note: d/dt [∇²L(x + t d, λ + 2 t d_lambda) d]|_{t=0} = ∇³L[d, d] + 2 ∇²(d_lambda^T c) d.
+        let h = 1e-3;
+        let eval_jvp_hvp = |t: f64| {
+            let xt: Vec<f64> = c.x.iter().zip(&d).map(|(xi, di)| xi + t * di).collect();
+            let lt: Vec<f64> = lambda
+                .iter()
+                .zip(&d_lambda)
+                .map(|(li, dli)| li + 2.0 * t * dli)
+                .collect();
+            let mut ws_t = c.d.workspace();
+            let mut jv_t = vec![0.0; m];
+            let mut hv_t = vec![0.0; n];
+            c.d.jvp(&xt, &c.p, &d, &mut ws_t, &mut jv_t).unwrap();
+            c.d.hvp(&xt, &c.p, sigma, &lt, &d, &mut ws_t, &mut hv_t)
+                .unwrap();
+            (jv_t, hv_t)
+        };
+        let (jm2, hm2) = eval_jvp_hvp(-2.0 * h);
+        let (jm1, hm1) = eval_jvp_hvp(-h);
+        let (jp1, hp1) = eval_jvp_hvp(h);
+        let (jp2, hp2) = eval_jvp_hvp(2.0 * h);
+        for r in 0..m {
+            let num = (jm2[r] - 8.0 * jm1[r] + 8.0 * jp1[r] - jp2[r]) / (12.0 * h);
+            assert!(
+                (c_dd[r] - num).abs() <= 1e-6 * c_dd[r].abs().max(1.0),
+                "seed {seed} c_dd[{r}] = {} vs fd {num}",
+                c_dd[r]
+            );
+        }
+        for i in 0..n {
+            let num = (hm2[i] - 8.0 * hm1[i] + 8.0 * hp1[i] - hp2[i]) / (12.0 * h);
+            assert!(
+                (tvvp[i] - num).abs() <= 1e-6 * tvvp[i].abs().max(1.0),
+                "seed {seed} tvvp[{i}] = {} vs fd {num}",
+                tvvp[i]
+            );
+        }
     }
 }
 

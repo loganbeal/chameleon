@@ -93,6 +93,31 @@ pub struct Partials2 {
     pub dyy: f64,
 }
 
+/// Value and partial derivatives up to third order of a two-argument table at a point.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Partials3 {
+    /// `z`
+    pub v: f64,
+    /// `∂z/∂x`
+    pub dx: f64,
+    /// `∂z/∂y`
+    pub dy: f64,
+    /// `∂²z/∂x²`
+    pub dxx: f64,
+    /// `∂²z/∂x∂y`
+    pub dxy: f64,
+    /// `∂²z/∂y²`
+    pub dyy: f64,
+    /// `∂³z/∂x³`
+    pub dxxx: f64,
+    /// `∂³z/∂x²∂y`
+    pub dxxy: f64,
+    /// `∂³z/∂x∂y²`
+    pub dxyy: f64,
+    /// `∂³z/∂y³`
+    pub dyyy: f64,
+}
+
 fn invalid(msg: String) -> ModelError {
     Diagnostic::new(ErrorKind::InvalidModel, msg).into()
 }
@@ -271,6 +296,15 @@ impl Table {
     /// # Panics
     /// If the table takes two arguments (the compiler checks arity).
     pub fn eval1(&self, t: f64) -> (f64, f64, f64) {
+        let (v, d1, d2, _) = self.eval1_d3(t);
+        (v, d1, d2)
+    }
+
+    /// `(f, f', f'', f''')` at `t` for a one-argument table.
+    ///
+    /// # Panics
+    /// If the table takes two arguments (the compiler checks arity).
+    pub fn eval1_d3(&self, t: f64) -> (f64, f64, f64, f64) {
         match self {
             Table::NaturalCubic { x, y, m } => {
                 let i = segment(x, t);
@@ -281,12 +315,13 @@ impl Table {
                 let v = y[i] + d * (b + d * (0.5 * m[i] + d * c3));
                 let d1 = b + d * (m[i] + 3.0 * c3 * d);
                 let d2 = m[i] + 6.0 * c3 * d;
-                (v, d1, d2)
+                let d3 = 6.0 * c3;
+                (v, d1, d2, d3)
             }
             Table::PiecewiseLinear { x, y } => {
                 let i = segment(x, t);
                 let slope = (y[i + 1] - y[i]) / (x[i + 1] - x[i]);
-                (y[i] + slope * (t - x[i]), slope, 0.0)
+                (y[i] + slope * (t - x[i]), slope, 0.0, 0.0)
             }
             Table::BSpline2 { .. } => panic!("eval1 on a two-argument table"),
         }
@@ -300,8 +335,8 @@ impl Table {
     pub fn eval2(&self, x: f64, y: f64) -> Partials2 {
         match self {
             Table::BSpline2 { tx, ty, c, kx, ky } => {
-                let (ix, bx) = basis(tx, *kx, x);
-                let (iy, by) = basis(ty, *ky, y);
+                let (ix, bx) = basis::<3>(tx, *kx, x);
+                let (iy, by) = basis::<3>(ty, *ky, y);
                 let ncy = ty.len() - ky - 1;
                 let mut p = Partials2::default();
                 for (a, bxa) in bx.iter().enumerate() {
@@ -320,6 +355,41 @@ impl Table {
             }
             Table::NaturalCubic { .. } | Table::PiecewiseLinear { .. } => {
                 panic!("eval2 on a one-argument table")
+            }
+        }
+    }
+
+    /// Value and partial derivatives up to third order at `(x, y)` for a two-argument table.
+    ///
+    /// # Panics
+    /// If the table takes one argument (the compiler checks arity).
+    pub fn eval2_d3(&self, x: f64, y: f64) -> Partials3 {
+        match self {
+            Table::BSpline2 { tx, ty, c, kx, ky } => {
+                let (ix, bx) = basis::<4>(tx, *kx, x);
+                let (iy, by) = basis::<4>(ty, *ky, y);
+                let ncy = ty.len() - ky - 1;
+                let mut p = Partials3::default();
+                for (a, bxa) in bx.iter().enumerate() {
+                    let row = (ix - kx + a) * ncy;
+                    for (b, byb) in by.iter().enumerate() {
+                        let w = c[row + iy - ky + b];
+                        p.v += w * bxa[0] * byb[0];
+                        p.dx += w * bxa[1] * byb[0];
+                        p.dy += w * bxa[0] * byb[1];
+                        p.dxx += w * bxa[2] * byb[0];
+                        p.dxy += w * bxa[1] * byb[1];
+                        p.dyy += w * bxa[0] * byb[2];
+                        p.dxxx += w * bxa[3] * byb[0];
+                        p.dxxy += w * bxa[2] * byb[1];
+                        p.dxyy += w * bxa[1] * byb[2];
+                        p.dyyy += w * bxa[0] * byb[3];
+                    }
+                }
+                p
+            }
+            Table::NaturalCubic { .. } | Table::PiecewiseLinear { .. } => {
+                panic!("eval2_d3 on a one-argument table")
             }
         }
     }
@@ -362,13 +432,13 @@ fn check_points(x: &[f64], y: &[f64], what: &str) -> Result<(), ModelError> {
 /// Knot span `l` and the values of the `k + 1` non-zero basis functions `B_{l-k..=l}` at `u`
 /// (see [`basis`]).
 pub(crate) fn basis_values(t: &[f64], k: usize, u: f64) -> (usize, Vec<f64>) {
-    let (l, d) = basis(t, k, u);
+    let (l, d) = basis::<1>(t, k, u);
     (l, d.into_iter().map(|v| v[0]).collect())
 }
 
 /// Knot span `l` (`t[l] <= u < t[l+1]`, `k <= l <= n-k-2`) of the clamped argument and the
-/// `k + 1` non-zero basis functions `B_{l-k..=l}` with their first and second derivatives.
-fn basis(t: &[f64], k: usize, u: f64) -> (usize, Vec<[f64; 3]>) {
+/// `k + 1` non-zero basis functions `B_{l-k..=l}` with their derivatives up to order `M - 1`.
+fn basis<const M: usize>(t: &[f64], k: usize, u: f64) -> (usize, Vec<[f64; M]>) {
     let n = t.len();
     let u = u.clamp(t[k], t[n - k - 1]);
     // Largest l in k..=n-k-2 with t[l] <= u (the last non-empty span at the right end).
@@ -376,7 +446,7 @@ fn basis(t: &[f64], k: usize, u: f64) -> (usize, Vec<[f64; 3]>) {
     while l + 1 < n - k - 1 && t[l + 1] <= u {
         l += 1;
     }
-    // Piegl & Tiller A2.3 (DersBasisFuns) for derivatives up to order 2.
+    // Piegl & Tiller A2.3 (DersBasisFuns) for derivatives up to order M - 1.
     let mut ndu = vec![vec![0.0; k + 1]; k + 1];
     let mut left = vec![0.0; k + 1];
     let mut right = vec![0.0; k + 1];
@@ -393,8 +463,8 @@ fn basis(t: &[f64], k: usize, u: f64) -> (usize, Vec<[f64; 3]>) {
         }
         ndu[j][j] = saved;
     }
-    let nd = 2.min(k);
-    let mut ders = vec![[0.0; 3]; k + 1];
+    let nd = (M - 1).min(k);
+    let mut ders = vec![[0.0; M]; k + 1];
     for (j, d) in ders.iter_mut().enumerate() {
         d[0] = ndu[j][k];
     }
@@ -724,5 +794,47 @@ mod tests {
     fn eval2_on_a_one_argument_table_panics() {
         let t = Table::piecewise_linear(vec![0.0, 1.0], vec![0.0, 1.0]).unwrap();
         t.eval2(0.5, 0.5);
+    }
+
+    #[test]
+    fn third_derivatives_of_tables_match_finite_differences() {
+        let cub = Table::natural_cubic(
+            vec![-1.0, 0.0, 0.5, 2.0, 3.0],
+            vec![1.0, -0.5, 0.25, 2.0, 1.0],
+        )
+        .unwrap();
+        for u in [-2.0, -0.7, 0.3, 1.1, 2.9, 4.0] {
+            let (v, d1, d2, d3) = cub.eval1_d3(u);
+            let (v0, d10, d20) = cub.eval1(u);
+            assert_eq!((v, d1, d2), (v0, d10, d20));
+            assert!(
+                (d3 - fd(|s| cub.eval1(s).2, u)).abs() < 1e-6,
+                "cubic d3 at {u}"
+            );
+        }
+
+        let pwl = Table::piecewise_linear(vec![0.0, 1.0, 3.0], vec![1.0, 4.0, 0.0]).unwrap();
+        let (_, d1, d2, d3) = pwl.eval1_d3(0.5);
+        assert_eq!((d1, d2, d3), (3.0, 0.0, 0.0));
+
+        let tx = vec![0.0, 0.0, 0.0, 0.0, 0.7, 2.0, 2.0, 2.0, 2.0];
+        let ty = vec![0.0, 0.0, 0.0, 0.0, 1.2, 2.0, 2.0, 2.0, 2.0];
+        let c: Vec<f64> = (0..25).map(|i| ((i * 7 % 11) as f64 - 5.0) / 3.0).collect();
+        let bs = Table::bspline2(tx, ty, c, 3, 3).unwrap();
+        for (x, y) in [(0.3, 0.4), (1.1, 1.5), (1.8, 0.2)] {
+            let p2 = bs.eval2(x, y);
+            let p3 = bs.eval2_d3(x, y);
+            assert!((p3.v - p2.v).abs() < 1e-14);
+            assert!((p3.dx - p2.dx).abs() < 1e-14 && (p3.dy - p2.dy).abs() < 1e-14);
+            assert!(
+                (p3.dxx - p2.dxx).abs() < 1e-13
+                    && (p3.dxy - p2.dxy).abs() < 1e-13
+                    && (p3.dyy - p2.dyy).abs() < 1e-13
+            );
+            assert!((p3.dxxx - fd(|s| bs.eval2(s, y).dxx, x)).abs() < 1e-5);
+            assert!((p3.dxxy - fd(|s| bs.eval2(s, y).dxy, x)).abs() < 1e-5);
+            assert!((p3.dxyy - fd(|s| bs.eval2(s, y).dyy, x)).abs() < 1e-5);
+            assert!((p3.dyyy - fd(|s| bs.eval2(x, s).dyy, y)).abs() < 1e-5);
+        }
     }
 }

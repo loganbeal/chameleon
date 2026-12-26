@@ -17,6 +17,7 @@ use gekko_rs_core::diag::{Diagnostic, ErrorKind, ModelError};
 use gekko_rs_linalg::{DenseMatrix, Ldlt, LinalgError};
 
 use crate::bfgs::HessianApproximation;
+use crate::halley::{HigherOrderGate, HigherOrderStats, StepMethod, ThirdOrderSource};
 
 /// Solver options (GEKKO option names in parentheses).
 #[derive(Clone, Debug)]
@@ -37,6 +38,12 @@ pub struct SolveOptions {
     pub mu_strategy: MuStrategy,
     /// Lagrangian Hessian approximation of the filter method (default: exact second derivatives).
     pub hessian_approximation: HessianApproximation,
+    /// Step method of the filter solver (default: second-order Newton).
+    pub step_method: StepMethod,
+    /// Third-order derivative source for Chebyshev / Halley steps (default: exact AD).
+    pub third_order: ThirdOrderSource,
+    /// Heuristic gate controlling when higher-order steps are attempted (default: adaptive).
+    pub higher_order_gate: HigherOrderGate,
 }
 
 /// Barrier parameter update of the filter method (IPOPT option `mu_strategy`;
@@ -90,6 +97,9 @@ impl Default for SolveOptions {
             linear_solver: LinearSolver::Auto,
             mu_strategy: MuStrategy::Adaptive,
             hessian_approximation: HessianApproximation::Exact,
+            step_method: StepMethod::Newton,
+            third_order: ThirdOrderSource::Exact,
+            higher_order_gate: HigherOrderGate::Adaptive,
         }
     }
 }
@@ -159,6 +169,8 @@ pub struct IterationRecord {
     pub ls_trials: usize,
     /// True for an iteration of the feasibility restoration phase.
     pub restoration: bool,
+    /// True when the preceding step was an accepted higher-order (Chebyshev / Halley) step.
+    pub higher_order: bool,
 }
 
 /// Result of a solve. Values are always those of the last accepted iterate.
@@ -194,6 +206,8 @@ pub struct SolveReport {
     pub solve_time: f64,
     /// Per-iteration log (if requested).
     pub log: Vec<IterationRecord>,
+    /// Higher-order step counters (attempted / accepted).
+    pub halley_stats: HigherOrderStats,
     /// Human-readable note on the termination.
     pub message: String,
 }
@@ -459,6 +473,14 @@ fn solve_impl(
         .feature("solver.interim_hessian_approximation")
         .into());
     }
+    if opts.step_method != StepMethod::Newton {
+        return Err(Diagnostic::new(
+            ErrorKind::UnsupportedFeature,
+            "higher-order (Chebyshev / Halley) steps need the filter method; the interim method is an oracle with Newton steps only",
+        )
+        .feature("solver.interim_step_method")
+        .into());
+    }
     let start = Instant::now();
     let mut pb = Problem::new(d, p.to_vec());
     if let Some(x0) = x0 {
@@ -570,6 +592,7 @@ fn solve_impl(
                 alpha_du: last_alpha.1,
                 ls_trials: last_alpha.2,
                 restoration: false,
+                higher_order: false,
             });
         }
         let e0 = err(0.0);
@@ -1017,6 +1040,7 @@ fn finish(
         mu,
         solve_time: start.elapsed().as_secs_f64(),
         log,
+        halley_stats: HigherOrderStats::default(),
         message,
     }
 }

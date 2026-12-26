@@ -61,8 +61,10 @@ pub struct AdWorkspace {
     part2: Vec<[f64; 3]>,
     part2_ok: bool,
     tan: Vec<f64>,
+    tan2: Vec<f64>,
     adj: Vec<f64>,
     adj_t: Vec<f64>,
+    adj_t2: Vec<f64>,
     dir: Vec<f64>,
     hv: Vec<f64>,
 }
@@ -440,8 +442,10 @@ impl DiffModel {
             part2: Vec::new(),
             part2_ok: false,
             tan: vec![0.0; n],
+            tan2: Vec::new(),
             adj: vec![0.0; n],
             adj_t: vec![0.0; n],
+            adj_t2: Vec::new(),
             dir: vec![0.0; nv],
             hv: vec![0.0; nv],
         }
@@ -996,6 +1000,384 @@ impl DiffModel {
         ws.hv = hv;
         res
     }
+
+    /// Second-order forward Taylor sweep along `dir`: computes `(tan[s], tan2[s])` = `(v'(0), v''(0))`
+    /// where `v_s(t) = v_s + tan[s] t + ½ tan2[s] t² + O(t³)` along `x(t) = x + t dir`.
+    #[allow(clippy::too_many_arguments)]
+    fn tangent2_sweep(
+        &self,
+        v: &[f64],
+        part: &[(f64, f64)],
+        part2: &[[f64; 3]],
+        dir: &[f64],
+        tan: &mut Vec<f64>,
+        tan2: &mut Vec<f64>,
+    ) -> Result<(), ModelError> {
+        let n = v.len();
+        tan.resize(n, 0.0);
+        tan2.resize(n, 0.0);
+        for (s, op) in self.model.tape().iter().enumerate() {
+            let (t1, t2) = match *op {
+                TapeOp::Const(_) | TapeOp::Param(_) => (0.0, 0.0),
+                TapeOp::Var(k) => (dir[k as usize], 0.0),
+                _ if !self.dep[s] => (0.0, 0.0),
+                TapeOp::Neg(a) => (-tan[a as usize], -tan2[a as usize]),
+                TapeOp::Call(_, a) | TapeOp::Table1(_, a) => {
+                    let (ta, ta2) = (tan[a as usize], tan2[a as usize]);
+                    if ta == 0.0 && ta2 == 0.0 {
+                        (0.0, 0.0)
+                    } else {
+                        let pa = self.cached_partials(s, v, part)?.0;
+                        let t1 = pa * ta;
+                        let q = if ta == 0.0 {
+                            0.0
+                        } else {
+                            part2[s][0] * ta * ta
+                        };
+                        let t2 = pa * ta2 + q;
+                        (t1, t2)
+                    }
+                }
+                TapeOp::Table2(_, a, b) => {
+                    let (ta, ta2) = (tan[a as usize], tan2[a as usize]);
+                    let (tb, tb2) = (tan[b as usize], tan2[b as usize]);
+                    if ta == 0.0 && ta2 == 0.0 && tb == 0.0 && tb2 == 0.0 {
+                        (0.0, 0.0)
+                    } else {
+                        let (pa, pb) = self.cached_partials(s, v, part)?;
+                        let l2 = part2[s];
+                        let t1 = pa * ta + pb * tb;
+                        let t2 = pa * ta2
+                            + pb * tb2
+                            + l2[0] * ta * ta
+                            + 2.0 * l2[1] * ta * tb
+                            + l2[2] * tb * tb;
+                        (t1, t2)
+                    }
+                }
+                TapeOp::Bin(op, a, b) => {
+                    let (ta, ta2) = (tan[a as usize], tan2[a as usize]);
+                    let (tb, tb2) = (tan[b as usize], tan2[b as usize]);
+                    match op {
+                        BinaryOp::Add => (ta + tb, ta2 + tb2),
+                        BinaryOp::Sub => (ta - tb, ta2 - tb2),
+                        BinaryOp::Mul => {
+                            let (x, y) = (v[a as usize], v[b as usize]);
+                            (y * ta + x * tb, y * ta2 + 2.0 * ta * tb + x * tb2)
+                        }
+                        BinaryOp::Div => {
+                            if ta == 0.0 && ta2 == 0.0 && tb == 0.0 && tb2 == 0.0 {
+                                (0.0, 0.0)
+                            } else {
+                                let y = v[b as usize];
+                                let t1 = (ta - v[s] * tb) / y;
+                                let t2 = (ta2 - 2.0 * tb * t1 - v[s] * tb2) / y;
+                                (t1, t2)
+                            }
+                        }
+                        BinaryOp::Pow => {
+                            if ta == 0.0 && ta2 == 0.0 && tb == 0.0 && tb2 == 0.0 {
+                                (0.0, 0.0)
+                            } else {
+                                let (pa, pb) = self.cached_partials(s, v, part)?;
+                                let t1 = pa * ta + pb * tb;
+                                let t2 = if !self.dep[b as usize] {
+                                    let q = if ta == 0.0 {
+                                        0.0
+                                    } else {
+                                        part2[s][0] * ta * ta
+                                    };
+                                    pa * ta2 + q
+                                } else {
+                                    // Variable exponent: `cached_partials` guaranteed x > 0.
+                                    let (x, y) = (v[a as usize], v[b as usize]);
+                                    let l = x.ln();
+                                    let dl = ta / x;
+                                    let ddl = (ta2 - ta * dl) / x;
+                                    let u = tb * l + y * dl;
+                                    let du = tb2 * l + 2.0 * tb * dl + y * ddl;
+                                    t1 * u + v[s] * du
+                                };
+                                (t1, t2)
+                            }
+                        }
+                    }
+                }
+            };
+            if !t1.is_finite() {
+                return Err(self.bad(s, "forward tangent", t1));
+            }
+            if !t2.is_finite() {
+                return Err(self.bad(s, "second-order forward tangent", t2));
+            }
+            tan[s] = t1;
+            tan2[s] = t2;
+        }
+        Ok(())
+    }
+
+    /// Constraint curvature vector `c_dd[r] = dᵀ ∇²cᵣ(x) d` (`c_dd.len() == ncon`) in a single
+    /// second-order forward sweep (`O(tape)`).
+    pub fn constraint_curvature(
+        &self,
+        x: &[f64],
+        p: &[f64],
+        d: &[f64],
+        ws: &mut AdWorkspace,
+        c_dd: &mut [f64],
+    ) -> Result<(), ModelError> {
+        self.check_len("direction", d.len(), self.nvar())?;
+        self.check_len("constraint curvature output", c_dd.len(), self.ncon())?;
+        self.ensure_swept(x, p, ws)?;
+        self.fill_partials(ws);
+        self.fill_second_order(ws);
+        self.tangent2_sweep(
+            ws.eval.values(),
+            &ws.part,
+            &ws.part2,
+            d,
+            &mut ws.tan,
+            &mut ws.tan2,
+        )?;
+        for (o, &s) in c_dd.iter_mut().zip(self.model.constraint_slots()) {
+            *o = ws.tan2[s as usize];
+        }
+        Ok(())
+    }
+
+    /// Exact third-order directional derivative of the Lagrangian and second-order directional
+    /// curvature of the constraints along `(d, d_lambda)` in one forward + one reverse sweep
+    /// (`O(tape)`, Griewank & Walther ch. 13):
+    ///
+    /// - `c_dd[r] = dᵀ ∇²cᵣ(x) d` (`c_dd.len() == ncon`);
+    /// - `tvvp[i] = (∇³L(x, λ)[d, d] + 2 Σᵣ d_lambdaᵣ ∇²cᵣ(x) d)ᵢ` (`tvvp.len() == nvar`),
+    ///   where `L(x, λ) = σ f(x) + Σᵣ λᵣ cᵣ(x)`.
+    ///
+    /// Pass `d_lambda = &[0.0; ncon]` for pure `∇³L(x, λ)[d, d]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn third_order_directional(
+        &self,
+        x: &[f64],
+        p: &[f64],
+        sigma: f64,
+        lambda: &[f64],
+        d: &[f64],
+        d_lambda: &[f64],
+        ws: &mut AdWorkspace,
+        c_dd: &mut [f64],
+        tvvp: &mut [f64],
+    ) -> Result<(), ModelError> {
+        self.check_len("multipliers", lambda.len(), self.ncon())?;
+        self.check_len("multiplier direction", d_lambda.len(), self.ncon())?;
+        self.check_len("direction", d.len(), self.nvar())?;
+        self.check_len("constraint curvature output", c_dd.len(), self.ncon())?;
+        self.check_len("third-order output", tvvp.len(), self.nvar())?;
+        self.ensure_swept(x, p, ws)?;
+        self.fill_partials(ws);
+        self.fill_second_order(ws);
+        let v = ws.eval.values();
+        self.tangent2_sweep(v, &ws.part, &ws.part2, d, &mut ws.tan, &mut ws.tan2)?;
+        for (o, &s) in c_dd.iter_mut().zip(self.model.constraint_slots()) {
+            *o = ws.tan2[s as usize];
+        }
+        let n = v.len();
+        ws.adj.clear();
+        ws.adj.resize(n, 0.0);
+        ws.adj_t.clear();
+        ws.adj_t.resize(n, 0.0);
+        ws.adj_t2.clear();
+        ws.adj_t2.resize(n, 0.0);
+        for &(s, sense) in self.model.objective_slots() {
+            ws.adj[s as usize] += sigma * sign(sense);
+        }
+        for ((&s, &l), &dl) in self
+            .model
+            .constraint_slots()
+            .iter()
+            .zip(lambda)
+            .zip(d_lambda)
+        {
+            ws.adj[s as usize] += l;
+            ws.adj_t[s as usize] += dl;
+        }
+        let (tan, tan2) = (&ws.tan, &ws.tan2);
+        let (adj, adj_t, adj_t2) = (&mut ws.adj, &mut ws.adj_t, &mut ws.adj_t2);
+        let (part, part2) = (&ws.part, &ws.part2);
+        for s in (0..n).rev() {
+            let (w, wt, wt2) = (adj[s], adj_t[s], adj_t2[s]);
+            if (w == 0.0 && wt == 0.0 && wt2 == 0.0) || !self.dep[s] {
+                continue;
+            }
+            self.third_order_step(s, w, wt, wt2, v, part, part2, tan, tan2, adj, adj_t, adj_t2)?;
+        }
+        self.gather(&ws.adj_t2, tvvp);
+        Ok(())
+    }
+
+    /// Third-order adjoint step (Leibniz rule over 2nd-order univariate Taylor series):
+    /// `ū += w p`, `ū̇ += ẇ p + w ṗ`, `ṻ += ẅ p + 2 ẇ ṗ + w p̈`.
+    #[allow(clippy::too_many_arguments)]
+    fn third_order_step(
+        &self,
+        s: usize,
+        w: f64,
+        wt: f64,
+        wt2: f64,
+        v: &[f64],
+        part: &[(f64, f64)],
+        part2: &[[f64; 3]],
+        tan: &[f64],
+        tan2: &[f64],
+        adj: &mut [f64],
+        adj_t: &mut [f64],
+        adj_t2: &mut [f64],
+    ) -> Result<(), ModelError> {
+        let op = self.model.tape()[s];
+        let (a, b) = children(&op);
+        if a.is_none() {
+            return Ok(());
+        }
+        let (pa, pb) = self.cached_partials(s, v, part)?;
+        let need_p1 = w != 0.0 || wt != 0.0;
+        let need_p2 = w != 0.0;
+        let (dpa, ddpa, dpb, ddpb) = match op {
+            TapeOp::Neg(_) | TapeOp::Bin(BinaryOp::Add | BinaryOp::Sub, _, _) => {
+                (0.0, 0.0, 0.0, 0.0)
+            }
+            TapeOp::Call(f, a) => {
+                let (ta, ta2) = (tan[a as usize], tan2[a as usize]);
+                let f2 = part2[s][0];
+                let dpa = if need_p1 && ta != 0.0 { f2 * ta } else { 0.0 };
+                let ddpa = if need_p2 && (ta != 0.0 || ta2 != 0.0) {
+                    let t_lin = if ta2 != 0.0 { f2 * ta2 } else { 0.0 };
+                    let t_quad = if ta != 0.0 {
+                        local::d3(f, v[a as usize], v[s]) * ta * ta
+                    } else {
+                        0.0
+                    };
+                    t_lin + t_quad
+                } else {
+                    0.0
+                };
+                (dpa, ddpa, 0.0, 0.0)
+            }
+            TapeOp::Table1(t, a) => {
+                let (ta, ta2) = (tan[a as usize], tan2[a as usize]);
+                if !need_p1 || (ta == 0.0 && ta2 == 0.0) {
+                    (0.0, 0.0, 0.0, 0.0)
+                } else {
+                    let (_, _, f2, f3) = self.table(t).eval1_d3(v[a as usize]);
+                    (f2 * ta, f2 * ta2 + f3 * ta * ta, 0.0, 0.0)
+                }
+            }
+            TapeOp::Table2(t, a, b) => {
+                let (ta, ta2) = (tan[a as usize], tan2[a as usize]);
+                let (tb, tb2) = (tan[b as usize], tan2[b as usize]);
+                if !need_p1 || (ta == 0.0 && ta2 == 0.0 && tb == 0.0 && tb2 == 0.0) {
+                    (0.0, 0.0, 0.0, 0.0)
+                } else {
+                    let p3 = self.table(t).eval2_d3(v[a as usize], v[b as usize]);
+                    let dpa = p3.dxx * ta + p3.dxy * tb;
+                    let dpb = p3.dxy * ta + p3.dyy * tb;
+                    let ddpa = p3.dxx * ta2
+                        + p3.dxy * tb2
+                        + p3.dxxx * ta * ta
+                        + 2.0 * p3.dxxy * ta * tb
+                        + p3.dxyy * tb * tb;
+                    let ddpb = p3.dxy * ta2
+                        + p3.dyy * tb2
+                        + p3.dxxy * ta * ta
+                        + 2.0 * p3.dxyy * ta * tb
+                        + p3.dyyy * tb * tb;
+                    (dpa, ddpa, dpb, ddpb)
+                }
+            }
+            TapeOp::Bin(op, a, b) => {
+                let (ta, ta2) = (tan[a as usize], tan2[a as usize]);
+                let (tb, tb2) = (tan[b as usize], tan2[b as usize]);
+                match op {
+                    BinaryOp::Mul => (tb, tb2, ta, ta2),
+                    BinaryOp::Div => {
+                        if !need_p1 || (ta == 0.0 && ta2 == 0.0 && tb == 0.0 && tb2 == 0.0) {
+                            (0.0, 0.0, 0.0, 0.0)
+                        } else {
+                            let y = v[b as usize];
+                            let dpa = -tb * pa / y;
+                            let ddpa = -(tb2 * pa + 2.0 * tb * dpa) / y;
+                            let dpb = -(tan[s] + tb * pb) / y;
+                            let ddpb = -(tan2[s] + 2.0 * tb * dpb + tb2 * pb) / y;
+                            (dpa, ddpa, dpb, ddpb)
+                        }
+                    }
+                    BinaryOp::Pow => {
+                        if !need_p1 || (ta == 0.0 && ta2 == 0.0 && tb == 0.0 && tb2 == 0.0) {
+                            (0.0, 0.0, 0.0, 0.0)
+                        } else if !self.dep[b as usize] {
+                            let f2 = part2[s][0];
+                            let dpa = if ta != 0.0 { f2 * ta } else { 0.0 };
+                            let ddpa = if need_p2 {
+                                let t_lin = if ta2 != 0.0 { f2 * ta2 } else { 0.0 };
+                                let t_quad = if ta != 0.0 {
+                                    pow_daaa(v[a as usize], v[b as usize]) * ta * ta
+                                } else {
+                                    0.0
+                                };
+                                t_lin + t_quad
+                            } else {
+                                0.0
+                            };
+                            (dpa, ddpa, 0.0, 0.0)
+                        } else {
+                            let (x, y, vs, tv, tv2) =
+                                (v[a as usize], v[b as usize], v[s], tan[s], tan2[s]);
+                            let l = x.ln();
+                            let dl = ta / x;
+                            let ddl = (ta2 - ta * dl) / x;
+                            let dpb = tv * l + vs * dl;
+                            let ddpb = tv2 * l + 2.0 * tv * dl + vs * ddl;
+                            let (dpa, ddpa) = if self.dep[a as usize] {
+                                let dq = tb * vs + y * tv;
+                                let ddq = tb2 * vs + 2.0 * tb * tv + y * tv2;
+                                let dpa = (dq - pa * ta) / x;
+                                let ddpa = (ddq - 2.0 * dpa * ta - pa * ta2) / x;
+                                (dpa, ddpa)
+                            } else {
+                                (0.0, 0.0)
+                            };
+                            (dpa, ddpa, dpb, ddpb)
+                        }
+                    }
+                    BinaryOp::Add | BinaryOp::Sub => unreachable!(),
+                }
+            }
+            TapeOp::Const(_) | TapeOp::Var(_) | TapeOp::Param(_) => unreachable!(),
+        };
+        if !dpa.is_finite() {
+            return Err(self.bad(s, "first operand (second order)", dpa));
+        }
+        if need_p2 && !ddpa.is_finite() {
+            return Err(self.bad(s, "first operand (third order)", ddpa));
+        }
+        if !dpb.is_finite() {
+            return Err(self.bad(s, "second operand (second order)", dpb));
+        }
+        if need_p2 && !ddpb.is_finite() {
+            return Err(self.bad(s, "second operand (third order)", ddpb));
+        }
+        if let Some(a) = a.filter(|&a| self.dep[a as usize]) {
+            let i = a as usize;
+            adj[i] += w * pa;
+            adj_t[i] += wt * pa + w * dpa;
+            adj_t2[i] += wt2 * pa + 2.0 * wt * dpa + if w != 0.0 { w * ddpa } else { 0.0 };
+        }
+        if let Some(b) = b.filter(|&b| self.dep[b as usize]) {
+            let i = b as usize;
+            adj[i] += w * pb;
+            adj_t[i] += wt * pb + w * dpb;
+            adj_t2[i] += wt2 * pb + 2.0 * wt * dpb + if w != 0.0 { w * ddpb } else { 0.0 };
+        }
+        Ok(())
+    }
 }
 
 fn sign(sense: Sense) -> f64 {
@@ -1026,5 +1408,16 @@ fn pow_daa(a: f64, b: f64) -> f64 {
         2.0
     } else {
         b * (b - 1.0) * a.powf(b - 2.0)
+    }
+}
+
+/// `∂³(a^b)/∂a³ = b (b-1) (b-2) a^(b-3)`.
+fn pow_daaa(a: f64, b: f64) -> f64 {
+    if b == 0.0 || b == 1.0 || b == 2.0 {
+        0.0
+    } else if b == 3.0 {
+        6.0
+    } else {
+        b * (b - 1.0) * (b - 2.0) * a.powf(b - 3.0)
     }
 }

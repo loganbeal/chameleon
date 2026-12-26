@@ -6,8 +6,9 @@
 //! `gekko_rust.InternalError` (spec §18): no panic crosses the FFI boundary.
 
 use crate::lower::{
-    check, cold_start, connection_aliases, data_rows, imode, lower, lower_dynamic_parts,
-    minlp_settings, next_reference_start, shooting_settings, LowerPurpose, ShootingHessian,
+    check, cold_start, connection_aliases, data_rows, higher_order_settings, imode, lower,
+    lower_dynamic_parts, minlp_settings, next_reference_start, shooting_settings,
+    HigherOrderSettings, LowerPurpose, ShootingHessian,
 };
 use crate::raw::*;
 use gekko_rs_autodiff::DiffModel;
@@ -24,8 +25,8 @@ use gekko_rs_solvers::shooting_ocp::{
     solve_shooting, HessianMode, InputSource, OcpLayout, ShootingOcp,
 };
 use gekko_rs_solvers::{
-    Algorithm, HessianApproximation, LinearSolver, MuStrategy, SolveOptions, SolveStatus,
-    DEFAULT_LBFGS_HISTORY,
+    Algorithm, HessianApproximation, HigherOrderGate, LinearSolver, MuStrategy, SolveOptions,
+    SolveStatus, StepMethod, ThirdOrderSource, DEFAULT_LBFGS_HISTORY, DEFAULT_THIRD_ORDER_HISTORY,
 };
 use pyo3::create_exception;
 use pyo3::exceptions::{PyException, PyTypeError, PyValueError};
@@ -518,6 +519,8 @@ pub struct PyCompiledModel {
     nlp_starts: usize,
     /// Lagrangian Hessian approximation from `m.solver_options`.
     hessian_approximation: HessianApproximation,
+    /// Higher-order step method, third-order source and gate from `m.solver_options`.
+    higher_order: HigherOrderSettings,
     /// Remarks of the transcription (a tie dropped because both sides are one copy).
     notes: Vec<String>,
 }
@@ -1412,7 +1415,14 @@ impl PyCompiledModel {
         linear_solver="auto",
         mu_strategy="adaptive",
         hessian_approximation=None,
-        limited_memory_max_history=None
+        limited_memory_max_history=None,
+        step_method=None,
+        third_order=None,
+        third_order_history=None,
+        higher_order_gate=None,
+        higher_order_tol=None,
+        higher_order_ratio=None,
+        higher_order_warmup=None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn solve<'py>(
@@ -1429,6 +1439,13 @@ impl PyCompiledModel {
         mu_strategy: &str,
         hessian_approximation: Option<&str>,
         limited_memory_max_history: Option<usize>,
+        step_method: Option<&str>,
+        third_order: Option<&str>,
+        third_order_history: Option<usize>,
+        higher_order_gate: Option<&str>,
+        higher_order_tol: Option<f64>,
+        higher_order_ratio: Option<f64>,
+        higher_order_warmup: Option<usize>,
     ) -> PyResult<Bound<'py, PyDict>> {
         guarded(|| {
             let (x, p) = self.point(x, p);
@@ -1503,6 +1520,96 @@ impl PyCompiledModel {
                     )))
                 }
             };
+            if matches!(third_order_history, Some(0)) {
+                return Err(PyValueError::new_err(
+                    "third_order_history must be a whole number >= 1",
+                ));
+            }
+            if let Some(t) = higher_order_tol {
+                if !t.is_finite() || t <= 0.0 {
+                    return Err(PyValueError::new_err(
+                        "higher_order_tol must be a positive number",
+                    ));
+                }
+            }
+            if let Some(r) = higher_order_ratio {
+                if !r.is_finite() || r <= 0.0 {
+                    return Err(PyValueError::new_err(
+                        "higher_order_ratio must be a positive number",
+                    ));
+                }
+            }
+            let step_method = match step_method {
+                None => self.higher_order.step_method,
+                Some("newton") => StepMethod::Newton,
+                Some("chebyshev") => StepMethod::Chebyshev,
+                Some("halley") => StepMethod::Halley,
+                Some("full-halley") => StepMethod::FullHalley,
+                Some(other) => {
+                    return Err(PyValueError::new_err(format!(
+                        "step_method must be 'newton', 'chebyshev', 'halley' or 'full-halley', got {other:?}"
+                    )))
+                }
+            };
+            let default_ho_hist = match self.higher_order.third_order {
+                ThirdOrderSource::Hosu { history }
+                | ThirdOrderSource::SchnabelFrank { history } => history,
+                _ => DEFAULT_THIRD_ORDER_HISTORY,
+            };
+            let third_order = match third_order {
+                None => match self.higher_order.third_order {
+                    ThirdOrderSource::Hosu { history } => ThirdOrderSource::Hosu {
+                        history: third_order_history.unwrap_or(history),
+                    },
+                    ThirdOrderSource::SchnabelFrank { history } => {
+                        ThirdOrderSource::SchnabelFrank {
+                            history: third_order_history.unwrap_or(history),
+                        }
+                    }
+                    other => other,
+                },
+                Some("exact") => ThirdOrderSource::Exact,
+                Some("hosu") => ThirdOrderSource::Hosu {
+                    history: third_order_history.unwrap_or(default_ho_hist),
+                },
+                Some("schnabel-frank") => ThirdOrderSource::SchnabelFrank {
+                    history: third_order_history.unwrap_or(default_ho_hist),
+                },
+                Some("fd") => ThirdOrderSource::FiniteDifference,
+                Some(other) => {
+                    return Err(PyValueError::new_err(format!(
+                    "third_order must be 'exact', 'hosu', 'schnabel-frank' or 'fd', got {other:?}"
+                )))
+                }
+            };
+            let higher_order_gate = match higher_order_gate {
+                None => match self.higher_order.gate {
+                    HigherOrderGate::ResidualThreshold(tol) => {
+                        HigherOrderGate::ResidualThreshold(higher_order_tol.unwrap_or(tol))
+                    }
+                    HigherOrderGate::CurvatureRatio { max_ratio, warmup } => {
+                        HigherOrderGate::CurvatureRatio {
+                            max_ratio: higher_order_ratio.unwrap_or(max_ratio),
+                            warmup: higher_order_warmup.unwrap_or(warmup),
+                        }
+                    }
+                    other => other,
+                },
+                Some("always") => HigherOrderGate::Always,
+                Some("residual") => {
+                    HigherOrderGate::ResidualThreshold(higher_order_tol.unwrap_or(1.0))
+                }
+                Some("ratio") => HigherOrderGate::CurvatureRatio {
+                    max_ratio: higher_order_ratio.unwrap_or(0.5),
+                    warmup: higher_order_warmup.unwrap_or(1),
+                },
+                Some("adaptive") => HigherOrderGate::Adaptive,
+                Some(other) => {
+                    return Err(PyValueError::new_err(format!(
+                        "higher_order_gate must be 'always', 'residual', 'ratio' or 'adaptive', got {other:?}"
+                    )))
+                }
+            };
             if let Some(plan) = &self.shooting {
                 return self.shoot(py, plan, &x, &p, tol, max_time);
             }
@@ -1515,6 +1622,9 @@ impl PyCompiledModel {
                 linear_solver,
                 mu_strategy,
                 hessian_approximation,
+                step_method,
+                third_order,
+                higher_order_gate,
             };
             let mut stats = None;
             let mut costates: Vec<Vec<f64>> = Vec::new();
@@ -1605,6 +1715,22 @@ impl PyCompiledModel {
                 HessianApproximation::Bfgs => "bfgs",
             };
             d.set_item("hessian_approximation", hess_label)?;
+            let step_label = match opts.step_method {
+                StepMethod::Newton => "newton",
+                StepMethod::Chebyshev => "chebyshev",
+                StepMethod::Halley => "halley",
+                StepMethod::FullHalley => "full-halley",
+            };
+            let third_label = match opts.third_order {
+                ThirdOrderSource::Exact => "exact",
+                ThirdOrderSource::Hosu { .. } => "hosu",
+                ThirdOrderSource::SchnabelFrank { .. } => "schnabel-frank",
+                ThirdOrderSource::FiniteDifference => "fd",
+            };
+            d.set_item("step_method", step_label)?;
+            d.set_item("third_order", third_label)?;
+            d.set_item("halley_attempted", r.halley_stats.attempted)?;
+            d.set_item("halley_accepted", r.halley_stats.accepted)?;
             let rows = PyList::empty(py);
             for it in &r.log {
                 rows.append((
@@ -1713,6 +1839,7 @@ fn compile_raw(
         let minlp = minlp_settings(&raw, &mut Vec::new());
         let nlp_starts = crate::lower::nlp_starts(&raw);
         let hessian_approximation = crate::lower::hessian_approximation(&raw);
+        let higher_order = higher_order_settings(&raw);
         let purpose = self::purpose(purpose)?;
         // IMODE 8 and 9 build the IMODE 5 and 6 problems on the grid points (NODES = 2) and
         // solve them by shooting (shooting.md §5, A-36).
@@ -1793,6 +1920,9 @@ fn compile_raw(
                     max_time,
                     log: false,
                     hessian_approximation,
+                    step_method: higher_order.step_method,
+                    third_order: higher_order.third_order,
+                    higher_order_gate: higher_order.gate,
                     ..SolveOptions::default()
                 };
                 if let Some(s) = py
@@ -2035,6 +2165,7 @@ fn compile_raw(
             minlp,
             nlp_starts,
             hessian_approximation,
+            higher_order,
             notes,
         })
     })

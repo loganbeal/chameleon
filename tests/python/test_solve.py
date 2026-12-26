@@ -574,3 +574,75 @@ def test_unused_one_sided_variable_does_not_diverge(no_apmonitor, ext):
     assert b.value[0] == pytest.approx(1.0, abs=1e-6)
     assert 0 < w.value[0] < 1e7
     no_apmonitor.assert_clean(m)
+
+
+@pytest.mark.parametrize(
+    "step_method, third_order, gate",
+    [
+        ("chebyshev", "exact", "adaptive"),
+        ("halley", "exact", "adaptive"),
+        ("full-halley", "exact", "adaptive"),
+        ("halley", "hosu", "always"),
+        ("halley", "schnabel-frank", "residual"),
+        ("chebyshev", "fd", "ratio"),
+    ],
+)
+def test_higher_order_step_methods_on_hs071(no_apmonitor, step_method, third_order, gate):
+    m = _m()
+    x = _hs071(m)
+    res = gekko_rust.solve(
+        m,
+        disp=False,
+        step_method=step_method,
+        third_order=third_order,
+        higher_order_gate=gate,
+    )
+    assert res.success
+    assert res.options["step_method"] == step_method
+    assert res.options["third_order"] == third_order
+    assert res.halley_accepted > 0
+    assert res.objective == pytest.approx(17.0140172891, rel=1e-5)
+    assert [v.value[0] for v in x] == pytest.approx(
+        [1.0, 4.742999637, 3.821149984, 1.379408291], rel=1e-4
+    )
+    no_apmonitor.assert_clean(m)
+
+
+def test_higher_order_solver_options_and_lbfgs_schnabel_frank(no_apmonitor, ext):
+    m = _m()
+    x = _hs071(m)
+    m.solver_options = [
+        "hessian_approximation limited-memory",
+        "step_method halley",
+        "third_order schnabel-frank",
+        "third_order_history 4",
+        "higher_order_gate adaptive",
+    ]
+    m.options.SOLVER_EXTENSION = "RUST"
+    m.solve(disp=False)
+    assert m.options.APPSTATUS == 1
+    assert m._rust_result.options["hessian_approximation"] == "limited-memory"
+    assert m._rust_result.options["step_method"] == "halley"
+    assert m._rust_result.options["third_order"] == "schnabel-frank"
+    assert [v.value[0] for v in x] == pytest.approx(
+        [1.0, 4.742999637, 3.821149984, 1.379408291], rel=1e-4
+    )
+    no_apmonitor.assert_clean(m)
+
+
+def test_higher_order_invalid_options_raise(no_apmonitor):
+    m = _m()
+    _hs071(m)
+    with pytest.raises(ValueError, match="step_method"):
+        gekko_rust.solve(m, disp=False, step_method="householder")
+    with pytest.raises(ValueError, match="third_order"):
+        gekko_rust.solve(m, disp=False, third_order="magic")
+    with pytest.raises(gekko_rust.UnsupportedFeatureError):
+        gekko_rust.solve(
+            m,
+            disp=False,
+            hessian_approximation="bfgs",
+            step_method="halley",
+            third_order="hosu",
+        )
+    no_apmonitor.assert_clean(m)

@@ -271,6 +271,13 @@ by `gekko_rust.check(m)` with its default purpose.
 |---|---|---|---|
 | `hessian_approximation <mode>` | `exact`, `limited-memory`, `bfgs` | `exact` | Lagrangian Hessian used by the filter interior-point solver. `exact` uses exact second derivatives; `limited-memory` uses compact L-BFGS solved via Sherman–Morrison–Woodbury (scales to large sparse models without evaluating second derivatives); `bfgs` uses full dense damped BFGS. See [filter-line-search.md](../numerical/filter-line-search.md#31-optional-quasi-newton-hessian-approximations-bfgsrs). |
 | `limited_memory_max_history N` | whole number >= 1 | 6 | Number of recent curvature pairs stored when `hessian_approximation limited-memory` is active. |
+| `step_method <mode>` | `newton`, `chebyshev`, `halley`, `full-halley` | `newton` | Rust only. Step rule of the filter interior-point solver: standard second-order primal-dual Newton (`newton`), third-order Chebyshev corrector (`chebyshev`), Rational / Subspace Halley (`halley`, reuses the Newton KKT factorization with one extra backsolve), or Full Matrix / Midpoint Halley (`full-halley`, dedicated midpoint KKT factorization). Every candidate step is checked against the filter with automatic fallback to Newton. See [halley.md](../numerical/halley.md). |
+| `third_order <source>` | `exact`, `hosu`, `schnabel-frank`, `fd` | `exact` | Rust only. How third-order curvature is obtained for `chebyshev` / `halley`: exact directional third-order AD (`exact`), Welzel (2024) limited-memory PSB Higher-Order Secant Update (`hosu`, requires exact Hessians), Schnabel–Frank (1984) low-rank tensor model (`schnabel-frank`, zero extra derivative evaluations, works with exact/BFGS/L-BFGS Hessians), or central finite differences (`fd`). `full-halley` requires `exact` third-order and `exact` Hessians. |
+| `third_order_history N` | whole number >= 1 | 5 | Rust only. Rolling history length for `third_order hosu` and `third_order schnabel-frank`. |
+| `higher_order_gate <mode>` | `adaptive`, `always`, `residual`, `ratio` | `adaptive` | Rust only. Heuristic controlling when a higher-order step is attempted: `adaptive` (skips heavy regularization `δ_w > 10²`, caps applied relative correction `<= 2.0`, gentle consecutive-rejection backoff), `always` (every eligible iteration once ready), `residual` (unregularized and `E_0 <= higher_order_tol`), or `ratio` (unregularized after `higher_order_warmup` iterations with applied ratio `<= higher_order_ratio`). |
+| `higher_order_tol x` | positive number | 1.0 | Rust only. Scaled KKT error threshold for `higher_order_gate residual`. |
+| `higher_order_ratio x` | positive number | 0.5 | Rust only. Applied perturbation ratio bound for `higher_order_gate ratio`. |
+| `higher_order_warmup N` | whole number >= 0 | 1 | Rust only. Minimum local iterations before higher-order steps activate under `higher_order_gate ratio`. |
 | `nlp_starts N` | whole number >= 1 | 1 | Rust only. Solve the model from your start and from N − 1 more points (the middle of each variable's bounds, then fixed-seed points in them; a side without a bound uses your value ± 10·max(1, \|value\|)), and return your start's answer unless another start converges to an objective lower by more than 1e-6·max(1, \|f\|). The answer is still a local optimum. Costs up to N solves; `m.options.ITERATIONS` is the total, `m._rust_result.multistart` lists each start's objective. A model with integer variables refuses N > 1: use `minlp_root_starts`. See [multistart.md](../numerical/multistart.md). |
 
 ### IMODE 1 to 6: integer variables (branch and bound)
@@ -295,15 +302,19 @@ Error texts (all `UnsupportedFeature`, feature `model.solver_options`):
 
 | Bad entry | Message |
 |---|---|
-| `minlp_maximum_iterations 0` (or 1.5, `nlp_maximum_iterations 0`, `limited_memory_max_history 0`, `minlp_root_starts 0`, `minlp_node_starts 0`, `nlp_starts 0`, ...) | `m.solver_options entry "minlp_maximum_iterations 0": expected a whole number ≥ 1` |
+| `minlp_maximum_iterations 0` (or 1.5, `nlp_maximum_iterations 0`, `limited_memory_max_history 0`, `third_order_history 0`, `minlp_root_starts 0`, `minlp_node_starts 0`, `nlp_starts 0`, ...) | `m.solver_options entry "minlp_maximum_iterations 0": expected a whole number ≥ 1` |
+| `higher_order_warmup -1` (or `1.5`) | `... expected a whole number ≥ 0` |
 | `hessian_approximation sr1` | `... expected 'exact', 'limited-memory' or 'bfgs'` |
+| `step_method cubic` | `... expected 'newton', 'chebyshev', 'halley' or 'full-halley'` |
+| `third_order spsa` | `... expected 'exact', 'hosu', 'schnabel-frank' or 'fd'` |
+| `higher_order_gate never` | `... expected 'always', 'residual', 'ratio' or 'adaptive'` |
 | `minlp_branch_method 9` | `... expected 1 (depth first), 2 (breadth first), 3 (lowest leaf) or 4 (highest leaf)` |
 | `minlp_integer_tol 0.7` | `... expected a number in (0, 0.5)` |
-| `minlp_gap_tol -1` | `... expected a positive number` |
+| `minlp_gap_tol -1` (or `higher_order_tol 0`, `higher_order_ratio -1`) | `... expected a positive number` |
 | `nlp_starts 3` on a model with integer variables | `... a model with integer variables is searched by branch and bound; use minlp_root_starts and minlp_node_starts` |
 | anything else (also a wrong word count, `minlp_as_nlp 2`) | `... not an option the Rust solver reads` |
 
-The hint printed with them lists the thirteen accepted keys.
+The hint printed with them lists all twenty accepted keys.
 
 ### IMODE 7, 8 and 9: shooting
 
@@ -360,8 +371,16 @@ gekko_rust.solve(
     debug=1,
     algorithm="filter",
     linear_solver="auto",
+    mu_strategy="adaptive",
     hessian_approximation=None,
     limited_memory_max_history=None,
+    step_method=None,
+    third_order=None,
+    third_order_history=None,
+    higher_order_gate=None,
+    higher_order_tol=None,
+    higher_order_ratio=None,
+    higher_order_warmup=None,
 )
 ```
 
@@ -376,10 +395,18 @@ stored as `m._rust_result`.
 | `debug` | 1 (default), 0 | With 1 or more, a failed solve raises `SolveError`. With 0 it does not; check `m.options.APPSTATUS` or `m._rust_result.success`. Errors before solving (`ModelError`) are raised regardless. |
 | `algorithm` | `"filter"` (default), `"interim"` | `"filter"`: the robust interior-point method with filter line search, feasibility restoration and inertia correction; this is what `m.solve()` uses, and the only one with the IMODE 4 sequential retry. `"interim"`: the earlier plain method, kept as an independent check. Anything else: `ValueError: algorithm must be 'filter' or 'interim', got 'newton'`. |
 | `linear_solver` | `"auto"` (default), `"dense"`, `"sparse"`, `"sparse-static"` | Linear algebra of the Newton steps. `"auto"`: dense when `n + m <= 50`, sparse above. `"dense"`: dense factorization. `"sparse"`: sparse LDL^T with a threshold-pivoting fallback for zero and small pivots (ADR-0016). `"sparse-static"`: the sparse factorization without pivoting. Anything else: `ValueError: linear_solver must be 'auto', 'dense', 'sparse' or 'sparse-static', got 'ma57'`. |
+| `mu_strategy` | `"adaptive"` (default), `"adaptive-quality-function"`, `"monotone"` | Barrier parameter update strategy of the filter method (see [filter-line-search.md](../numerical/filter-line-search.md#21-barrier-parameter-update)). Anything else raises `ValueError`. |
 | `hessian_approximation` | `None` (default), `"exact"`, `"limited-memory"`, `"bfgs"` | Overrides `m.solver_options` for the Lagrangian Hessian approximation of the filter method (`None` honours `m.solver_options`, default `"exact"`). Anything else raises `ValueError`. |
 | `limited_memory_max_history` | `None` (default), whole number >= 1 | Overrides the L-BFGS curvature history length (default 6). Values `< 1` raise `ValueError`. |
+| `step_method` | `None` (default), `"newton"`, `"chebyshev"`, `"halley"`, `"full-halley"` | Overrides `m.solver_options` for the filter method's step rule (`None` honours `m.solver_options`, default `"newton"`). Incompatible combinations (such as `algorithm="interim"` with a higher-order step, or `step_method="full-halley"` with non-exact Hessians or non-exact third derivatives) raise `UnsupportedFeatureError` before solving. |
+| `third_order` | `None` (default), `"exact"`, `"hosu"`, `"schnabel-frank"`, `"fd"` | Overrides `m.solver_options` for the third-order derivative source (default `"exact"`). |
+| `third_order_history` | `None` (default), whole number >= 1 | Overrides the rolling history length for `"hosu"` and `"schnabel-frank"` (default 5). Values `< 1` raise `ValueError`. |
+| `higher_order_gate` | `None` (default), `"adaptive"`, `"always"`, `"residual"`, `"ratio"` | Overrides `m.solver_options` for the higher-order gating heuristic (default `"adaptive"`). |
+| `higher_order_tol` | `None` (default), positive float | Overrides the scaled KKT residual threshold for `"residual"` gating (default `1.0`). |
+| `higher_order_ratio` | `None` (default), positive float | Overrides the applied correction-ratio cap for `"ratio"` gating (default `0.5`). |
+| `higher_order_warmup` | `None` (default), whole number >= 0 | Overrides the local warmup iteration count for `"ratio"` gating (default `1`). |
 
-`m.solve()` always uses the defaults (`filter`, `auto`, and whatever `m.solver_options` sets for the Hessian). Tolerance, iteration and time limits are
+`m.solve()` always uses the defaults (`filter`, `auto`, `adaptive` barrier update, and whatever `m.solver_options` sets for the Hessian and higher-order step options). Higher-order acceptance statistics are exposed on `m._rust_result.halley_attempted` and `m._rust_result.halley_accepted`. Tolerance, iteration and time limits are
 taken from `m.options` as in [section 1](#1-global-options-moptions). `gekko_rust.solver_options(m)`
 returns the settings that will be used, as `{"tol": ..., "max_iter": ..., "max_time": ...}`.
 In IMODE 7 (integration, no NLP) `algorithm` and `linear_solver` have no effect.
