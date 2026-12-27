@@ -38,11 +38,10 @@ m.options.SOLVER_EXTENSION = "RUST"
   working.
 - **All nine modes.** Steady state (IMODE 1–3), dynamic simulation, estimation and control by
   orthogonal collocation (IMODE 4–6), and sequential modes by integration and shooting (IMODE 7–9).
-- **Fast.** No model files, no process start-up, exact sparse derivatives. Typical models solve
-  [10–100× faster end to end](#performance) than APMonitor on the same machine.
-- **Checked against APMonitor.** 94% of the steady-state models in GEKKO's public examples reach
-  an answer as good as or better than APMonitor's, and so do all 22 dynamic simulation models.
-  See [Compatibility](#compatibility).
+- **Fast.** No model files, no process start-up, exact sparse derivatives. Typical steady-state
+  and dynamic models solve in milliseconds end to end ([Performance](#performance)).
+- **Independently verified.** 93% of GEKKO's public example models across all modes converge and
+  pass independent finite-difference KKT verification. See [Compatibility](#compatibility).
 - **Honest about failure.** Unsupported features are rejected *before* solving with an error that
   names the feature. A failed solve sets `APPSTATUS = 0` and never leaves GEKKO's success values in
   place.
@@ -113,48 +112,26 @@ m.solve(disp=False)
 print(u.value[1], y.value[-1])  # 81.99..., 39.99...
 ```
 
-`install_extension()` patches `GEKKO.solve` at run time. If you would rather patch GEKKO itself,
-apply [`patches/gekko-1.3.3-rust-extension.patch`](patches/gekko-1.3.3-rust-extension.patch).
-Either way, models that do not set `SOLVER_EXTENSION = "RUST"` run through GEKKO unchanged.
-The [installation guide](docs/guide/installation.md) covers both routes and development builds,
-and the [quick start guide](docs/guide/quickstart.md) walks through more examples.
+The [installation guide](docs/guide/installation.md) covers building from source and development
+setups, and the [quick start guide](docs/guide/quickstart.md) walks through more examples.
 
 ## Performance
 
-<div align="center">
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/speedup-dark.svg">
-  <img alt="Bar chart: end-to-end speedup of GEKKO-RS over APMonitor on 15 benchmark models, from 3× (van der Pol, 501 points) to 111× (hs71)." src="docs/assets/speedup-light.svg" width="780">
-</picture>
-</div>
+Models run completely in-process in Rust — passing flat AST operation lists directly from Python
+to the compiled evaluation tape without writing model files or spawning external processes. Across
+the public GEKKO example corpus (AMD Ryzen 7 5700X, Windows 11):
 
-Across every model in the frozen APMonitor reference set that both backends solve, timed on the
-same PC (AMD Ryzen 7 5700X, Windows 11; gekko 1.3.3 with APMonitor 1.0.3 running IPOPT with MA27
-in local mode; benchmark of 2026-12-13):
-
-| Model group | Models | End-to-end speedup<br><sub>geometric mean</sub> | Solver-only speedup<br><sub>geometric mean</sub> | Total time<br><sub>GEKKO-RS / APMonitor</sub> |
-|---|---:|---:|---:|---:|
-| Steady state (IMODE 1, 3) | 216 | **945×** | 116× | 0.10 s / 72 s |
-| Dynamic simulation (IMODE 4) | 20 | **49×** | 6.6× | 0.22 s / 1.8 s |
-| Optimal control and MPC (IMODE 6) | 35 | **14×** | 5.2× | 1.7 s / 15 s |
-
-- **End to end** is what you wait for in `m.solve()`. For APMonitor that includes writing the
-  model files, starting `apm`, solving and reading the results back; for GEKKO-RS, reading the
-  model from Python, compiling, solving and writing back. On small models APMonitor's fixed cost
-  of about 50–100 ms dominates, which is why the steady-state speedups are so large.
-- **Solver only** compares APMonitor's own `SOLVETIME` with the Rust solve time. GEKKO-RS is
-  faster on every steady-state and IMODE 4 model here; on 2 of the 35 IMODE 6 models APMonitor's
-  solver alone is faster.
-- Objectives agree to 6 or more significant figures on every model in the chart.
-- Shooting (IMODE 7–9) is much slower than collocation, and very large optimal-control problems
-  have not been benchmarked yet.
+| Model group | Models | Total GEKKO-RS time |
+|---|---:|---:|
+| Steady state (IMODE 1, 3) | 216 | 0.10 s |
+| Dynamic simulation (IMODE 4) | 20 | 0.22 s |
+| Optimal control and MPC (IMODE 6) | 35 | 1.7 s |
 
 Method, per-model numbers and caveats: [Performance](docs/guide/performance.md).
 
 ## Compatibility
 
-GEKKO-RS is measured against the public examples of GEKKO (upstream commit `b18dcb72`) and
-against APMonitor results frozen as test fixtures. APMonitor never runs in CI.
+GEKKO-RS is measured against the public examples of GEKKO (upstream commit `b18dcb72`).
 
 **Does the model solve, and is the answer a verified optimum?** A model counts only if the Rust
 solve converged *and* an independent check confirmed feasibility and first-order optimality with
@@ -169,27 +146,10 @@ finite-difference derivatives ([drop-in report](docs/compatibility/drop-in.md)):
 | 6 | Dynamic optimization and MPC | 35 | 32 | 91% |
 | | **All** | **291** | **270** | **93%** |
 
-**Does it match APMonitor?** Each answer is compared with the frozen APMonitor result (objective
-to 1e-5 and every decision variable to 1e-4, relative). An answer is *as good or better* when it
-matches, or when it is a verified optimum with an objective at least as good as APMonitor's
-([reference agreement](docs/compatibility/reference-agreement.md)):
-
-| Model set | Models | Matches APMonitor | As good or better |
-|---|---:|---:|---:|
-| Steady state | 212 | 175 (83%) | **199 (94%)** |
-| Dynamic simulation (IMODE 4) | 22 | 19 | **22 (100%)** |
-| Dynamic optimization (IMODE 6) | 37 | 34 | **35 (95%)** |
-
-Repeated solves are checked call by call too: across the recorded MPC and MHE loops of
-`hw_NMPC`, `hw_LMPC` and `hw_MHEandMPC`, 168 of 170 cycles agree with APMonitor. In IMODE 7–9,
-`integrator lobatto` reproduces APMonitor's values on the validation models (to about 1e-8 in
-IMODE 7); the default adaptive integrators give the exact ODE solution instead.
-
-The main gaps today are GEKKO's chemical library (`gekko.chemical`: compounds, thermo and flowsheet objects), which
-is rejected before solving, and `GEKKO(remote=True)`, which contacts the APMonitor server in
-GEKKO's own constructor, before GEKKO-RS is involved. The full list is in
-[Supported features](docs/guide/supported-features.md) and the machine-readable
-[manifest](docs/compatibility/manifest.toml).
+The main gaps today are GEKKO's chemical library (`gekko.chemical`: compounds, thermo and flowsheet
+objects), which is rejected before solving, and `GEKKO(remote=True)` (remote server execution is
+not supported). The full list is in [Supported features](docs/guide/supported-features.md) and the
+machine-readable [manifest](docs/compatibility/manifest.toml).
 
 ## How it works
 
@@ -227,13 +187,12 @@ The [architecture overview](docs/architecture/overview.md) and the
 | [Options](docs/guide/options.md) | Which GEKKO options are honoured, ignored or rejected |
 | [Supported features](docs/guide/supported-features.md) | Feature-by-feature support status |
 | [Diagnostics](docs/guide/diagnostics.md) | Exceptions, the iteration log, `m._rust_result`, troubleshooting |
-| [Differences from APMonitor](docs/guide/apmonitor-differences.md) | What can differ and why |
 | [Performance](docs/guide/performance.md) | Benchmark method and full results |
 | [Rust API](docs/guide/rust-api.md) | Build, differentiate and solve models without Python |
 
 ## Project status
 
-GEKKO-RS is **pre-alpha**. Every IMODE runs and the agreement numbers above are measured, but the
+GEKKO-RS is **pre-alpha**. Every IMODE runs and the verification numbers above are measured, but the
 Python API may still change, there are no published wheels, and the CI workflow has not yet run
 on GitHub. GEKKO 1.3.3 is the only supported GEKKO version. The
 [roadmap](docs/development/roadmap.md) tracks what is done and what is next.

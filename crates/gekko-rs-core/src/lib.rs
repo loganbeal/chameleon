@@ -13,7 +13,7 @@
 //! * [`dae`] — the residual of a dynamic model at one time point, for integrators and shooting.
 //! * [`grid_fit`] — smoothing tensor-product spline fits through gridded data (`m.bspline`).
 //!
-//! This crate must never depend on GEKKO, APMonitor, or Python (spec Rule 9).
+//! This crate must never depend on GEKKO or Python (spec Rule 9).
 
 pub mod builder;
 pub mod compile;

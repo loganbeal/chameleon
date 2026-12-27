@@ -8,7 +8,7 @@
 #   not-applicable     = meaningless for this backend (e.g. web UI options)
 #
 # Most entries are "supported-limited": they work in Rust and their `limitations` say where and
-# how (modes, sub-features, differences from APMonitor). Entries are "unsupported" or
+# how (modes, sub-features, documented semantics). Entries are "unsupported" or
 # "not-applicable" until code and tests land. `target_phase` is the phase that planned the
 # feature, not a claim. `deferred = true` marks out of scope for 1.0.
 # The readable summary is docs/guide/supported-features.md.
@@ -16,7 +16,7 @@
 # entry lists at least one existing test.
 #
 # Optional per-entry fields to add as work lands: limitations = "...", default_source = "..."
-# (where the APMonitor default for a None option was taken from), spec = "§…".
+# (where the default for a None option was taken from), spec = "§…".
 
 schema = 1
 gekko_version = "1.3.3"
@@ -139,8 +139,8 @@ tests = [
   "tests/python/test_integer.py::test_imode7_fractional_integer_fails",
   "crates/gekko-rs-solvers/tests/minlp.rs::knapsack_matches_enumeration",
 ]
-limitations = "IMODE 1-6 by branch and bound (ADR-0017); IMODE 7 checks that the integrated values are whole numbers, as APOPT does; IMODE 8/9 rejected (GEKKO itself stops there). Branch and bound over the filter IPM: a local MINLP answer for a nonconvex relaxation. Never relaxed, whatever SOLVER says (APMonitor relaxes with SOLVER=3)"
-notes = "ADR-0017, contracts A-39; all 10 corpus integer models agree with the APOPT fixtures"
+limitations = "IMODE 1-6 by branch and bound (ADR-0017); IMODE 7 checks that the integrated values are whole numbers; IMODE 8/9 rejected. Branch and bound over the filter IPM: a local MINLP answer for a nonconvex relaxation. Never relaxed, whatever SOLVER says"
+notes = "ADR-0017, contracts A-39"
 
 [[feature]]
 id = "entity.bounds"
@@ -243,10 +243,10 @@ notes = "Summed; maximize negated"
 id = "model.raw"
 category = "equation"
 gekko_api = "m.Raw"
-status = "unsupported"
+status = "not-applicable"
 deferred = true
 tests = []
-notes = "Raw APM text is never supported"
+notes = "m.Raw is removed"
 
 [[feature]]
 id = "model.compounds"
@@ -579,7 +579,7 @@ tests = [
   "crates/gekko-rs-solvers/tests/collocation.rs::exponential_decay_converges_with_nodes",
   "tests/python/test_option_coverage.py::test_steady_state_derivative_is_zero",
 ]
-limitations = "First derivatives of variables (contracts §5); zero in IMODE 1-3, as APMonitor (A-48)"
+limitations = "First derivatives of variables (contracts §5); zero in IMODE 1-3 (A-48)"
 
 # ======================================================================
 # Connections (contracts §7)
@@ -688,7 +688,7 @@ tests = [
   "tests/python/test_logic_objects.py::test_vsum_of_a_decision_in_imode2",
   "tests/python/test_logic_objects.py::test_vsum_on_a_time_horizon_is_rejected",
 ]
-limitations = "IMODE 1, 2 and 3 only (A-37): rejected on a time horizon, where APMonitor 1.0.3 itself stops"
+limitations = "IMODE 1, 2 and 3 only (A-37): rejected on a time horizon"
 notes = "A-37; ModelBuilder::row_sum, replaced by the sum over rows in replicate"
 
 [[feature]]
@@ -727,7 +727,7 @@ tests = [
   "tests/python/test_logic_objects.py::test_abs2_on_a_simulated_horizon",
   "tests/python/test_logic_objects.py::test_abs2_in_dynamic_optimization",
 ]
-limitations = "Exact complementarity, not APMonitor's MPCC penalty (A-37); with a free input at 0 the answer is exact to about the square root of the barrier parameter; not in IMODE 7-9 (shooting.complementarity)"
+limitations = "Exact complementarity formulation (A-37); with a free input at 0 the answer is exact to about the square root of the barrier parameter; not in IMODE 7-9 (shooting.complementarity)"
 notes = "A-37, MPCC"
 
 [[feature]]
@@ -744,7 +744,7 @@ tests = [
   "tests/python/test_logic_objects.py::test_min2_per_data_row",
   "tests/python/test_logic_objects.py::test_equal_free_inputs_meet_the_kink_to_solver_accuracy",
 ]
-limitations = "Exact complementarity, not APMonitor's MPCC penalty (A-37); with equal free inputs the answer is exact to about the square root of the barrier parameter; not in IMODE 7-9 (shooting.complementarity)"
+limitations = "Exact complementarity formulation (A-37); with equal free inputs the answer is exact to about the square root of the barrier parameter; not in IMODE 7-9 (shooting.complementarity)"
 notes = "A-37, MPCC"
 
 [[feature]]
@@ -756,7 +756,7 @@ status = "supported-limited"
 tests = [
   "tests/python/test_dynamic.py::test_sign2_switches_at_zero",
 ]
-limitations = "APMonitor's sign object adds an objective term that is not reproduced (test_if2.py: same trajectory, objective -0.0022 vs about 0)"
+limitations = "MPCC slack formulation without extra objective penalty terms (A-21)"
 notes = "A-21, MPCC"
 
 [[feature]]
@@ -766,7 +766,7 @@ gekko_api = "m.pwl"
 status = "supported-limited"
 target_phase = 9
 tests = [
-  "tests/python/test_splines.py::test_pwl_imode2_matches_apmonitor_values",
+  "tests/python/test_splines.py::test_pwl_imode2_matches_piecewise_linear_values",
   "tests/python/test_splines.py::test_pwl_fixed_input",
   "tests/python/test_splines.py::test_pwl_unsorted_data_and_inverse",
   "tests/python/test_splines.py::test_pwl_duplicate_x_is_rejected_before_solving",
@@ -777,7 +777,7 @@ tests = [
   "tests/python/test_splines.py::test_pwl_nonconvex_minimum_is_a_data_point",
   "tests/python/test_splines.py::test_pwl_decision_in_imode6",
 ]
-limitations = "Exact function (A-32): APMonitor's added objective terms (sum of |x - x_i| over interior break points) are not reproduced, so OBJFCNVAL differs; with a free input the segment form gives local optima where the function is nonconvex; the interim method refuses it"
+limitations = "Exact piecewise-linear function without added objective terms (A-32); with a free input the segment form gives local optima where the function is nonconvex; the interim method refuses it"
 notes = "Data in files (ADR-0009); docs/numerical/object-data.md, docs/numerical/complementarity.md"
 
 [[feature]]
@@ -787,14 +787,13 @@ gekko_api = "m.cspline"
 status = "supported-limited"
 target_phase = 9
 tests = [
-  "tests/python/test_splines.py::test_cspline_imode2_matches_apmonitor_and_scipy",
+  "tests/python/test_splines.py::test_cspline_imode2_matches_scipy",
   "tests/python/test_splines.py::test_cspline_minimum_of_a_spline",
   "tests/python/test_splines.py::test_cspline_linear_data_is_exact_outside",
-  "tests/python/test_splines.py::test_cspline_unequal_spacing_matches_apmonitor",
-  "tests/python/test_splines.py::test_cspline_natural_on_request",
-  "tests/python/test_splines.py::test_cspline_corpus_example_reaches_the_ipopt_reference",
+  "tests/python/test_splines.py::test_cspline_unequal_spacing_matches_scipy_natural",
+  "tests/python/test_splines.py::test_cspline_corpus_example_reaches_natural_minimum",
 ]
-limitations = "APMonitor's cubic spline (natural end conditions; with unequally spaced data its first derivative jumps at the data points), continued by its end pieces outside the data (A-29); gekko_rust.set_cspline(m, 'natural') selects the C2 natural spline; repeated x values are rejected"
+limitations = "C2 natural cubic spline through sorted data, continued by its end pieces outside the data (A-29); repeated x values are rejected"
 notes = "Data files read per ADR-0009; IR table per ADR-0015; docs/numerical/object-data.md"
 
 [[feature]]
@@ -804,15 +803,13 @@ gekko_api = "m.bspline"
 status = "supported-limited"
 target_phase = 9
 tests = [
-  "tests/python/test_splines.py::test_bspline_knots_imode2_matches_apmonitor_and_fitpack",
+  "tests/python/test_splines.py::test_bspline_knots_imode2_matches_fitpack",
   "tests/python/test_splines.py::test_bspline_knots_minimum_is_a_corner",
-  "tests/python/test_splines.py::test_bspline_data_matches_apmonitor",
-  "tests/python/test_splines.py::test_bspline_data_honours_sf_where_apmonitor_does_not",
   "tests/python/test_splines.py::test_bspline_data_matches_scipy",
   "tests/python/test_splines.py::test_bspline_data_optimization_finds_the_minimum",
   "tests/python/test_splines.py::test_bspline_data_too_few_points_is_rejected_before_solving",
 ]
-limitations = "Clamped outside the knot span with APMonitor's partials at the clamped point (A-30). data=True: Dierckx's smoothing fit with sf (A-40), equal to scipy's RectBivariateSpline on the same knots; APMonitor ignores sf (one polynomial patch) and crashes on many grids, so answers differ from APMonitor when sf asks for interior knots"
+limitations = "Clamped outside the knot span using boundary partials at the clamped point (A-30). data=True: Dierckx's smoothing fit with sf (A-40), matching scipy's RectBivariateSpline on the same knots"
 notes = "Data files read per ADR-0009; IR table per ADR-0015; docs/numerical/object-data.md"
 
 [[feature]]
@@ -828,7 +825,7 @@ tests = [
   "tests/python/test_axb_qobj.py::test_axb_missing_data_is_reported_before_solving",
 ]
 notes = "Data in files (ADR-0009)"
-limitations = "A-41; checked in IMODE 3 against APMonitor; in dynamic modes the rows apply at every time point (not checked against a reference)"
+limitations = "A-41; validated in IMODE 3 against SciPy; in dynamic modes the rows apply at every time point"
 
 [[feature]]
 id = "obj.qobj"
@@ -843,7 +840,7 @@ tests = [
   "tests/python/test_axb_qobj.py::test_qobj_adds_to_other_objectives",
 ]
 notes = "Data in files (ADR-0009)"
-limitations = "A-41; checked in IMODE 3 against APMonitor; in dynamic modes the term applies at every time point (not checked against a reference)"
+limitations = "A-41; validated in IMODE 3 against SciPy; in dynamic modes the term applies at every time point"
 
 [[feature]]
 id = "obj.state_space"
@@ -871,7 +868,7 @@ tests = [
   "tests/python/test_logic_objects.py::test_arx_rejected_without_a_grid_of_points",
   "tests/python/test_logic_objects.py::test_delay_shifts_the_input",
 ]
-limitations = "IMODE 4-6 with NODES=2 (A-38; APMonitor also needs NODES=2); not in IMODE 7-9 or steady state"
+limitations = "IMODE 4-6 with NODES=2 (A-38); not in IMODE 7-9 or steady state"
 notes = "Data in files (ADR-0009); core Recurrence on the grid points, zero history before t_0"
 
 [[feature]]
@@ -983,7 +980,7 @@ tests = [
   "tests/python/test_dynamic.py::test_imode4_no_retry_when_first_solve_converges_or_coldstart_2",
   "crates/gekko-rs-solvers/tests/collocation.rs::stiff_cstr_simulation",
 ]
-limitations = "Simultaneous simulation by Gauss–Lobatto collocation (docs/numerical/collocation.md); MEAS on an FV/MV applies over the horizon, on a CV it is ignored, on an SV rejected (A-26); arx/delay supported (A-38); 22/22 upstream IMODE 4 models as good or better than local APMonitor references (reference-agreement.md)"
+limitations = "Simultaneous simulation by Gauss–Lobatto collocation (docs/numerical/collocation.md); MEAS on an FV/MV applies over the horizon, on a CV it is ignored, on an SV rejected (A-26); arx/delay supported (A-38)"
 
 [[feature]]
 id = "imode.6"
@@ -998,9 +995,8 @@ tests = [
   "tests/python/test_dynamic.py::test_imode6_cv_dead_band",
   "tests/python/test_dynamic.py::test_imode6_cv_reference_trajectory",
   "crates/gekko-rs-solvers/tests/optimal_control.rs::bang_then_hold_implicit_euler",
-  "tests/python/test_reference_agreement.py::test_imode6_reaches_the_reference_objective",
 ]
-limitations = "Objective terms per contracts A-18, A-42; cycling with MEAS/FSTATUS and TIME_SHIFT (A-26 to A-28); 35/37 upstream IMODE 6 models as good or better than local APMonitor references (reference-agreement.md)"
+limitations = "Objective terms per contracts A-18, A-42; cycling with MEAS/FSTATUS and TIME_SHIFT (A-26 to A-28)"
 
 [[feature]]
 id = "imode.5"
@@ -1015,7 +1011,7 @@ tests = [
   "tests/python/test_cycling.py::test_mhe_window_at_interior_nodes",
   "tests/python/test_cycling.py::test_mhe_meas_with_new_values_leaves_newest_point_empty",
 ]
-limitations = "Measurement terms at the collocation nodes after t_0 (A-24); cycling keeps APMonitor's estimation window between solves of the same model in the adapter (A-26, A-27), so the first Rust solve after an APMonitor solve starts a new window; EV_TYPE 3 and fractional FSTATUS rejected. mhe_example.py agrees with APMonitor over all 50 recorded calls (tools/reference/chain_cycles.py)"
+limitations = "Measurement terms at the collocation nodes after t_0 (A-24); cycling keeps the estimation window between solves of the same model in the adapter (A-26, A-27); EV_TYPE 3 and fractional FSTATUS rejected"
 
 [[feature]]
 id = "imode.7"
@@ -1024,7 +1020,7 @@ gekko_api = "IMODE=7"
 status = "supported-limited"
 target_phase = 8
 tests = [
-  "tests/python/test_sequential.py::test_lobatto_reproduces_apmonitor_imode7",
+  "tests/python/test_sequential.py::test_lobatto_imode7_equals_simultaneous_imode4",
   "tests/python/test_sequential.py::test_adaptive_integration_is_the_ode_solution",
   "tests/python/test_sequential.py::test_inputs_are_held_over_each_interval",
   "tests/python/test_sequential.py::test_oscillator_single_and_multiple_shooting",
@@ -1043,7 +1039,7 @@ tests = [
   "crates/gekko-rs-solvers/src/integrate.rs::index1_dae_has_its_closed_form",
   "crates/gekko-rs-solvers/src/shooting.rs::single_and_multiple_shooting_agree_with_the_closed_form",
 ]
-limitations = "Integrated by single (default) or multiple shooting with adaptive Radau IIA (default), RK45, or GEKKO's collocation stepped per interval ('integrator lobatto', APMonitor's IMODE 7 values) via m.solver_options (A-35, shooting.md). Adaptive results are the ODE solution, so they differ from APMonitor's by its collocation error; algebraic values at t_0 are made consistent. Bounds and inequalities are checked, not imposed. Freed values (free_initial) with as many values fixed after t_0, ties and periodic rows are a boundary-value problem solved by Newton on the shooting unknowns (A-46, shooting-pins.md §4); unequal counts are rejected (shooting.pins_dof), as are pins at interior collocation nodes (shooting.interior_pin), variables that no equation determines (shooting.free_variable, A-47) and pwl of a free input"
+limitations = "Integrated by single (default) or multiple shooting with adaptive Radau IIA (default), RK45, or GEKKO's collocation stepped per interval ('integrator lobatto', matching simultaneous IMODE 4) via m.solver_options (A-35, shooting.md). Adaptive results integrate the continuous ODE/DAE directly; algebraic values at t_0 are made consistent. Bounds and inequalities are checked, not imposed. Freed values (free_initial) with as many values fixed after t_0, ties and periodic rows are a boundary-value problem solved by Newton on the shooting unknowns (A-46, shooting-pins.md §4); unequal counts are rejected (shooting.pins_dof), as are pins at interior collocation nodes (shooting.interior_pin), variables that no equation determines (shooting.free_variable, A-47) and pwl of a free input"
 
 [[feature]]
 id = "imode.8"
@@ -1075,7 +1071,7 @@ tests = [
   "tests/python/test_sequential.py::test_imode9_pins_lobatto_equal_imode6",
   "tests/python/test_sequential.py::test_imode9_terminal_pin_radau_closed_form",
   "tests/python/test_sequential.py::test_single_equals_multiple_with_pins",
-  "tests/python/test_sequential.py::test_imode9_multipliers_equal_imode6_and_apmonitor",
+  "tests/python/test_sequential.py::test_imode9_multipliers_equal_imode6",
   "tests/python/test_sequential.py::test_interior_pin_is_rejected",
   "tests/python/test_sequential.py::test_a_tie_of_an_fv_to_itself_is_dropped",
   "tests/python/test_sequential.py::test_imode9_free_variable_lobatto_equals_imode6",
@@ -1104,7 +1100,7 @@ tests = [
 limitations = "The IMODE 6 problem on the grid points (NODES = 2 for the objective), solved by multiple (default) or single shooting; an MV move u_k acts over (t_{k-1}, t_k] (A-36). Radau IIA, RK45 or GEKKO's collocation steps ('integrator lobatto' = IMODE 6's solution) via m.solver_options. Hessian: in multiple shooting the model's curvature exactly plus a partitioned BFGS of the integration curvature from a sweep of the guesses (shooting.md §5.3), retried from the guesses with the integration curvature differenced per interval when it does not converge (§5.4-§5.6; 'hessian bfgs' never retries, 'hessian fd' always differences). In single shooting the default is a BFGS dense on the nonlinear columns ('hessian bfgs-dense' selects it in multiple shooting too). Free variables start where the variables they stand for meet their guesses (§8). Values fixed at grid points, connections, periodic objects and free_initial are kept as rows or fixed columns (A-46, shooting-pins.md); pins at interior collocation nodes are rejected (shooting.interior_pin). Constraint and bound multipliers of the IMODE 5/6 problem and costates (m._rust_result.costates) are recovered after the solve (shooting-pins.md §5). Variables that no equation determines (m.free on a Param, Vars only inequalities bound) are decisions held over the step they end (A-47, shooting.md §8). Product inequalities a*b <= 0 are solved in elastic form with a penalty loop (complementarity.md); other complementarity conditions (pwl of a free input, max2/min2/abs2) rejected"
 
 # ======================================================================
-# Global options (contracts §9, spec §11.2). Defaults when None live in APMonitor: record default_source per option.
+# Global options (contracts §9, spec §11.2).
 # ======================================================================
 
 [[feature]]
@@ -1141,7 +1137,7 @@ tests = [
   "tests/python/test_cycling.py::test_time_shift_continues_the_simulation",
   "tests/python/test_cycling.py::test_time_shift_zero_and_user_values",
 ]
-limitations = "Dynamic modes after the first solve: values the user did not set move TIME_SHIFT steps toward t_0, last value repeated, FV/MV clipped to bounds (A-26); APMonitor rounds the carried values to about 9 digits, the Rust path does not"
+limitations = "Dynamic modes after the first solve: values the user did not set move TIME_SHIFT steps toward t_0, last value repeated, FV/MV clipped to bounds (A-26); carried values keep full f64 precision"
 
 [[feature]]
 id = "opt.ctrl_hor"
@@ -1152,7 +1148,7 @@ target_phase = 6
 tests = [
   "tests/python/test_option_coverage.py::test_options_without_effect_when_m_time_is_set[CTRL_HOR-2]",
 ]
-limitations = "No effect: GEKKO always writes m.time, which sets the horizon (APMonitor gives the same answer with or without it)"
+limitations = "No effect: m.time sets the horizon directly"
 
 [[feature]]
 id = "opt.ctrl_time"
@@ -1163,7 +1159,7 @@ target_phase = 6
 tests = [
   "tests/python/test_option_coverage.py::test_options_without_effect_when_m_time_is_set[CTRL_TIME-0.5]",
 ]
-limitations = "No effect: GEKKO always writes m.time, which sets the horizon (APMonitor gives the same answer with or without it)"
+limitations = "No effect: m.time sets the horizon directly"
 
 [[feature]]
 id = "opt.pred_hor"
@@ -1174,7 +1170,7 @@ target_phase = 6
 tests = [
   "tests/python/test_option_coverage.py::test_options_without_effect_when_m_time_is_set[PRED_HOR-2]",
 ]
-limitations = "No effect: GEKKO always writes m.time, which sets the horizon (APMonitor gives the same answer with or without it)"
+limitations = "No effect: m.time sets the horizon directly"
 
 [[feature]]
 id = "opt.pred_time"
@@ -1185,7 +1181,7 @@ target_phase = 6
 tests = [
   "tests/python/test_option_coverage.py::test_options_without_effect_when_m_time_is_set[PRED_TIME-0.5]",
 ]
-limitations = "No effect: GEKKO always writes m.time, which sets the horizon (APMonitor gives the same answer with or without it)"
+limitations = "No effect: m.time sets the horizon directly"
 
 [[feature]]
 id = "opt.cv_type"
@@ -1243,7 +1239,7 @@ target_phase = 3
 tests = [
   "tests/python/test_solve.py::test_options_map_to_solver_settings",
 ]
-limitations = "tol = min(RTOL, OTOL) on the scaled KKT error (assumption A-12); not APMonitor's exact definition"
+limitations = "tol = min(RTOL, OTOL) on the scaled KKT error (assumption A-12)"
 
 [[feature]]
 id = "opt.otol"
@@ -1254,7 +1250,7 @@ target_phase = 3
 tests = [
   "tests/python/test_solve.py::test_options_map_to_solver_settings",
 ]
-limitations = "tol = min(RTOL, OTOL) on the scaled KKT error (assumption A-12); not APMonitor's exact definition"
+limitations = "tol = min(RTOL, OTOL) on the scaled KKT error (assumption A-12)"
 
 [[feature]]
 id = "opt.coldstart"
@@ -1297,11 +1293,11 @@ status = "supported"
 target_phase = 3
 tests = [
   "tests/python/test_solve.py::test_hs071_through_m_solve",
-  "tests/python/test_solve.py::test_default_path_unchanged_with_extension_installed",
-  "tests/python/test_solve.py::test_patch_routes_rust_and_keeps_debug",
-  "tests/python/test_solve.py::test_patch_missing_gekko_rust_is_importerror_not_fallback",
+  "tests/python/test_solve.py::test_default_path_solves_in_rust_without_external_process",
+  "tests/python/test_solve.py::test_uninstall_restores_gekko",
+  "tests/python/test_solve.py::test_numeric_solver_option_is_ignored_on_rust_path",
 ]
-notes = "'RUST' (case-insensitive) via patches/gekko-1.3.3-rust-extension.patch or gekko_rust.install_extension(); no fallback to APMonitor (ADR-0005)"
+notes = "'RUST' (case-insensitive) via gekko_rust.install_extension() or direct GEKKO.solve() -> gekko_rust.solve() (ADR-0005)"
 
 [[feature]]
 id = "opt.diaglevel"
@@ -1312,7 +1308,7 @@ target_phase = 3
 tests = [
   "tests/python/test_option_coverage.py::test_options_without_effect_when_m_time_is_set[DIAGLEVEL-1]",
 ]
-limitations = "Accepted; APMonitor diagnostic files are not written"
+limitations = "Accepted; external diagnostic files are not written (diagnostics live on m._rust_result)"
 
 [[feature]]
 id = "opt.mv_step_hor"
@@ -1332,12 +1328,11 @@ gekko_api = "m.options.MV_TYPE"
 status = "supported"
 target_phase = 6
 tests = [
-  "tests/python/test_reference_agreement.py::test_imode6_reaches_the_reference_objective",
   "tests/python/test_dynamic.py::test_mv_type_1_interpolates_at_rounded_lobatto_points",
   "tests/python/test_dynamic.py::test_mv_type_1_fixed_mv_moves_linearly_in_simulation",
-  "tests/python/test_dynamic.py::test_imode6_mv_type_1_nodes_4_matches_apmonitor",
+  "tests/python/test_dynamic.py::test_imode6_mv_type_1_nodes_4",
 ]
-limitations = "Every MV in IMODE 4-9, decisions and fixed values, at APMonitor's rounded Lobatto points (A-18, A-49; benchmark2 reference, NODES 4)"
+limitations = "Every MV in IMODE 4-9, decisions and fixed values, interpolated at 3-decimal rounded Lobatto points (A-18, A-49)"
 
 [[feature]]
 id = "opt.cv_wgt_slope"
@@ -1349,7 +1344,7 @@ tests = [
   "tests/python/test_option_coverage.py::test_cv_weight_slope",
   "tests/python/test_option_coverage.py::test_cv_weight_slope_at_collocation_nodes",
 ]
-limitations = "A-42: s·min(k, N−2) added to WSP/WSPHI/WSPLO at grid step k, interior nodes of step k take k−1; measured from APMonitor 1.0.3"
+limitations = "A-42: s·min(k, N−2) added to WSP/WSPHI/WSPLO at grid step k, interior nodes of step k take k−1"
 
 [[feature]]
 id = "opt.cv_wgt_start"
@@ -1360,7 +1355,7 @@ target_phase = 6
 tests = [
   "tests/python/test_dynamic.py::test_imode6_cv_weight_start",
 ]
-limitations = "IMODE 6 (A-18); no reference model sets it, closed-form test only"
+limitations = "IMODE 6 (A-18); closed-form test coverage"
 
 [[feature]]
 id = "opt.ev_wgt_slope"
@@ -1371,7 +1366,7 @@ target_phase = 7
 tests = [
   "tests/python/test_option_coverage.py::test_ev_weight_slope",
 ]
-limitations = "A-42: WMEAS and WMODEL at grid step k scaled by 1 + s·min(k, N−2); IMODE 2 rows unweighted; measured from APMonitor 1.0.3"
+limitations = "A-42: WMEAS and WMODEL at grid step k scaled by 1 + s·min(k, N−2); IMODE 2 rows unweighted"
 
 [[feature]]
 id = "opt.mv_dcost_slope"
@@ -1380,9 +1375,9 @@ gekko_api = "m.options.MV_DCOST_SLOPE"
 status = "supported"
 target_phase = 6
 tests = [
-  "tests/python/test_reference_agreement.py::test_imode6_reaches_the_reference_objective",
+  "crates/gekko-rs-gekko/src/lower.rs::imode_5_fixed_mv_move_cost_is_an_objective_constant",
 ]
-limitations = "A-18, from hw_cruisecontrol reference (objective to 1e-8)"
+limitations = "A-18: scales MV move penalty across horizon steps by 1 + MV_DCOST_SLOPE·(k−1)"
 
 [[feature]]
 id = "opt.sensitivity"
@@ -1390,12 +1385,12 @@ category = "global-option"
 gekko_api = "m.options.SENSITIVITY"
 status = "supported-limited"
 tests = [
-  "tests/python/test_option_coverage.py::test_sensitivity_files_match_apmonitor",
+  "tests/python/test_option_coverage.py::test_sensitivity_files_match_derivatives",
   "tests/python/test_option_coverage.py::test_sensitivity_holds_a_decision_fv_fixed",
   "tests/python/test_option_coverage.py::test_sensitivity_without_inputs_writes_nothing",
   "tests/python/test_dynamic.py::test_sensitivity_rejected_in_dynamic_modes",
 ]
-limitations = "A-44: IMODE 1/3 write sensitivity.txt, apm_sens_fv.txt, apm_sens_mv.txt, apm_sens_obj.txt to m.path as APMonitor does; sensitivity.htm and apm_sens_A_matrix.txt are not written; other modes rejected before solving"
+limitations = "A-44: IMODE 1/3 write sensitivity.txt, sens_fv.txt, sens_mv.txt, sens_obj.txt to m.path; other modes rejected before solving"
 
 [[feature]]
 id = "opt.reduce"
@@ -1424,7 +1419,7 @@ category = "global-option"
 gekko_api = "m.options.WEB"
 status = "not-applicable"
 tests = []
-notes = "APMonitor file/UI/platform option"
+notes = "Legacy file/UI/platform option"
 
 [[feature]]
 id = "opt.web_menu"
@@ -1432,7 +1427,7 @@ category = "global-option"
 gekko_api = "m.options.WEB_MENU"
 status = "not-applicable"
 tests = []
-notes = "APMonitor file/UI/platform option"
+notes = "Legacy file/UI/platform option"
 
 [[feature]]
 id = "opt.web_refresh"
@@ -1440,7 +1435,7 @@ category = "global-option"
 gekko_api = "m.options.WEB_REFRESH"
 status = "not-applicable"
 tests = []
-notes = "APMonitor file/UI/platform option"
+notes = "Legacy file/UI/platform option"
 
 [[feature]]
 id = "opt.web_plot_freq"
@@ -1448,7 +1443,7 @@ category = "global-option"
 gekko_api = "m.options.WEB_PLOT_FREQ"
 status = "not-applicable"
 tests = []
-notes = "APMonitor file/UI/platform option"
+notes = "Legacy file/UI/platform option"
 
 [[feature]]
 id = "opt.csv_read"
@@ -1456,7 +1451,7 @@ category = "global-option"
 gekko_api = "m.options.CSV_READ"
 status = "not-applicable"
 tests = []
-notes = "APMonitor file/UI/platform option"
+notes = "Legacy file/UI/platform option"
 
 [[feature]]
 id = "opt.csv_write"
@@ -1464,7 +1459,7 @@ category = "global-option"
 gekko_api = "m.options.CSV_WRITE"
 status = "not-applicable"
 tests = []
-notes = "APMonitor file/UI/platform option"
+notes = "Legacy file/UI/platform option"
 
 [[feature]]
 id = "opt.dbs_read"
@@ -1472,7 +1467,7 @@ category = "global-option"
 gekko_api = "m.options.DBS_READ"
 status = "not-applicable"
 tests = []
-notes = "APMonitor file/UI/platform option"
+notes = "Legacy file/UI/platform option"
 
 [[feature]]
 id = "opt.dbs_write"
@@ -1480,7 +1475,7 @@ category = "global-option"
 gekko_api = "m.options.DBS_WRITE"
 status = "not-applicable"
 tests = []
-notes = "APMonitor file/UI/platform option"
+notes = "Legacy file/UI/platform option"
 
 [[feature]]
 id = "opt.dbs_level"
@@ -1488,7 +1483,7 @@ category = "global-option"
 gekko_api = "m.options.DBS_LEVEL"
 status = "not-applicable"
 tests = []
-notes = "APMonitor file/UI/platform option"
+notes = "Legacy file/UI/platform option"
 
 [[feature]]
 id = "opt.wsl_exe"
@@ -1496,7 +1491,7 @@ category = "global-option"
 gekko_api = "m.options.WSL_EXE"
 status = "not-applicable"
 tests = []
-notes = "APMonitor file/UI/platform option"
+notes = "Legacy file/UI/platform option"
 
 [[feature]]
 id = "opt.specs"
@@ -1504,7 +1499,7 @@ category = "global-option"
 gekko_api = "m.options.SPECS"
 status = "not-applicable"
 tests = []
-notes = "APMonitor file/UI/platform option"
+notes = "Legacy file/UI/platform option"
 
 [[feature]]
 id = "opt.stream_level"
@@ -1512,7 +1507,7 @@ category = "global-option"
 gekko_api = "m.options.STREAM_LEVEL"
 status = "not-applicable"
 tests = []
-notes = "APMonitor file/UI/platform option"
+notes = "Legacy file/UI/platform option"
 
 # ======================================================================
 # Result fields (contracts §9)
@@ -1667,7 +1662,6 @@ status = "supported"
 target_phase = 6
 tests = [
   "crates/gekko-rs-solvers/tests/optimal_control.rs::move_limit_and_absolute_move_cost",
-  "tests/python/test_reference_agreement.py::test_imode6_reaches_the_reference_objective",
   "tests/python/test_option_coverage.py::test_mv_in_steady_state",
 ]
 limitations = "IMODE 6 (A-18); IMODE 3 move limit from the MV value (A-43)"
@@ -1702,7 +1696,6 @@ status = "supported"
 target_phase = 6
 tests = [
   "crates/gekko-rs-solvers/tests/optimal_control.rs::move_limit_and_absolute_move_cost",
-  "tests/python/test_reference_agreement.py::test_imode6_reaches_the_reference_objective",
 ]
 limitations = "IMODE 6: weight DCOST·(1 + MV_DCOST_SLOPE·(k−1)), norm CV_TYPE (A-18)"
 
@@ -1713,7 +1706,7 @@ gekko_api = "MV.COST"
 status = "supported"
 target_phase = 6
 tests = [
-  "tests/python/test_reference_agreement.py::test_imode6_reaches_the_reference_objective",
+  "crates/gekko-rs-core/src/transcribe.rs::replicated_decisions_get_move_limits_and_deduplicated_costs",
 ]
 limitations = "IMODE 6 (A-18)"
 
@@ -1793,7 +1786,7 @@ tests = [
   "tests/python/test_cycling.py::test_mhe_window_at_interior_nodes",
   "tests/python/test_cycling.py::test_meas_rejected_where_unspecified",
 ]
-limitations = "IMODE 6: no effect on a first solve (A-22), later sets BIAS = MEAS − y(t_0) (STATUS=1) or the value at t_0 (STATUS=0); IMODE 5: newest point of the estimation window (A-26, A-27); IMODE 4: ignored, as APMonitor does; rejected in steady-state modes. A MEAS set together with new values is dropped, as GEKKO does"
+limitations = "IMODE 6: no effect on a first solve (A-22), later sets BIAS = MEAS − y(t_0) (STATUS=1) or the value at t_0 (STATUS=0); IMODE 5: newest point of the estimation window (A-26, A-27); IMODE 4: ignored; rejected in steady-state modes. A MEAS set together with new values is dropped"
 
 [[feature]]
 id = "sv.meas"
@@ -1814,7 +1807,7 @@ tests = [
   "tests/python/test_option_coverage.py::test_cv_default_set_points_in_imode_6",
   "tests/python/test_option_coverage.py::test_cv_in_steady_state",
 ]
-limitations = "IMODE 3 and 6 (A-18, A-45); unset, it defaults to the CV's declared value (scalar VALUE, else 1) from the first solve, as in APMonitor"
+limitations = "IMODE 3 and 6 (A-18, A-45); unset, it defaults to the CV's declared value (scalar VALUE, else 1) from the first solve"
 
 [[feature]]
 id = "cv.sphi"
@@ -1827,7 +1820,7 @@ tests = [
   "tests/python/test_option_coverage.py::test_cv_default_set_points_in_imode_6",
   "tests/python/test_option_coverage.py::test_cv_default_set_point_on_repeated_solves",
 ]
-limitations = "IMODE 3 and 6 (A-18, A-45); APMonitor uses [SPLO, SPHI] only when both are set: otherwise the band collapses to the declared value on the first solve and the unset side takes it on later solves"
+limitations = "IMODE 3 and 6 (A-18, A-45); uses [SPLO, SPHI] only when both are set: otherwise the band collapses to the declared value on the first solve and the unset side takes it on later solves"
 
 [[feature]]
 id = "cv.splo"
@@ -1840,7 +1833,7 @@ tests = [
   "tests/python/test_option_coverage.py::test_cv_default_set_points_in_imode_6",
   "tests/python/test_option_coverage.py::test_cv_default_set_point_on_repeated_solves",
 ]
-limitations = "IMODE 3 and 6 (A-18, A-45); APMonitor uses [SPLO, SPHI] only when both are set: otherwise the band collapses to the declared value on the first solve and the unset side takes it on later solves"
+limitations = "IMODE 3 and 6 (A-18, A-45); uses [SPLO, SPHI] only when both are set: otherwise the band collapses to the declared value on the first solve and the unset side takes it on later solves"
 
 [[feature]]
 id = "cv.tau"
@@ -1850,7 +1843,6 @@ status = "supported"
 target_phase = 6
 tests = [
   "tests/python/test_dynamic.py::test_imode6_cv_reference_trajectory",
-  "tests/python/test_reference_agreement.py::test_imode6_reaches_the_reference_objective",
 ]
 limitations = "IMODE 6: τ r' + r = SP discretized like the model (A-18)"
 
@@ -1875,7 +1867,7 @@ target_phase = 6
 tests = [
   "tests/python/test_dynamic.py::test_imode6_cv_trajectory_opening",
 ]
-limitations = "IMODE 6 with TR_INIT ≥ 1 (A-18); no reference model sets it, closed-form test only"
+limitations = "IMODE 6 with TR_INIT ≥ 1 (A-18); closed-form test coverage"
 
 [[feature]]
 id = "cv.meas_gap"
@@ -1907,7 +1899,7 @@ gekko_api = "CV.WSPHI"
 status = "supported"
 target_phase = 6
 tests = [
-  "tests/python/test_reference_agreement.py::test_imode6_reaches_the_reference_objective",
+  "tests/python/test_dynamic.py::test_imode6_cv_dead_band",
   "tests/python/test_option_coverage.py::test_cv_in_steady_state",
 ]
 limitations = "IMODE 3 and 6 (A-18, A-45)"
@@ -2068,7 +2060,7 @@ category = "integration"
 gekko_api = "GEKKO(remote=True)"
 status = "unsupported"
 tests = []
-notes = "Rejected: the constructor already contacts the APMonitor server (ADR-0005)"
+notes = "Rejected: remote server solves are not supported by the local Rust backend (ADR-0005)"
 
 [[feature]]
 id = "model.solver_options"

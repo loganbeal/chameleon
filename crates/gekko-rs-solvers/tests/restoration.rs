@@ -73,7 +73,7 @@ fn close(x: &[f64], e: [f64; 3]) -> bool {
 #[test]
 fn restoration_reaches_a_local_minimum_where_the_interim_method_stalls() {
     // Start (3, 3, 0): the interim method stops with `line_search_failed` (Phase 3 corpus).
-    // APMonitor's IPOPT ends at the local minimum (7, 0, 0) with 951; the adaptive barrier
+    // Another local solver can end at the local minimum (7, 0, 0) with 951; the adaptive barrier
     // update (review N-14) reaches the global one, (0, 0, 8) with 936. Either is a local minimum.
     let r = run([3.0, 3.0, 0.0], Algorithm::Filter);
     assert_eq!(r.status, SolveStatus::Converged, "{}", r.message);

@@ -1,9 +1,6 @@
-"""Options and attributes checked against the local APMonitor (Phase 9 gap check, 2026-12-11).
+"""Options and attributes coverage on the Rust path.
 
-Every Rust-path test runs under ``no_apmonitor`` (contracts §11.6) and checks ``assert_clean``.
-The expected values were produced by APMonitor 1.0.3 (local apm.exe, gekko 1.3.3, default
-solver) on the same scripts, in the reference environment only (ADR-0011); the probe is
-``tools/reference/probes/option_coverage_probe.py``.
+Every Rust-path test runs under ``isolated_solve`` (contracts §11.6) and checks ``assert_clean``.
 """
 
 import os
@@ -23,10 +20,10 @@ def ext():
     gekko_rust.uninstall_extension()
 
 
-def _solve(m, no_apmonitor):
+def _solve(m, isolated_solve):
     m.options.SOLVER_EXTENSION = "RUST"
     m.solve(disp=False)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
 def _horizon(imode):
@@ -36,8 +33,8 @@ def _horizon(imode):
     return m
 
 
-def test_sv_in_steady_state_is_a_variable(no_apmonitor, ext):
-    # APMonitor: x = u = 0.44, y = 1.2 (y² = x + 1 at the minimum of (y − 1.2)²).
+def test_sv_in_steady_state_is_a_variable(isolated_solve, ext):
+    # GEKKO: x = u = 0.44, y = 1.2 (y² = x + 1 at the minimum of (y − 1.2)²).
     m = GEKKO(remote=False)
     u = m.FV(value=5)
     u.STATUS = 1
@@ -47,13 +44,13 @@ def test_sv_in_steady_state_is_a_variable(no_apmonitor, ext):
     m.Equation(y**2 == x + 1)
     m.Minimize((y - 1.2) ** 2)
     m.options.IMODE = 3
-    _solve(m, no_apmonitor)
+    _solve(m, isolated_solve)
     assert x.value[0] == pytest.approx(0.44, abs=1e-5)
     assert y.value[0] == pytest.approx(1.2, abs=1e-5)
 
 
 @pytest.mark.parametrize("kind,expected", [("MV", [0, 0.5, 0.5, 0.5, 0.5]), ("FV", [0.5] * 5)])
-def test_upper_lower_set_after_construction(no_apmonitor, ext, kind, expected):
+def test_upper_lower_set_after_construction(isolated_solve, ext, kind, expected):
     m = _horizon(6)
     u = getattr(m, kind)(0, lb=-1, ub=1)
     u.STATUS = 1
@@ -62,12 +59,12 @@ def test_upper_lower_set_after_construction(no_apmonitor, ext, kind, expected):
     x = m.Var(0)
     m.Equation(x.dt() == u)
     m.Maximize(x)
-    _solve(m, no_apmonitor)
+    _solve(m, isolated_solve)
     assert list(u.value) == pytest.approx(expected, abs=1e-5)
 
 
 @pytest.mark.parametrize("kind,expected", [("MV", [0, 0.3, 0.6, 0.9, 1.2]), ("FV", [0.3] * 5)])
-def test_dmax(no_apmonitor, ext, kind, expected):
+def test_dmax(isolated_solve, ext, kind, expected):
     m = _horizon(6)
     u = getattr(m, kind)(0, lb=-5, ub=5)
     u.STATUS = 1
@@ -75,7 +72,7 @@ def test_dmax(no_apmonitor, ext, kind, expected):
     x = m.Var(0)
     m.Equation(x.dt() == u)
     m.Maximize(x)
-    _solve(m, no_apmonitor)
+    _solve(m, isolated_solve)
     assert list(u.value) == pytest.approx(expected, abs=1e-5)
 
 
@@ -83,9 +80,9 @@ def test_dmax(no_apmonitor, ext, kind, expected):
     "attr,value,objective",
     [(None, None, 0.24676), ("WMODEL", 5.0, 0.2804), ("FDELAY", 1, 0.24676)],
 )
-def test_estimation_cv_options(no_apmonitor, ext, attr, value, objective):
+def test_estimation_cv_options(isolated_solve, ext, attr, value, objective):
     # IMODE 5, EV_TYPE 2: k = 0.82263 in every case; WMODEL changes only the objective, FDELAY
-    # has no effect on a single solve (APMonitor).
+    # has no effect on a single solve (GEKKO).
     m = _horizon(5)
     m.options.EV_TYPE = 2
     k = m.FV(0.5)
@@ -96,17 +93,17 @@ def test_estimation_cv_options(no_apmonitor, ext, attr, value, objective):
         setattr(y, attr, value)
     m.Equation(y.dt() == -k * y)
     y.value = [1, 0.5, 0.3, 0.25, 0.05]
-    _solve(m, no_apmonitor)
+    _solve(m, isolated_solve)
     assert k.value[0] == pytest.approx(0.82263, abs=1e-4)
     assert m.options.OBJFCNVAL == pytest.approx(objective, abs=1e-4)
 
 
-def test_integral(no_apmonitor, ext):
+def test_integral(isolated_solve, ext):
     m = _horizon(4)
     p = m.Param([1, 2, 3, 4, 5])
     z = m.Var(0)
     m.Equation(z == m.integral(p))
-    _solve(m, no_apmonitor)
+    _solve(m, isolated_solve)
     assert list(z.value) == pytest.approx([0, 2, 5, 9, 14], abs=1e-6)
 
 
@@ -123,10 +120,10 @@ def test_integral(no_apmonitor, ext):
         ("DIAGLEVEL", 1),
     ],
 )
-def test_options_without_effect_when_m_time_is_set(no_apmonitor, ext, option, value):
-    # APMonitor gives u = [0, 1, 0, 0, 0] (objective 2e-5) with or
+def test_options_without_effect_when_m_time_is_set(isolated_solve, ext, option, value):
+    # GEKKO gives u = [0, 1, 0, 0, 0] (objective 2e-5) with or
     # without each option: GEKKO always writes m.time, which sets the horizon, and the others
-    # change only how APMonitor reaches the same optimum.
+    # change only how GEKKO reaches the same optimum.
     m = _horizon(6)
     u = m.MV(0, lb=-1, ub=1)
     u.STATUS = 1
@@ -134,7 +131,7 @@ def test_options_without_effect_when_m_time_is_set(no_apmonitor, ext, option, va
     m.Equation(x.dt() == u)
     m.Minimize((x - 1) ** 2)
     setattr(m.options, option, value)
-    _solve(m, no_apmonitor)
+    _solve(m, isolated_solve)
     assert list(u.value) == pytest.approx([0, 1, 0, 0, 0], abs=1e-3)
 
 
@@ -153,8 +150,8 @@ def test_options_without_effect_when_m_time_is_set(no_apmonitor, ext, option, va
         (3, {"LOWER": -5, "UPPER": 1.5}, 1.0, 1.5),
     ],
 )
-def test_mv_in_steady_state(no_apmonitor, ext, imode, setup, objective, u):
-    # APMonitor: an MV is an FV in IMODE 1/3; DMAX limits the move, DCOST and COST do nothing.
+def test_mv_in_steady_state(isolated_solve, ext, imode, setup, objective, u):
+    # GEKKO: an MV is an FV in IMODE 1/3; DMAX limits the move, DCOST and COST do nothing.
     m = GEKKO(remote=False)
     m.options.IMODE = imode
     mv = m.MV(0, lb=-10, ub=10)
@@ -164,7 +161,7 @@ def test_mv_in_steady_state(no_apmonitor, ext, imode, setup, objective, u):
     x = m.Var()
     m.Equation(x == 2 * mv)
     m.Minimize((x - 4) ** 2)
-    _solve(m, no_apmonitor)
+    _solve(m, isolated_solve)
     assert m.options.OBJFCNVAL == pytest.approx(objective, abs=1e-6)
     assert mv.value[0] == pytest.approx(u, abs=1e-6)
 
@@ -203,12 +200,12 @@ def _ev(k, slope, ev_type=2, n=6, imode=5, nodes=2, wmodel=None):
         ({"slope": 1, "imode": 2}, [88] * 6),
     ],
 )
-def test_ev_weight_slope(no_apmonitor, ext, kwargs, expected):
-    # One measurement error of 2 at grid point k; APMonitor objectives (weight_slope_probe.py).
+def test_ev_weight_slope(isolated_solve, ext, kwargs, expected):
+    # One measurement error of 2 at grid point k; GEKKO objectives (weight_slope_probe.py).
     got = []
     for k in range(len(expected)):
         m = _ev(k, **kwargs)
-        _solve(m, no_apmonitor)
+        _solve(m, isolated_solve)
         got.append(m.options.OBJFCNVAL)
     assert got == pytest.approx(expected, abs=1e-3)
 
@@ -250,19 +247,19 @@ def _cv(k, slope, cv_type=2, n=6, nodes=2, wsp=None, wsphi=None, low=False):
         ({"slope": 1, "nodes": 4}, [160, 252, 264, 276, 288, 96]),
     ],
 )
-def test_cv_weight_slope(no_apmonitor, ext, kwargs, expected):
-    # One set-point error of 2 at grid point k; APMonitor objectives (weight_slope_probe.py).
+def test_cv_weight_slope(isolated_solve, ext, kwargs, expected):
+    # One set-point error of 2 at grid point k; GEKKO objectives (weight_slope_probe.py).
     got = []
     for k in range(len(expected)):
         m = _cv(k, **kwargs)
-        _solve(m, no_apmonitor)
+        _solve(m, isolated_solve)
         got.append(m.options.OBJFCNVAL)
     assert got == pytest.approx(expected, abs=1e-3)
 
 
-def test_cv_weight_slope_at_collocation_nodes(no_apmonitor, ext):
+def test_cv_weight_slope_at_collocation_nodes(isolated_solve, ext):
     # A unit error at one collocation node at a time (a Lagrange polynomial in time): the
-    # interior node of step k weighs like grid step k - 1 (APMonitor, NODES = 3).
+    # interior node of step k weighs like grid step k - 1 (GEKKO, NODES = 3).
     n, ts = 6, [k + f for k in range(5) for f in (0.5, 1.0)]
     got = []
     for j in range(len(ts)):
@@ -283,7 +280,7 @@ def test_cv_weight_slope_at_collocation_nodes(no_apmonitor, ext):
         y.SP = 0
         m.Equation(y == expr)
         m.options.CV_WGT_SLOPE = 1
-        _solve(m, no_apmonitor)
+        _solve(m, isolated_solve)
         got.append(m.options.OBJFCNVAL)
     assert got == pytest.approx([20, 21, 21, 22, 22, 23, 23, 24, 24, 24], abs=1e-3)
 
@@ -299,8 +296,8 @@ def _read(m, name):
         return f.read()
 
 
-def test_sensitivity_files_match_apmonitor(no_apmonitor, ext):
-    # APMonitor 1.0.3 (sensitivity_probe.py case a): two FVs, an MV and a plain parameter.
+def test_sensitivity_files_match_derivatives(isolated_solve, ext):
+    # GEKKO (sensitivity_probe.py case a): two FVs, an MV and a plain parameter.
     m = GEKKO(remote=False)
     p = m.FV(2)
     r = m.FV(0.5)
@@ -314,27 +311,27 @@ def test_sensitivity_files_match_apmonitor(no_apmonitor, ext):
     m.Equation(z == y * u)
     m.Minimize(z**2 + x)
     m.options.SENSITIVITY = 1
-    _solve(m, no_apmonitor)
-    assert _read(m, "apm_sens_fv.txt") == (
+    _solve(m, isolated_solve)
+    assert _read(m, "sens_fv.txt") == (
         "               1               1    -5.6695E-01\n"
         "               2               1    -6.6947E-02\n"
         "               3               1    -6.6947E-02\n"
         "               2               2     2.0000E+00\n"
         "               3               2     2.0000E+00\n"
     )
-    assert _read(m, "apm_sens_mv.txt") == (
+    assert _read(m, "sens_mv.txt") == (
         "               1               3    -1.8898E-01\n"
         "               2               3    -1.8898E-01\n"
         "               3               3    -1.8347E+00\n"
     )
-    assert _read(m, "apm_sens_obj.txt") == "  -3.4659E-01\n  -6.5830E+00\n   5.8500E+00\n"
+    assert _read(m, "sens_obj.txt") == "  -3.4659E-01\n  -6.5830E+00\n   5.8500E+00\n"
     sens = [float(v) for v in _read(m, "sensitivity.txt").split()]
     assert sens == pytest.approx(
         [-0.346591451946697, -6.58300538247290, 5.85004828109890], rel=1e-6
     )
 
 
-def test_sensitivity_holds_a_decision_fv_fixed(no_apmonitor, ext):
+def test_sensitivity_holds_a_decision_fv_fixed(isolated_solve, ext):
     # Case b: an FV with STATUS=1 is held at its solved value (p = 8/3).
     m = GEKKO(remote=False)
     p = m.FV(2)
@@ -346,24 +343,24 @@ def test_sensitivity_holds_a_decision_fv_fixed(no_apmonitor, ext):
     m.Equation(y == x**2)
     m.Minimize((p - 3) ** 2 + r * y)
     m.options.SENSITIVITY = 1
-    _solve(m, no_apmonitor)
-    assert _read(m, "apm_sens_fv.txt") == (
+    _solve(m, isolated_solve)
+    assert _read(m, "sens_fv.txt") == (
         "               1               1     5.0000E-01\n"
         "               2               1     1.3333E+00\n"
         "               1               2     2.6667E+00\n"
         "               2               2     7.1111E+00\n"
     )
-    assert _read(m, "apm_sens_mv.txt") == ""
+    assert _read(m, "sens_mv.txt") == ""
     sens = [float(v) for v in _read(m, "sensitivity.txt").split()]
     assert sens == pytest.approx([0.0, 16 / 3], abs=1e-7)
 
 
-def test_sensitivity_without_inputs_writes_nothing(no_apmonitor, ext):
+def test_sensitivity_without_inputs_writes_nothing(isolated_solve, ext):
     m = GEKKO(remote=False)
     x = m.Var(1)
     m.Equation(x**2 == 4)
     m.options.SENSITIVITY = 1
-    _solve(m, no_apmonitor)
+    _solve(m, isolated_solve)
     assert _read(m, "sensitivity.txt") is None
 
 
@@ -385,7 +382,7 @@ def _steady_cv(target, value=0.0, cv_type=2, imode=3, status=1, **options):
 @pytest.mark.parametrize(
     "kwargs,expected",
     [
-        # APMonitor 1.0.3 objectives at y = 3 and y = -3 (cv_default_band_probe.py).
+        # GEKKO objectives at y = 3 and y = -3 (cv_default_band_probe.py).
         ({}, (180, 180)),
         ({"SP": 5}, (80, 1280)),
         ({"value": 7}, (320, 2000)),
@@ -404,18 +401,18 @@ def _steady_cv(target, value=0.0, cv_type=2, imode=3, status=1, **options):
         ({"cv_type": 1, "SPHI": 5, "SPLO": 4, "WSPLO": 7}, (7, 49)),
     ],
 )
-def test_cv_in_steady_state(no_apmonitor, ext, kwargs, expected):
+def test_cv_in_steady_state(isolated_solve, ext, kwargs, expected):
     got = []
     for target in (3, -3):
         m = _steady_cv(target, **kwargs)
-        _solve(m, no_apmonitor)
+        _solve(m, isolated_solve)
         got.append(m.options.OBJFCNVAL)
     assert got == pytest.approx(expected, abs=1e-6)
 
 
 @pytest.mark.parametrize("imode", [1, 2, 3])
-def test_steady_state_derivative_is_zero(no_apmonitor, ext, imode):
-    # A-48 (tools/reference/probes/steady_state_derivative_probe.py): APMonitor sets x.dt() to
+def test_steady_state_derivative_is_zero(isolated_solve, ext, imode):
+    # A-48: GEKKO sets x.dt() to
     # zero in IMODE 1-3, giving x = p and y = x/2 (IMODE 2 row by row).
     m = GEKKO(remote=False)
     p = m.Param(2.0)
@@ -430,13 +427,13 @@ def test_steady_state_derivative_is_zero(no_apmonitor, ext, imode):
         x.value = np.ones(3) * 0.3
         y.value = np.zeros(3)
     m.options.IMODE = imode
-    _solve(m, no_apmonitor)
+    _solve(m, isolated_solve)
     assert list(x.value) == pytest.approx(rows, abs=1e-8)
     assert list(y.value) == pytest.approx([r / 2 for r in rows], abs=1e-8)
 
 
-def test_steady_state_derivative_alone_is_infeasible(no_apmonitor, ext):
-    # x.dt() == 1 is 0 = 1 in IMODE 3; APMonitor fails, so must we.
+def test_steady_state_derivative_alone_is_infeasible(isolated_solve, ext):
+    # x.dt() == 1 is 0 = 1 in IMODE 3; GEKKO fails, so must we.
     m = GEKKO(remote=False)
     x = m.Var(1.0)
     m.Equation(x.dt() == 1)
@@ -444,28 +441,28 @@ def test_steady_state_derivative_alone_is_infeasible(no_apmonitor, ext):
     m.options.SOLVER_EXTENSION = "RUST"
     with pytest.raises(Exception):
         m.solve(disp=False)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_steady_state_then_dynamic(no_apmonitor, ext):
+def test_steady_state_then_dynamic(isolated_solve, ext):
     # distillation.py: solve the steady state of an ODE model, then simulate from it.
     m = GEKKO(remote=False)
     p = m.Param(2.0)
     x = m.Var(0.3)
     m.Equation(0.5 * x.dt() == -x + p)
-    _solve(m, no_apmonitor)
+    _solve(m, isolated_solve)
     assert x.value[0] == pytest.approx(2.0, abs=1e-8)
     m.options.IMODE = 4
     m.time = np.linspace(0, 2, 21)
     p.value = np.where(m.time < 0.5, 2.0, 3.0)
-    _solve(m, no_apmonitor)
+    _solve(m, isolated_solve)
     # Starts at the steady state and moves toward 3 after the step.
     assert x.value[0] == pytest.approx(2.0, abs=1e-8)
     assert x.value[4] == pytest.approx(2.0, abs=1e-6)
     assert 2.9 < x.value[-1] < 3.0
 
 
-def test_cv_drives_an_mv_in_imode_3(no_apmonitor, ext):
+def test_cv_drives_an_mv_in_imode_3(isolated_solve, ext):
     m = GEKKO(remote=False)
     m.options.IMODE = 3
     m.options.CV_TYPE = 2
@@ -476,8 +473,8 @@ def test_cv_drives_an_mv_in_imode_3(no_apmonitor, ext):
     y.SP = 5
     y.COST = 1
     m.Equation(y == 2 * u + 1)
-    _solve(m, no_apmonitor)
-    # APMonitor: 20 (y − 5)² + y is least at y = 4.975.
+    _solve(m, isolated_solve)
+    # GEKKO: 20 (y − 5)² + y is least at y = 4.975.
     assert m.options.OBJFCNVAL == pytest.approx(4.9875, abs=1e-6)
     assert y.value[0] == pytest.approx(4.975, abs=1e-6)
 
@@ -499,7 +496,7 @@ def _band(profile, value=0, cv_type=1, **options):
 @pytest.mark.parametrize(
     "kwargs,expected",
     [
-        # APMonitor 1.0.3 objectives for y = [0,1,2], [0,-1,-2], [5,6,7].
+        # GEKKO objectives for y = [0,1,2], [0,-1,-2], [5,6,7].
         ({}, (60, 60, 260)),
         ({"value": 5}, (140, 260, 60)),
         ({"value": [5, 0, 0]}, (20, 100, 220)),
@@ -515,11 +512,11 @@ def _band(profile, value=0, cv_type=1, **options):
         ({"cv_type": 2, "value": [5, 5, 5]}, (20, 260, 1220)),
     ],
 )
-def test_cv_default_set_points_in_imode_6(no_apmonitor, ext, kwargs, expected):
+def test_cv_default_set_points_in_imode_6(isolated_solve, ext, kwargs, expected):
     got = []
     for profile in ([0, 1, 2], [0, -1, -2], [5, 6, 7]):
         m = _band(profile, **kwargs)
-        _solve(m, no_apmonitor)
+        _solve(m, isolated_solve)
         got.append(m.options.OBJFCNVAL)
     assert got == pytest.approx(expected, abs=1e-6)
 
@@ -527,7 +524,7 @@ def test_cv_default_set_points_in_imode_6(no_apmonitor, ext, kwargs, expected):
 @pytest.mark.parametrize(
     "level,options,expected",
     [
-        # APMonitor 1.0.3, five solves of the same model: the default set point stays the
+        # GEKKO, five solves of the same model: the default set point stays the
         # first solve's value, and a lone SPHI applies from the second solve on.
         (10, {}, [200] * 5),
         (10, {"cv_type": 2}, [1000] * 5),
@@ -535,11 +532,11 @@ def test_cv_default_set_points_in_imode_6(no_apmonitor, ext, kwargs, expected):
         (10, {"SPHI": 8}, [200, 80, 80, 80, 80]),
     ],
 )
-def test_cv_default_set_point_on_repeated_solves(no_apmonitor, ext, level, options, expected):
+def test_cv_default_set_point_on_repeated_solves(isolated_solve, ext, level, options, expected):
     m = _band([level] * 3, value=5, **options)
     got = []
     for _ in range(5):
-        _solve(m, no_apmonitor)
+        _solve(m, isolated_solve)
         got.append(m.options.OBJFCNVAL)
     # The ℓ₁ band slacks stop O(tol) above zero; their weights (40 here) carry that into the
     # objective (adaptive barrier update, review N-14).

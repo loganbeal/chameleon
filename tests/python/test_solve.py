@@ -1,26 +1,20 @@
 """Phase 3: solving GEKKO steady-state models (IMODE 1 and 3) in Rust (roadmap P3).
 
-Every Rust-path test runs under ``no_apmonitor`` (contracts §11.6) and checks
+Every Rust-path test runs under ``isolated_solve`` (contracts §11.6) and checks
 ``assert_clean``. Reference optima are independent published values (Hock & Schittkowski,
 "Test Examples for Nonlinear Programming Codes", 1981) or closed-form solutions.
 """
 
 import math
 import os
-import shutil
-import subprocess
-import sys
-import textwrap
 
 import pytest
-from conftest import APMonitorInvoked
+from conftest import ExternalProcessBlocked
 
 gekko = pytest.importorskip("gekko")
 gekko_rust = pytest.importorskip("gekko_rust")
 from gekko import GEKKO  # noqa: E402
 
-ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-PATCH = os.path.join(ROOT, "patches", "gekko-1.3.3-rust-extension.patch")
 
 # HS071 optimum (Hock & Schittkowski problem 71).
 HS071_X = (1.0, 4.742999637, 3.821149984, 1.379408291)
@@ -50,7 +44,7 @@ def _hs071(m):
 # ---- acceptance through m.solve() ------------------------------------------------------------
 
 
-def test_hs071_through_m_solve(no_apmonitor, ext, capsys):
+def test_hs071_through_m_solve(isolated_solve, ext, capsys):
     m = _m()
     x = _hs071(m)
     m.options.SOLVER_EXTENSION = "RUST"
@@ -71,11 +65,11 @@ def test_hs071_through_m_solve(no_apmonitor, ext, capsys):
     assert r.status == "converged" and r.success
     assert r.primal_infeasibility < 1e-6 and r.dual_infeasibility < 1e-6
     assert r.z_lower[0] > 0  # x1 sits on its lower bound
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
 @pytest.mark.parametrize("ls", ["dense", "sparse", "sparse-static"])
-def test_linear_solver_choice(no_apmonitor, ext, ls):
+def test_linear_solver_choice(isolated_solve, ext, ls):
     # gekko_rust.solve(..., linear_solver=...) picks the KKT factorization; each reaches HS071.
     m = _m()
     x = _hs071(m)
@@ -85,11 +79,11 @@ def test_linear_solver_choice(no_apmonitor, ext, ls):
         assert xi.value[0] == pytest.approx(ref, abs=2e-6)
     with pytest.raises(ValueError):
         gekko_rust.solve(m, disp=False, linear_solver="other")
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
 @pytest.mark.parametrize("hess", ["exact", "limited-memory", "bfgs"])
-def test_hessian_approximation_choice(no_apmonitor, ext, hess):
+def test_hessian_approximation_choice(isolated_solve, ext, hess):
     # gekko_rust.solve(..., hessian_approximation=...) selects exact, L-BFGS or dense BFGS.
     m = _m()
     x = _hs071(m)
@@ -105,7 +99,7 @@ def test_hessian_approximation_choice(no_apmonitor, ext, hess):
         gekko_rust.solve(
             m, disp=False, hessian_approximation="limited-memory", limited_memory_max_history=0
         )
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
 @pytest.mark.parametrize(
@@ -120,7 +114,7 @@ def test_hessian_approximation_choice(no_apmonitor, ext, hess):
         (["hessian_approximation exact"], "exact"),
     ],
 )
-def test_hessian_approximation_via_solver_options(no_apmonitor, ext, opts, expected):
+def test_hessian_approximation_via_solver_options(isolated_solve, ext, opts, expected):
     # m.solver_options accepts IPOPT's hessian_approximation and limited_memory_max_history keys.
     m = _m()
     x = _hs071(m)
@@ -131,10 +125,10 @@ def test_hessian_approximation_via_solver_options(no_apmonitor, ext, opts, expec
     assert m._rust_result.options["hessian_approximation"] == expected
     for xi, ref in zip(x, HS071_X):
         assert xi.value[0] == pytest.approx(ref, abs=1e-4)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_numeric_solver_option_is_ignored_on_rust_path(no_apmonitor, ext):
+def test_numeric_solver_option_is_ignored_on_rust_path(isolated_solve, ext):
     # Unpatched GEKKO raises for a numeric SOLVER with an extension (contracts §11.3).
     m = _m()
     _hs071(m)
@@ -142,10 +136,10 @@ def test_numeric_solver_option_is_ignored_on_rust_path(no_apmonitor, ext):
     m.options.SOLVER_EXTENSION = "rust"  # case-insensitive
     m.solve(disp=False)
     assert m.options.APPSTATUS == 1
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_direct_solve_writes_intermediates_and_parameters(no_apmonitor):
+def test_direct_solve_writes_intermediates_and_parameters(isolated_solve):
     m = _m()
     p = m.Param(3.0)
     x = m.Var(0.5)
@@ -160,10 +154,10 @@ def test_direct_solve_writes_intermediates_and_parameters(no_apmonitor):
     assert e.value[0] == pytest.approx(3.0, abs=1e-6)  # intermediate written back
     assert e.value.change is False
     assert p.value == [3.0] and p.value.change is False
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_failing_intermediate_is_an_evaluation_error_before_solving(no_apmonitor):
+def test_failing_intermediate_is_an_evaluation_error_before_solving(isolated_solve):
     # The solver evaluates the whole model, intermediates included, at every point it accepts, so
     # an intermediate that fails at the start is a domain error naming it (not stale values).
     m = _m()
@@ -172,7 +166,7 @@ def test_failing_intermediate_is_an_evaluation_error_before_solving(no_apmonitor
     m.Intermediate(m.log(x - 1))
     with pytest.raises(gekko_rust.DomainEvaluationError, match="intermediate"):
         gekko_rust.solve(m, disp=False)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
 class _ReportPatch:
@@ -191,7 +185,7 @@ class _ReportPatch:
         return r
 
 
-def test_failed_intermediate_is_nan_not_stale(no_apmonitor, monkeypatch):
+def test_failed_intermediate_is_nan_not_stale(isolated_solve, monkeypatch):
     # Review R-13 / A-33: an intermediate the bridge could not evaluate at the solution is
     # written back as NaN with a warning; the others keep their values. (The bridge used to
     # return an empty list, so the write-back silently kept every intermediate's old value.)
@@ -213,10 +207,10 @@ def test_failed_intermediate_is_nan_not_stale(no_apmonitor, monkeypatch):
     assert res.success and "intermediate i1" in res.intermediates_error
     assert math.isnan(bad.value[0])
     assert good.value[0] == pytest.approx(1.0, abs=1e-12)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_solve_report_has_no_intermediate_error_normally(no_apmonitor):
+def test_solve_report_has_no_intermediate_error_normally(isolated_solve):
     m = _m()
     x = m.Var(0.5)
     m.Equation(x == 2)
@@ -224,10 +218,10 @@ def test_solve_report_has_no_intermediate_error_normally(no_apmonitor):
     res = gekko_rust.solve(m, disp=False)
     assert res.success and res.intermediates_error is None
     assert y.value[0] == pytest.approx(math.log(2.0), abs=1e-12)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_imode1_square_system_is_newton(no_apmonitor, ext):
+def test_imode1_square_system_is_newton(isolated_solve, ext):
     m = _m()
     a, b = m.Var(1), m.Var(4)  # from (1, 1) symmetry keeps a = b, where no solution exists
     m.Equations([a + b == 5, a * b == 6])
@@ -239,10 +233,10 @@ def test_imode1_square_system_is_newton(no_apmonitor, ext):
         pytest.approx(3, abs=1e-8),
     ]
     assert m.options.OBJFCNVAL == 0.0
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_fv_status_1_is_a_decision_in_imode3(no_apmonitor):
+def test_fv_status_1_is_a_decision_in_imode3(isolated_solve):
     # min (a^2 - 4)^2 + (a - 1.5)^2 ; stationarity 4a(a^2-4) + 2(a-1.5) = 0.
     m = _m()
     a = m.FV(1.0, lb=0, ub=10)
@@ -252,10 +246,10 @@ def test_fv_status_1_is_a_decision_in_imode3(no_apmonitor):
     v = a.value[0]
     assert abs(4 * v * (v * v - 4) + 2 * (v - 1.5)) < 1e-6
     assert v == pytest.approx(1.96995419, abs=1e-6)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_fv_status_0_and_imode1_status_stay_fixed(no_apmonitor):
+def test_fv_status_0_and_imode1_status_stay_fixed(isolated_solve):
     for imode, status in ((3, 0), (1, 1)):
         m = _m()
         a = m.FV(2.0)
@@ -265,10 +259,10 @@ def test_fv_status_0_and_imode1_status_stay_fixed(no_apmonitor):
         m.options.IMODE = imode
         gekko_rust.solve(m, disp=False)
         assert a.value[0] == 2.0 and y.value[0] == pytest.approx(6.0, abs=1e-8)
-        no_apmonitor.assert_clean(m)
+        isolated_solve.assert_clean(m)
 
 
-def test_repeated_solve_warm_starts_and_counts_cycles(no_apmonitor):
+def test_repeated_solve_warm_starts_and_counts_cycles(isolated_solve):
     m = _m()
     _hs071(m)
     gekko_rust.solve(m, disp=False)
@@ -277,10 +271,10 @@ def test_repeated_solve_warm_starts_and_counts_cycles(no_apmonitor):
     assert m.options.CYCLECOUNT == 2
     assert m.options.OBJFCNVAL == pytest.approx(HS071_F, rel=1e-7)
     assert m._rust_result.iterations <= first
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_options_map_to_solver_settings(no_apmonitor):
+def test_options_map_to_solver_settings(isolated_solve):
     m = _m()
     m.options.RTOL = 1e-9
     m.options.OTOL = 1e-7
@@ -298,7 +292,7 @@ def _infeasible(m):
     return x
 
 
-def test_infeasible_raises_and_sets_failing_status(no_apmonitor, ext):
+def test_infeasible_raises_and_sets_failing_status(isolated_solve, ext):
     m = _m()
     x = _infeasible(m)
     m.options.SOLVER_EXTENSION = "RUST"
@@ -308,17 +302,17 @@ def test_infeasible_raises_and_sets_failing_status(no_apmonitor, ext):
     assert (m.options.APPSTATUS, m.options.SOLVESTATUS) == (0, 0)  # defaults overwritten
     assert m.options.CYCLECOUNT == 0
     assert x.value == 0  # entity values untouched on failure
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_debug_0_does_not_raise_but_status_fails(no_apmonitor, ext):
+def test_debug_0_does_not_raise_but_status_fails(isolated_solve, ext):
     m = _m()
     _infeasible(m)
     m.options.SOLVER_EXTENSION = "RUST"
     m.solve(disp=False, debug=0)
     assert (m.options.APPSTATUS, m.options.SOLVESTATUS) == (0, 0)
     assert m._rust_result.status != "converged"
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
 def _global_opt(m, start):
@@ -332,7 +326,7 @@ def _global_opt(m, start):
     return x
 
 
-def test_restoration_solves_where_interim_stalls(no_apmonitor, ext, capsys):
+def test_restoration_solves_where_interim_stalls(isolated_solve, ext, capsys):
     m = _m()
     x = _global_opt(m, (3, 3, 0))
     m.options.SOLVER_EXTENSION = "RUST"
@@ -340,22 +334,22 @@ def test_restoration_solves_where_interim_stalls(no_apmonitor, ext, capsys):
     out = capsys.readouterr().out
     assert "filter method" in out
     assert m.options.APPSTATUS == 1
-    # APMonitor ends at (7, 0, 0), f = 951; the adaptive barrier update reaches the better local
+    # GEKKO ends at (7, 0, 0), f = 951; the adaptive barrier update reaches the better local
     # minimum (0, 0, 8), f = 936 (review N-14). Either is a local minimum.
     point = [round(v.value[0], 5) for v in x]
     assert (
         math.isclose(m.options.OBJFCNVAL, 951.0, rel_tol=1e-7) and point == [7.0, 0.0, 0.0]
     ) or (math.isclose(m.options.OBJFCNVAL, 936.0, rel_tol=1e-7) and point == [0.0, 0.0, 8.0])
     assert all("restoration" in r for r in m._rust_result.log)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
     m2 = _m()
     _global_opt(m2, (3, 3, 0))
     res = gekko_rust.solve(m2, disp=False, debug=0, algorithm="interim")
     assert res.status == "line_search_failed" and m2.options.APPSTATUS == 0
-    no_apmonitor.assert_clean(m2)
+    isolated_solve.assert_clean(m2)
 
 
-def test_locally_infeasible_is_a_failure(no_apmonitor, ext):
+def test_locally_infeasible_is_a_failure(isolated_solve, ext):
     m = _m()
     x = _global_opt(m, (0, 3, 0))
     m.options.SOLVER_EXTENSION = "RUST"
@@ -364,17 +358,17 @@ def test_locally_infeasible_is_a_failure(no_apmonitor, ext):
     assert (m.options.APPSTATUS, m.options.SOLVESTATUS) == (0, 0)
     assert [v.value for v in x] == [0, 3, 0]  # values untouched on failure
     assert m._rust_result.primal_infeasibility == pytest.approx(9.0, abs=1e-4)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_unknown_algorithm_is_rejected(no_apmonitor):
+def test_unknown_algorithm_is_rejected(isolated_solve):
     m = _m()
     _global_opt(m, (3, 3, 0))
     with pytest.raises(ValueError, match="algorithm"):
         gekko_rust.solve(m, disp=False, algorithm="newton")
 
 
-def test_max_iter_is_a_failure(no_apmonitor):
+def test_max_iter_is_a_failure(isolated_solve):
     m = _m()
     _hs071(m)
     m.options.MAX_ITER = 2
@@ -382,7 +376,7 @@ def test_max_iter_is_a_failure(no_apmonitor):
         gekko_rust.solve(m, disp=False)
     assert m._rust_result.status == "max_iterations"
     assert m.options.APPSTATUS == 0
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
 @pytest.mark.parametrize(
@@ -393,7 +387,7 @@ def test_max_iter_is_a_failure(no_apmonitor):
         (lambda m: setattr(m, "_remote", True), "model.remote_true"),
     ],
 )
-def test_unsupported_features_raise_before_solving(no_apmonitor, ext, build, feature):
+def test_unsupported_features_raise_before_solving(isolated_solve, ext, build, feature):
     m = _m()
     x = m.Var(1)
     m.Equation(x**2 == 4)
@@ -404,20 +398,20 @@ def test_unsupported_features_raise_before_solving(no_apmonitor, ext, build, fea
     assert feature in [d["feature"] for d in ei.value.diagnostics]
     assert not hasattr(m, "_rust_result")
     assert x.value == 1
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
 # ---- GEKKO's default path is unchanged -----------------------------------------------------
 
 
-def test_default_path_unchanged_with_extension_installed(no_apmonitor, ext):
+def test_default_path_solves_in_rust_without_external_process(isolated_solve, ext):
     m = _m()
     x = m.Var(1)
     m.Equation(x**2 == 4)
-    with pytest.raises(APMonitorInvoked):  # still launches apm, caught by the guard
-        m.solve(disp=False)
-    assert "_build_model" in no_apmonitor.calls
-    assert not hasattr(m, "_rust_result")
+    m.solve(disp=False)
+    assert m.options.APPSTATUS == 1
+    assert abs(x.value[0]) == pytest.approx(2.0, abs=1e-6)
+    isolated_solve.assert_clean(m)
 
 
 def test_uninstall_restores_gekko():
@@ -431,76 +425,10 @@ def test_uninstall_restores_gekko():
     assert (G.solve, G.solver_extension) == orig
 
 
-# ---- the upstream patch (ADR-0005) ---------------------------------------------------------
-
-CHILD = textwrap.dedent(
-    """
-    import os, socket, subprocess, sys
-    def boom(*a, **k): raise RuntimeError("APMonitor route used")
-    subprocess.Popen = boom; socket.socket.connect = boom; os.system = boom
-    if sys.argv[1] == "missing":
-        sys.modules["gekko_rust"] = None   # make `import gekko_rust` fail
-    from gekko import GEKKO
-    import gekko
-    assert os.path.dirname(gekko.__file__).startswith(sys.argv[2]), gekko.__file__
-    m = GEKKO(remote=False)
-    x = m.Var(1, lb=0)
-    m.Equation(x**2 == 4)
-    m.options.SOLVER_EXTENSION = "RUST"
-    try:
-        m.solve(disp=False, debug=0)
-    except ImportError as e:
-        print("IMPORTERROR", e)
-    else:
-        print("SOLVED", round(x.value[0], 6), m.options.APPSTATUS)
-    """
-)
-
-
-@pytest.fixture(scope="module")
-def patched_gekko(tmp_path_factory):
-    if shutil.which("patch") is None:
-        pytest.skip("`patch` executable not available")
-    site = os.path.dirname(os.path.dirname(gekko.__file__))
-    dst = tmp_path_factory.mktemp("patched")
-    shutil.copytree(
-        os.path.join(site, "gekko"),
-        dst / "gekko",
-        ignore=shutil.ignore_patterns("bin", "static", "__pycache__"),
-    )
-    with open(PATCH, "rb") as f:
-        # --binary: keep the CRLF context lines (Git for Windows' patch strips CR otherwise).
-        subprocess.run(["patch", "--binary", "-p1", "-s", "-d", str(dst)], stdin=f, check=True)
-    return str(dst)
-
-
-def _child(mode, path):
-    env = dict(os.environ, PYTHONPATH=path)
-    out = subprocess.run(
-        [sys.executable, "-c", CHILD, mode, path],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    assert out.returncode == 0, out.stderr
-    return out.stdout
-
-
-def test_patch_routes_rust_and_keeps_debug(patched_gekko):
-    out = _child("present", patched_gekko)
-    assert "SOLVED 2.0" in out and out.strip().endswith(" 1")
-
-
-def test_patch_missing_gekko_rust_is_importerror_not_fallback(patched_gekko):
-    out = _child("missing", patched_gekko)
-    assert "IMPORTERROR" in out and "does not fall back" in out
-
-
 # ---- m.sum objects and Connection between two m.Var (A-14) -----------------------------------
 
 
-def test_m_sum_object_through_m_solve(no_apmonitor, ext):
+def test_m_sum_object_through_m_solve(isolated_solve, ext):
     # min x1² + 2 x2² + 3 x3²  s.t.  sum(x1, x2, x3 + 1, p) = 7 with p = 1 (a parameter input and
     # an expression input, which GEKKO turns into a new variable). Optimum by hand: x = λ (1/2,
     # 1/4, 1/6) with Σx = 5 → λ = 60/11.
@@ -518,10 +446,10 @@ def test_m_sum_object_through_m_solve(no_apmonitor, ext):
         assert xi.value[0] == pytest.approx(ref, abs=1e-6)
     assert y.value[0] == pytest.approx(7.0, abs=1e-6)
     assert m.options.APPSTATUS == 1
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_connection_merges_two_vars(no_apmonitor, ext):
+def test_connection_merges_two_vars(isolated_solve, ext):
     # Connection(a, b): b becomes an alias of a and a keeps its properties (bounds a ≥ 2).
     m = _m()
     a = m.Var(5, lb=2)
@@ -534,11 +462,11 @@ def test_connection_merges_two_vars(no_apmonitor, ext):
     assert b.value[0] == a.value[0]
     assert m._rust_result.aliases == [(b.name, a.name)]
     assert len(m._rust_result.variable_names) == 1
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
 @pytest.mark.parametrize("form", ["param", "position"])
-def test_unsupported_connections_raise_before_solving(no_apmonitor, ext, form):
+def test_unsupported_connections_raise_before_solving(isolated_solve, ext, form):
     m = _m()
     a = m.Var(1)
     if form == "param":
@@ -555,12 +483,12 @@ def test_unsupported_connections_raise_before_solving(no_apmonitor, ext, form):
     assert feature in str(e.value) or any(
         d.get("feature") == feature for d in getattr(e.value, "diagnostics", [])
     )
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_unused_one_sided_variable_does_not_diverge(no_apmonitor, ext):
+def test_unused_one_sided_variable_does_not_diverge(isolated_solve, ext):
     # Review N-01 (2026-12-15): a declared but unused variable with only a lower bound was pushed
-    # to infinity by the barrier and the solve ended "diverged". APMonitor (IPOPT, with its
+    # to infinity by the barrier and the solve ended "diverged". GEKKO (IPOPT, with its
     # linear damping term for one-sided bounds) solves it and leaves w at 8.8e4.
     m = _m()
     a = m.Var(-1.2)
@@ -573,4 +501,4 @@ def test_unused_one_sided_variable_does_not_diverge(no_apmonitor, ext):
     assert a.value[0] == pytest.approx(1.0, abs=1e-6)
     assert b.value[0] == pytest.approx(1.0, abs=1e-6)
     assert 0 < w.value[0] < 1e7
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)

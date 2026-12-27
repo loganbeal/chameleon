@@ -246,8 +246,6 @@ pub struct RawModel {
     pub objects: Vec<String>,
     /// `m.time`
     pub time: Option<Vec<f64>>,
-    /// `m._raw`
-    pub raw_apm: Vec<String>,
     /// `m._compounds`
     pub compounds: Vec<String>,
     /// Global input/inout options.
@@ -269,19 +267,15 @@ pub struct RawModel {
     /// the Python adapter between solves; empty on a first solve and after a cold start.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub reference_starts: BTreeMap<String, [f64; 3]>,
-    /// APMonitor's default SP, SPHI and SPLO of each CV: the value its model file declared on
-    /// the model's first solve (a scalar VALUE; 1 when VALUE was an array), kept by the Python
-    /// adapter between solves (A-45). A CV missing here takes it from its current VALUE.
+    /// Default SP, SPHI and SPLO of each CV: the value declared on the model's first solve
+    /// (a scalar VALUE; 1 when VALUE was an array), kept by the Python adapter between solves
+    /// (A-45). A CV missing here takes it from its current VALUE.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub cv_set_points: BTreeMap<String, f64>,
-    /// `m.cspline` builds the natural cubic spline instead of APMonitor's (A-29), when the user
-    /// asked for it with `gekko_rust.set_cspline(m, "natural")`. False when absent.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub natural_cspline: bool,
 }
 
-/// The IMODE 5 state APMonitor keeps for one measured CV between solves (A-26, A-27): one entry
-/// per collocation node in time order (`t_0`, then each interval's interior nodes and end point),
+/// The IMODE 5 state kept for one measured CV between solves (A-26, A-27): one entry per
+/// collocation node in time order (`t_0`, then each interval's interior nodes and end point),
 /// NaN where there is none. Written by the adapter from the previous Rust solve.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RawWindow {

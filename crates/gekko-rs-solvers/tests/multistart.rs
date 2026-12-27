@@ -65,7 +65,7 @@ fn one_start_is_the_plain_solve() {
 #[test]
 fn starts_escape_the_local_optimum() {
     // Global_Optimization.ipynb#5a30cf8d7fdf: from (6, 0, 3) one start ends at the local
-    // minimum 951, where APMonitor (APOPT and IPOPT) reaches 936.
+    // minimum 951, while the global optimum is 936.
     let (d, x0, p) = compile(global_optimization([6.0, 0.0, 3.0]));
     let opts = SolveOptions::default();
     let (r1, _) = solve_multistart(&d, &x0, &p, &opts, 1).unwrap();
@@ -86,7 +86,7 @@ fn starts_escape_the_local_optimum() {
 #[test]
 fn starts_are_never_worse_than_one_start_on_a_grid() {
     // The 64 starts of a 0, 3, 6, 9 grid (the notebook's starts lie on it). Measured
-    // 2026-12-16: one start reaches 936 on 35, four starts on 56 (APMonitor's IPOPT 39).
+    // 2026-12-16: one start reaches 936 on 35 starts, four starts on 56.
     let opts = SolveOptions::default();
     let grid = [0.0, 3.0, 6.0, 9.0];
     let (mut plain_hits, mut multi_hits) = (0, 0);

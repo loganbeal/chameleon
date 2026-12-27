@@ -30,7 +30,6 @@ RawModel
 ├── connections:   [ String ]             # verbatim
 ├── objects:       [ String ]             # verbatim "name = type(args)"
 ├── time:          Option<Vec<f64>>
-├── raw_apm:       [ String ]             # m._raw — always rejected by the frontend
 ├── compounds:     [ String ]             # always rejected
 ├── global_options:{ NAME: OptionValue }  # inputs + inouts only
 └── solver_options:[ String ]

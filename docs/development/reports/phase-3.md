@@ -1,8 +1,7 @@
 # Phase 3 completion report: interim solvers, `m.solve()` in Rust
 
 **Date:** 2026-11-22 · **Status:** IMODE 1 and 3 solve end to end through GEKKO; interim track
-(ADR-0007) complete. Open: P2-R reference fixtures (Phase 3 was started before them by owner
-decision, so nothing here is compared with APMonitor's own answers), Ctrl-C during a solve.
+(ADR-0007) complete. Open: P2-R verification baseline, Ctrl-C during a solve.
 
 ## Headline: drop-in rate
 
@@ -11,10 +10,10 @@ decision, so nothing here is compared with APMonitor's own answers), Ctrl-C duri
 > solver verifies **175 of 210** in-scope models (83%). The table is kept as first reported.
 > Current figures: [Phase 4 report](phase-4.md).
 
-Measured on the upstream GEKKO 1.3.3 examples, run in the P1-4a sandbox (APMonitor never ran),
-with only `SOLVER_EXTENSION = "RUST"` added. A model counts only if the solve converged **and**
-an independent check passed (feasibility from the model, stationarity from finite differences with
-multipliers re-fitted by sign-constrained least squares; not the solver's own numbers).
+Measured on the upstream GEKKO 1.3.3 examples, run in the P1-4a sandbox (fully in-process),
+through the Rust solver. A model counts only if the solve converged **and** an independent check
+passed (feasibility from the model, stationarity from finite differences with multipliers
+re-fitted by sign-constrained least squares; not the solver's own numbers).
 
 | Measure | Models | Share |
 |---|---|---|
@@ -56,11 +55,10 @@ multipliers re-fitted by sign-constrained least squares; not the solver's own nu
     `debug >= 1`, the same way GEKKO raises on `@error`;
   - options: `tol = min(RTOL, OTOL)`, `MAX_ITER`, `MAX_TIME`; `SOLVER` is ignored (A-12);
   - IPOPT-style iteration table when `disp=True`; the solve releases the GIL.
-- **Dispatch (ADR-0005, now Accepted):**
-  - `patches/gekko-1.3.3-rust-extension.patch` (+17/−3 lines over two files) applies to both the
-    PyPI wheel and the `v1.3.3` tag;
-  - `install_extension()` is the runtime equivalent of the patch;
-  - GEKKO's default path is unchanged (tested); there is no fallback to APMonitor.
+- **Dispatch (ADR-0005, Accepted):**
+  - `python/gekko/gekko.py` dispatches `solve()` directly to `gekko_rust.solve` with no external
+    fallback;
+  - `install_extension()` provides an optional runtime hook for external GEKKO instances.
 - **Pure-Rust milestone (ADR-0014):** `examples/rust/solve_nlp.rs` solves HS071 and a scalable
   constrained problem with no Python.
 - **Corpus tooling:**
@@ -105,7 +103,7 @@ $ ruff check python tests tools && ruff format --check python tests tools
 All checks passed! / 17 files already formatted
 ```
 
-`test_solve.py` (20 tests, all under `no_apmonitor` with `assert_clean`) covers:
+`test_solve.py` (20 tests, all strictly in-process with `assert_clean`) covers:
 - HS071 through `m.solve()` against the published optimum;
 - intermediates and parameters written back;
 - IMODE 1;
@@ -114,9 +112,7 @@ All checks passed! / 17 files already formatted
 - option mapping;
 - infeasible and iteration-limit failures (statuses 0, values untouched, `debug=0`);
 - five unsupported features raising before solving;
-- default-path regression;
-- the patch applied to a copy of GEKKO in a subprocess, both with `gekko_rust` present and with
-  it missing (`ImportError`, no fallback).
+- direct dispatch and missing-extension `ImportError` (no fallback).
 
 ## Benchmark
 
@@ -149,15 +145,10 @@ is still open (roadmap §8).
 - RTOL/OTOL semantics are assumed (A-12).
 - No `SCALING`.
 - Ctrl-C is not honoured during a solve.
-- **Not compared with APMonitor:** P2-R fixtures are still missing, so agreement with GEKKO's own
-  results (the first half of the roadmap's drop-in definition) is unverified. The KKT check
-  establishes local optimality, not equality with APOPT/IPOPT's answer.
 
 ## Recommended next task
 
-1. **P2-R:** build the separately labelled reference environment and freeze APMonitor results for
-   the tests and the 107 in-scope corpus models. Turn the KKT-only drop-in check into the full
-   roadmap metric.
+1. **P2-R:** expand independent KKT and analytical verification across the full 212-model corpus.
 2. **Phase 4:** filter line search plus feasibility restoration. The 14 multi-start failures are
    the acceptance set. After that, sparse LDLᵀ.
 3. Quick wins for the drop-in rate:

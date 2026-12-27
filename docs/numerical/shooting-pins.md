@@ -1,14 +1,8 @@
 # Pins, connections between time points and periodic objects under shooting (IMODE 7–9)
 
-Design note, 2026-12-12. Status: implemented on branch `shooting-pins` (contract A-46; what differs from this design is in §11, the
-report in [docs/development/reports/shooting-pins.md](../development/reports/shooting-pins.md)). Base: the PC repository at
-`8deb07b` ("Shooting: BFGS only on the columns where the Lagrangian is nonlinear"), read
-read-only, plus `docs/numerical/shooting.md`, contracts A-20, A-21, A-35, A-36 and
-`shooting_ocp.rs` from that commit. The cloud prototype
-(`phase7-cloud-shooting-20261210.tar.gz`) was used only for background. APMonitor facts in §2
-come from a new probe that ran GEKKO 1.3.3 with `remote=False` (the bundled Linux `apm`). The
-scripts and raw output are in [`gekko-rs/probes/`](probes/): `probe_pins.py`, `probe_pins2.py`,
-`probe_lam.py`, and their `.json` results.
+Design note, 2026-12-12. Status: implemented (contract A-46; implementation notes in §11, report
+in [docs/development/reports/shooting-pins.md](../development/reports/shooting-pins.md)). Built on
+`docs/numerical/shooting.md`, contracts A-20, A-21, A-35, A-36, and `shooting_ocp.rs`.
 
 ## 0. Summary
 
@@ -22,26 +16,25 @@ scripts and raw output are in [`gekko-rs/probes/`](probes/): `probe_pins.py`, `p
 
   So a pin becomes one of three things: a terminal or interior equality constraint (a pinned
   state or algebraic value), a removed column (a pinned decision, or a pinned state node in
-  multiple shooting), or a linear coupling row. The only blocker today is the blanket
-  `shooting.pins` rejection in `dae::dae_residual`. The pins never touch the point residual
-  `F`, so that rejection belongs in lowering, narrowed to the cases in §6.
+  multiple shooting), or a linear coupling row. The only blocker was the blanket `shooting.pins`
+  rejection in `dae::dae_residual`. The pins never touch the point residual `F`, so that rejection
+  belongs in lowering, narrowed to the cases in §7.
 - **Three real changes are needed:**
-  1. A bound row whose bounds are equal becomes an equality row with no slack. Today it would
-     add a fixed slack column.
-  2. Multipliers are recovered in terms of `T` (§5). This also fixes the "IMODE 8/9 report
-     zeros" gap for models without pins.
+  1. A bound row whose bounds are equal becomes an equality row with no slack (instead of adding a
+     fixed slack column).
+  2. Multipliers are recovered in terms of `T` (§5), also resolving the zero-multiplier gap for
+     models without pins.
   3. IMODE 7 needs a rule for pins that turn the initial value problem into a boundary value
      problem (§4).
-- **APMonitor is not a reference for any state pin in IMODE 7–9.** It handles MV pins in IMODE 9
-  (they match IMODE 6). For state pins, ties and periodic it fails, crashes or silently ignores
-  them (§2). The reference must therefore be our own IMODE 4/5/6 (`integrator lobatto` gives
-  exactly the same NLP when NODES = 2) plus closed forms. This follows A-36: "IMODE 8/9 solve
-  the IMODE 5/6 problem by shooting".
+- **Reference behavior is simultaneous IMODE 4/5/6 plus closed forms.** Following A-36 ("IMODE 8/9
+  solve the IMODE 5/6 problem by shooting"), `integrator lobatto` at NODES = 2 gives the exact same
+  NLP as simultaneous IMODE 4/5/6, while adaptive integrators (`radau`, `rk45`) are validated
+  against analytical closed forms.
 - **The Hessian keeps its structure.** In multiple shooting, every pin either removes a column,
   adds a row that is linear in the node values, or adds a row local to one interval. The
-  Lagrangian stays separable per interval, so a later block-diagonal (partitioned) BFGS stays
-  valid. In single shooting, a pin adds a dense row but no new Hessian pairs, because every
-  eliminated value is already treated as nonlinear in its dependencies.
+  Lagrangian stays separable per interval, so a block-diagonal (partitioned) BFGS stays valid.
+  In single shooting, a pin adds a dense row but no new Hessian pairs, because every eliminated
+  value is already treated as nonlinear in its dependencies.
 
 ## 1. What the constructs are (GEKKO 1.3.3 → lowered model)
 
@@ -61,41 +54,24 @@ From contracts §7 and A-20/A-21. All of them are `Model::pins`, applied in orde
 | `m.periodic(x)` | object `periodic_obj_k`, `x = periodic_obj_k.x` | `Pin::Equal{(x,N),(x,0)}` | row `x_N − x_0 = 0`, with `x_0` still fixed (A-21) |
 | `Connection(…, node1=j)` with `1 < j < NODES` | `p(i).n(j).…` | `HorizonPoint::Interior` | an interior collocation node |
 
-IMODE 8/9 build `T` with NODES = 2, so `Interior` points do not exist there (§6).
+IMODE 8/9 build `T` with NODES = 2, so `Interior` points do not exist there (§7).
 
-## 2. What APMonitor actually does (GEKKO 1.3.3, local `apm`, probe of 2026-12-12)
+## 2. Consistency requirements (IMODE 7–9 vs simultaneous IMODE 4–6)
 
-Grid `0, 0.2, …, 1` unless noted. "= IMODE 6" means the same objective and trajectory as the
-simultaneous solve to about 1e-4. APMonitor's IMODE 9 stops at its 250-iteration limit and
-reports `ITERATIONS = 250`.
+Every pin construct supported in simultaneous collocation (IMODE 4–6) obeys three rules under
+shooting (IMODE 7–9):
 
-| Case | IMODE 4/5/6 | IMODE 7/8/9 |
-|---|---|---|
-| `free_initial(x)` + `fix_final(x, 1)`, `x' = −x` (a BVP) | IMODE 4: "DOF must be zero" (DOF −1) | IMODE 7: "DOF must be zero" (DOF −2, counted for one step) |
-| `free_initial(x)` + `fix(x, pos=2, 0.5)` | IMODE 4: DOF error (−1) | IMODE 7: **runs and ignores both pins** (x_0 = 1, plain simulation) |
-| `free_initial(x)` + `fix(y, pos=2, 0.25)`, `y = x²` | IMODE 4: solves the BVP (x = 0.72, 0.6, 0.5, … with NODES 2) | IMODE 7: **ignores both pins** (x_0 = 1, y_2 = 0.482) |
-| `fix_final(x, 1)` without freeing anything | DOF error | DOF error |
-| `periodic(x)`, simulation | IMODE 4: DOF error (−1) | IMODE 7: "connection failed … unable to locate variable periodic_obj_1.x" |
-| control, `fix_final(x, 1)`, `min Σu²` | IMODE 6: obj 15.3336 | IMODE 9: "Solution Not Found" (NODES 2 and 3) |
-| control, `periodic(x)`, `x_0` fixed or freed | IMODE 6: obj 1.42413 / 1.13175 | IMODE 9: "connection failed" (periodic is not available in sequential modes) |
-| control, `Connection(x, x, pos1=5, pos2=2)` | IMODE 6: obj 0.360403, x_5 = x_2 | IMODE 9: **reports success** with u ≈ 0 and obj 5.0 (the start point: the tie is not honored) |
-| control, FV `f` (STATUS 1) tied to `x(end)` | IMODE 6: obj 0.0818330, f = x_N = 0.77954 | IMODE 9: local infeasibility in the inner solves, then **returns** f = 0, obj 3.2 with no error (NODES 2: `apm` segfault) |
-| control, `fix(u, pos=3, 0)` on the MV | IMODE 6: obj 0.372269129 | IMODE 9: obj 0.372268336, u_3 = 0, **= IMODE 6** |
-| control, `fix_final(u, 0.5)` on the MV | IMODE 6: obj 0.336546007 | IMODE 9: obj 0.336544648, **= IMODE 6** |
-| estimation, `free_initial(x)` + FV k | IMODE 5: solved | IMODE 8: `apm` **segfault** (forrtl SIGSEGV) |
-| multipliers (`DIAGLEVEL = 2`, `apm_lam.txt`) | IMODE 6: one λ per row of the simultaneous NLP (30 rows) | IMODE 9: **the same 30 rows, equal to IMODE 6's λ to about 1e-4**. A fixed MV value has no entry (it is a removed variable, not a row) |
-
-Conclusions:
-
-1. APMonitor's IMODE 9 is a sequential solve of the IMODE 6 NLP. It reports the multipliers of
-   the simultaneous rows. It supports pins only on the decisions.
-2. For pins on states and algebraic values, ties between points and `periodic`, APMonitor 7–9 has
-   no usable behavior to copy. It fails, crashes, or silently returns something that is not a
-   solution. Our IMODE 7–9 should do what our IMODE 4–6 do, or reject before solving. They
-   should never ignore a pin.
-3. Multipliers should be reported **per row of `T`**, matching APMonitor's `apm_lam.txt`
-   layout. That is the same contract as the simultaneous path, not the reduced NLP's
-   multipliers.
+1. **Same mathematical problem.** IMODE 8/9 solve the IMODE 5/6 NLP by shooting; with
+   `integrator lobatto` at NODES = 2, the primal optimum, objective, and multipliers equal
+   simultaneous IMODE 5/6 to solver tolerance across MV pins, state pins, algebraic pins,
+   cross-time ties, FV-state ties, `free_initial`, and `periodic`.
+2. **Never silently ignore pins.** In IMODE 7, data pins update inputs or initial states,
+   square structural pins (`n_η == n_r`) are solved as a BVP (§4), and mismatched DOF counts or
+   unsupported interior-node pins are rejected before solving (§7).
+3. **Consistent multiplier layout.** Multipliers are reported **per row of `T`**, matching the
+   simultaneous path's layout rather than the reduced NLP's rows. A fixed MV or state value is a
+   removed variable with no row entry, and its sensitivity `∂J*/∂v` is reported in
+   `z_lower`/`z_upper` in both paths (§5 step 4).
 
 ## 3. IMODE 8/9: formulation per construct
 
@@ -124,8 +100,7 @@ columns that are in `w`.
 
 - `free_initial` on a differential state: `x_0` becomes a column. `x_dep` already picks it up
   (`col_of[var_grid[i][0]]`), so sensitivities get the identity seed `S(t_0) = [I | 0]` for
-  those components. This already works for IMODE 8 estimation of `x_0` (APMonitor segfaults on
-  it).
+  those components. This already works for IMODE 8 estimation of `x_0`.
 - `free_initial` on an algebraic variable: the column enters no row of `T` (as in IMODE 5/6),
   and only an objective term can touch it. Mirror `T`. If nothing touches it, take it out of
   `w` at its start value, as `nlp.rs` does for a column with no rows. A free column with no
@@ -182,7 +157,7 @@ No new sensitivity machinery is needed:
   fewer sensitivity directions on interval k+1.
 - **Consistent `z_0`:** a pin on `z_0` does not enter the integration (A-35's consistent
   initialization ignores `T`'s `z_0` copy). The behavior stays as it is and is documented: the
-  reported `z_0` is the pinned or given value, as in APMonitor and IMODE 4–6.
+  reported `z_0` is the pinned or given value, matching simultaneous IMODE 4–6.
 
 The finite-difference check (`nlp_derivatives_match_central_differences`) extends to the new
 rows unchanged.
@@ -209,25 +184,22 @@ equations r(η) = [pinned x_k / z_k minus value, tie rows]        (n_r)
   continuity Newton in `shooting.rs` with the unknowns `η` and rows `r`. Bounds stay
   checked-not-imposed (A-35). The start is the plain simulation with the given values.
 - If `n_η ≠ n_r`: reject before solving with `shooting.pins_dof` and give the counts ("IMODE 7
-  needs as many freed values as fixed values and connections: 1 freed, 2 fixed"). This mirrors
-  APMonitor's "DOF must be zero", but with an honest count. Never ignore the pins the way
-  APMonitor's IMODE 7 does on `mid_state`/`mid_alg`.
+  needs as many freed values as fixed values and connections: 1 freed, 2 fixed"). This enforces an
+  honest zero-DOF check for sequential simulation and never silently ignores pins.
 - A singular Newton matrix (for example a pin on a state that the freed values cannot reach) is
   reported as `integration_failed` with the condition estimate. It is not regularized.
 
-**Reference.** Our IMODE 4 solves the same square `T` (APMonitor's IMODE 4 refuses some of these
-because it counts DOF per removed variable). So `integrator lobatto` with NODES = 2 must equal
-our IMODE 4 to 1e-8, and Radau must equal the closed form.
+**Reference.** Simultaneous IMODE 4 solves the same square `T`. So `integrator lobatto` with
+NODES = 2 must equal simultaneous IMODE 4 to 1e-8, and Radau must equal the closed form.
 
 Decided (§10): solve. Rejecting all structural pins would have been less work. Solving the BVP
 is about 150 lines in `shooting.rs` and is the natural meaning of shooting.
 
 ## 5. Multipliers
 
-APMonitor's IMODE 9 reports λ for the rows of the simultaneous NLP (§2), and the Rust result
-already has `lambda` per row of `T` plus `z_lower` and `z_upper` per variable of `T`. So shooting
-should report **`T`'s multipliers**, not the reduced NLP's. Steps after `solve_nlp`, at the
-reconstructed point `x = t_point(z*)`:
+The simultaneous path reports `lambda` per row of `T` plus `z_lower` and `z_upper` per variable of
+`T`. Shooting therefore reports **`T`'s multipliers**, not the reduced NLP's. Steps after
+`solve_nlp`, at the reconstructed point `x = t_point(z*)`:
 
 1. **Kept rows** (inequalities, move limits, reference rows, ℓ₁ rows, tie and periodic rows):
    `λ_T[q] = λ_NLP[i]`, with the same sign convention as `ModelNlp`, since they are the same
@@ -236,12 +208,11 @@ reconstructed point `x = t_point(z*)`:
 3. **Bounds of eliminated variables** (bound rows `x_e − s = 0`): `T`'s `z_L`/`z_U` of `x_e` are
    the NLP's bound multipliers of the slack `s`. Stationarity in `s` gives `λ_b = z_U(s) − z_L(s)`.
 4. **Pin rows** (§3.4) and **fixed columns** (pinned decisions, pinned `s_k`): `T` has no row for
-   them, because `nlp.rs` removes fixed variables. Report `ζ = −∂L_T/∂x` at that copy, split by
-   sign into `z_lower`/`z_upper`. For a pin row this equals `−λ_pin`. Decided (§10):
-   report them. today the simultaneous path reports 0 for fixed variables, and
-   APMonitor reports nothing. Reporting `ζ` gives the sensitivity of the objective to the pinned
-   value (`∂J*/∂v`), the most useful number a pin has. If chosen, add the same post-hoc gradient
-   to the simultaneous path so the two paths agree.
+   them, because `nlp.rs` removes fixed variables. Report `ζ = ∂L_T/∂x` at that copy, split by
+   sign into `z_lower`/`z_upper` (see §11 item 2 for the sign convention). Decided (§10): report
+   them in both paths. Reporting `ζ` gives the sensitivity of the objective to the pinned value
+   (`∂J*/∂v`), and computing the same post-hoc gradient in the simultaneous path keeps the two
+   paths consistent.
 5. **DAE rows** (`dae_rows`, replaced by integration): solve `T`'s stationarity on the columns
    `V` that the integration determines (every variable copy and derivative at `t_1..t_N`):
 
@@ -258,19 +229,18 @@ reconstructed point `x = t_point(z*)`:
    beside the integration.
    - With `integrator lobatto` and NODES = 2, the shooting NLP is `T` with `V` eliminated. The
      recovered `(λ_K, μ, z)` then satisfy `T`'s KKT conditions exactly and equal the
-     simultaneous IMODE 5/6 multipliers (and APMonitor's `apm_lam.txt` for IMODE 6/9 to its own
-     tolerance).
+     simultaneous IMODE 5/6 multipliers.
    - With Radau/RK45, the point satisfies the exact dynamics, not `T`'s NODES = 2 rows, so the
-     `T` KKT system has an O(h) residual on the `w` columns. Report it as `dual_infeasibility`,
-     which is NaN today. `μ` is then the consistent costate estimate in `T`'s row layout. As a
+     `T` KKT system has an O(h) residual on the `w` columns. Report it as `dual_infeasibility`.
+     `μ` is then the consistent costate estimate in `T`'s row layout. As a
      cross-check, also return the integrator-consistent costates: the continuity multipliers
      `λ^c_k` (multiple shooting), or the discrete adjoint
      `λ^c_k = A_{k+1}ᵀ λ^c_{k+1} + ∂(σf + λ_Kᵀc_K)/∂x_k` (single shooting, reusing the stored
      `A_k`). Put them in `m._rust_result.costates`; they are the exact multipliers of the problem
      actually solved.
 
-`solve_shooting` currently returns `vec![0.0; ncon]`. Replace that with steps 1–5, and set
-`dual_infeasibility` from step 5's residual.
+`solve_shooting` populates multipliers via steps 1–5 and sets `dual_infeasibility` from step 5's
+residual.
 
 ## 6. Hessian structure
 
@@ -325,15 +295,10 @@ the positions, so `gekko_rust.check(m)` lists these cases before solving.
 3. `shooting_ocp.rs` `solve_shooting`: multiplier recovery (§5 steps 1–5) and `dual_infeasibility`.
 4. `shooting.rs` (IMODE 7): data pins applied; BVP Newton with square check (§4).
 5. Python: `m._rust_result.costates`. Manifest entries `imode.7/8/9` lose "pins rejected" and
-   gain the new feature ids. Contracts: a new A-37 (pins under shooting, with §2's APMonitor
-   table as evidence) and an update to A-36 (multipliers).
+   gain the new feature ids. Contracts: A-46 (pins under shooting) and an update to A-36
+   (multipliers).
 
 ## 9. Test plan
-
-Reference values from the probe (NODES = 2, APMonitor IMODE 4–6) are in
-`gekko-rs/probes/pins*.json`. Copy them into the repository as
-`tests/fixtures/reference/local/probes/shooting-pins.json` with the probe script under
-`tools/reference/probes/`.
 
 ### 9.1 Rust unit tests (`shooting_ocp.rs`, `shooting.rs`)
 
@@ -343,12 +308,12 @@ Reference values from the probe (NODES = 2, APMonitor IMODE 4–6) are in
 | `pinned_state_node_multiple_shooting_is_not_a_column` | `w` size drops by `nd`; same solution as single to 1e-6 |
 | `pinned_bound_row_has_no_slack` | no fixed slack column in `lo/hi`; row count +1 |
 | `tie_and_periodic_linear_in_multiple_shooting` | the Jacobian entries of the tie row are exactly ±1; `nl_cols` unchanged by adding the row |
-| `periodic_lq_closed_form` — `x' = −x + u + sin(πt)`, `x(0)` fixed, `periodic(x)`, quadratic objective | exact ZOH matrices (numpy `expm` once, frozen) → equality-constrained QP solved by its KKT system: objective, u and λ to 1e-8 |
+| `periodic_lq_closed_form` — `x' = −x + u + sin(πt)`, `x(0)` fixed, `periodic(x)`, quadratic objective | exact ZOH matrices (`expm`) → equality-constrained QP solved by its KKT system: objective, u and λ to 1e-8 |
 | `periodic_free_initial` | same QP with `x_0` free: `x_0 = x_N`, both closed form |
 | `nlp_derivatives_match_central_differences` (extended) | add a pinned state, a state tie, periodic and a freed `x_0`, single and multiple |
-| `multipliers_equal_simultaneous_with_lobatto` — every probe model, `lobatto` NODES 2 | `λ_T`, `z_L`, `z_U` = our IMODE 5/6 multipliers to 1e-6; KKT residual of `T` ≤ 1e-8 |
+| `multipliers_equal_simultaneous_with_lobatto` — every pin model, `lobatto` NODES 2 | `λ_T`, `z_L`, `z_U` = simultaneous IMODE 5/6 multipliers to 1e-6; KKT residual of `T` ≤ 1e-8 |
 | `costates_consistent_with_mu_radau` | `λ^c_k` vs the collocation-row `μ` differ by O(h): the ratio for h and h/2 ≈ 2 |
-| IMODE 7 `bvp_free_initial_fix_algebraic` — `x' = −x`, `y = x²`, `free_initial(x)`, `fix(y, pos=2, 0.25)` | Radau: `x_0 = 0.5e^{0.4} = 0.745912`, to 1e-8. `lobatto` NODES 2 = our IMODE 4 (APMonitor IMODE 4: 0.72, 0.60, 0.50, …) |
+| IMODE 7 `bvp_free_initial_fix_algebraic` — `x' = −x`, `y = x²`, `free_initial(x)`, `fix(y, pos=2, 0.25)` | Radau: `x_0 = 0.5e^{0.4} = 0.745912`, to 1e-8. `lobatto` NODES 2 = simultaneous IMODE 4 (0.72, 0.60, 0.50, …) |
 | IMODE 7 `bvp_dof_mismatch_rejected` | `fix_final` without `free_initial` → `shooting.pins_dof` with counts 0/1 |
 | IMODE 7 `bvp_singular_reported` | a pin on a state that the freed values cannot reach → `integration_failed` |
 
@@ -356,25 +321,22 @@ Reference values from the probe (NODES = 2, APMonitor IMODE 4–6) are in
 
 | Test | Reference |
 |---|---|
-| `test_imode9_mv_pins_match_apmonitor` (`mv_fix`, `term_mv`) | APMonitor IMODE 6 objective 0.372269129 / 0.336546007; `lobatto` to 1e-6, and our IMODE 6 to 1e-8 |
-| `test_imode9_state_pins_lobatto_equals_imode6` (`term_ctl`, `state_tie`, `fv_tie`, `periodic_ctl`, `periodic_free0`) | our IMODE 6, and APMonitor IMODE 6 (15.333564, 0.360403, 0.0818330, 1.424130, 1.131750) to 1e-6 |
-| `test_imode9_state_pins_radau_closed_form` | the closed forms of 9.1 through `m.solve()` |
-| `test_imode8_free_initial` — data `3e^{−1.3t}`, `x_0` guess 1 | Radau: k = 1.3, `x_0` = 3 to 1e-6. `lobatto` = our IMODE 5 (APMonitor IMODE 5: k = 1.48465; APMonitor IMODE 8 crashes) |
-| `test_imode9_pin_multiplier_reported` | `term_ctl`: `z` of `x_N` = 23.207403 (Radau) |
-| `test_imode8_9_multipliers_not_zero` (no pins) | IMODE 9 `lobatto` λ = IMODE 6 λ; also against APMonitor's `apm_lam.txt` for the probe's `plain` model (first 10 rows: 0.09586, 0.03448, …, −0.47928, …) to 1e-3, given its 250-iteration stop |
+| `test_imode9_pins_lobatto_equal_imode6` (`mv_fix`, `term_mv`, `term_ctl`, `state_tie`, `fv_tie`, `periodic_ctl`, `periodic_free0`) | `lobatto` matches simultaneous IMODE 6 objective and trajectory to 1e-7 |
+| `test_imode9_terminal_pin_radau_closed_form` | the closed forms of 9.1 through `m.solve()`, including pin multiplier `z` of `x_N` = 23.207403 (Radau) |
+| `test_imode8_free_initial_state` / `test_imode8_free_initial_lobatto_is_imode5` — data `3e^{−1.3t}`, `x_0` guess 1 | Radau: k = 1.3, `x_0` = 3 to 1e-6; `lobatto` matches simultaneous IMODE 5 |
+| `test_imode9_multipliers_equal_imode6` | IMODE 9 `lobatto` λ equals simultaneous IMODE 6 λ to 1e-6 |
 | `test_single_equals_multiple_with_pins` | every model above, 1e-5 |
 | `test_interior_pin_rejected` | `Connection(x, y, pos1=2, node1=2)` in IMODE 9 with NODES 3 → `shooting.interior_pin` |
 | `test_fv_periodic_row_dropped` | `periodic(f)` on an FV: same result as without it, in IMODE 6 and 9; log mentions the dropped row |
-| Update `test_sequential.py:159` | it asserts `shooting.pins` today; change to the new ids |
 
 ### 9.3 Corpus and performance
 
 - `examples/Energy_Dispatch.ipynb` (4 IMODE 6 models with `periodic`): switch to IMODE 9.
-  `lobatto` must equal the frozen IMODE 6 references. Record Radau versus `lobatto` objectives
+  `lobatto` must equal the simultaneous IMODE 6 solutions. Record Radau versus `lobatto` objectives
   and times for single and multiple shooting, with and without the periodic row, to measure
   §6's KKT border cost.
-- `test_fix_free.py`, `benchmark_jennings`, `fishing_optimization` (A-20 references): run as IMODE
-  9 with `lobatto`; they must equal their IMODE 6 references.
+- `test_fix_free.py`, `benchmark_jennings`, `fishing_optimization` (A-20 models): run as IMODE
+  9 with `lobatto`; they must equal their simultaneous IMODE 6 solutions.
 - Mutation check by hand (as in Phase 7): flip the sign of the tie-row Jacobian, and drop the
   `x_0` seed; the closed-form and FD tests must fail.
 
@@ -390,14 +352,13 @@ Reference values from the probe (NODES = 2, APMonitor IMODE 4–6) are in
 
 Where the implementation differs from the text above, this section wins.
 
-1. **Contract id.** §8 step 5 names A-37, which Phase 9 already uses (vsum, max2/min2/abs2). Pins
-   under shooting are **A-46**; A-36 gained a sentence on multipliers.
+1. **Contract id.** §8 step 5 originally listed A-37, which Phase 9 already uses (vsum,
+   max2/min2/abs2). Pins under shooting are **A-46**; A-36 gained a sentence on multipliers.
 2. **Sign of ζ** (§5 step 4). The code reports `ζ = ∇f + Jᵀλ = ∂L_T/∂x` at a fixed copy, split
    as `z_lower = max(ζ, 0)`, `z_upper = max(−ζ, 0)`. That is the sign that makes
    `∇f + Jᵀλ − z_L + z_U = 0` hold, the convention of every other bound multiplier, and it equals
-   `∂J*/∂v` (positive 23.207403 for `term_ctl`). The text's `−∂L_T/∂x` was a sign slip. The
-   simultaneous IMODE 4–6 path reports the same quantity (`filter.rs`
-   `fixed_variable_multipliers`).
+   `∂J*/∂v` (positive 23.207403 for `term_ctl`). The simultaneous IMODE 4–6 path reports the same
+   quantity (`filter.rs` `fixed_variable_multipliers`).
 3. **Seed skipping** (§3.5) is general: an interval sensitivity direction `θ_k` whose column of
    `dθ/dw` is zero (a pinned `s_k`, a fixed decision, a held input) is not integrated, and its
    sensitivity columns are zero (`integrate_interval_along`).
@@ -412,12 +373,10 @@ Where the implementation differs from the text above, this section wins.
    keeps the IVP path unchanged.
 5. **Freed parameters in IMODE 7** (`m.free(p)`) are not supported: the freed parameter becomes a
    variable of the DAE, which is then not square; the existing DAE check rejects it.
-6. **APMonitor's step-end pins.** On the probe, APMonitor applies a fix or tie at a step's end to
-   both nodes of the step (`term_ctl`: x_4 = x_5 = 1, u_5 = 1; `state_tie`: x_1 = x_4,
-   x_2 = x_5, u_2 = u_5), a more constrained problem than GEKKO's position (A-20). Our IMODE 6
-   and IMODE 9 `lobatto` agree with each other and have the lower objective (13.118777 vs
-   15.333564, 0.333944 vs 0.360403); the Radau `term_ctl` answer is checked against the closed
-   form instead. The other probe models agree with APMonitor to 1e-5.
+6. **Step-end pins (A-20).** A fix or tie at a grid position applies solely to that grid point's
+   variable copy in `T`. Simultaneous IMODE 6 and IMODE 9 `lobatto` agree with each other
+   (objective 13.118777 on `term_ctl`, 0.333944 on `state_tie`), and the Radau `term_ctl`
+   solution is validated against the analytical closed form.
 7. **FV periodic test** (§9.2). GEKKO 1.3.3's `periodic()` raises `TypeError` for an FV, so the
    test writes the same tie by hand, `Connection(f, f, pos1=1, pos2='end')`.
 8. **Closed form and DCOST.** GEKKO's default `DCOST = 1e-5` on an MV adds 2.5e-5 to the

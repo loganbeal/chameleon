@@ -127,7 +127,7 @@ class GKGlobalOptions():
         for attr, value in self.__dict__.items():
             # If the attribute is in the list of exceptions, do not print
             if(attr in global_options_inputs+global_options_inout):
-                result = result + "APM." + attr + " = " + str(value) + "\n"
+                result = result + attr + " = " + str(value) + "\n"
 
         return result
 

@@ -53,7 +53,6 @@ nav:
       - Options: guide/options.md
       - Supported features: guide/supported-features.md
       - Diagnostics: guide/diagnostics.md
-      - Differences from APMonitor: guide/apmonitor-differences.md
   - Reference:
       - Python API: guide/python-api.md
       - Performance: guide/performance.md
@@ -78,7 +77,6 @@ nav:
       - Expression grammar: architecture/expression-grammar.md
   - Compatibility:
       - Drop-in rate: compatibility/drop-in.md
-      - Reference agreement: compatibility/reference-agreement.md
       - Corpus report: compatibility/corpus-report.md
       - GEKKO 1.3.3 contracts: compatibility/gekko-1.3.3-integration-contracts.md
   - Project:

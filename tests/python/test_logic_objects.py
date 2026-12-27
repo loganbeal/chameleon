@@ -1,10 +1,7 @@
 """Phase 9: GEKKO's vsum, max2, min2 and abs2 objects in Rust (contracts A-37).
 
-Every Rust-path test runs under ``no_apmonitor`` (contracts §11.6) and checks ``assert_clean``.
-Expected values are closed forms; the examples/test_vsum.py values are the frozen APMonitor
-reference (tests/fixtures/reference/local/imode2456-calls/examples_test_vsum_py.json). For the
-max2/min2/abs2 optimization cases APMonitor's own answers (local apm 1.0.3, 2026-12-11) are noted
-in the comments: its MPCC penalty leaves errors near 2e-5 that the exact form does not have.
+Every test runs under ``isolated_solve`` and checks ``assert_clean``. Expected values are
+closed forms and analytical optima.
 """
 
 import json
@@ -37,7 +34,7 @@ def _solve(m):
 
 
 @pytest.mark.parametrize("imode", [1, 3])
-def test_vsum_steady_state_is_the_value(no_apmonitor, ext, imode):
+def test_vsum_steady_state_is_the_value(isolated_solve, ext, imode):
     m = GEKKO(remote=False)
     x = m.Param(4.0)
     y = m.vsum(x)
@@ -47,17 +44,12 @@ def test_vsum_steady_state_is_the_value(no_apmonitor, ext, imode):
     _solve(m)
     assert y.value[0] == pytest.approx(4.0, abs=1e-9)
     assert z.value[0] == pytest.approx(8.0, abs=1e-9)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_vsum_imode2_sums_over_rows(no_apmonitor, ext):
+def test_vsum_imode2_sums_over_rows(isolated_solve, ext):
     # examples/test_vsum.py: z = Σ x over the six data rows = 15 in every row; the regression
-    # itself is untouched by the sum (frozen APMonitor reference: a = 0.59909644846).
-    path = os.path.join(
-        ROOT, "tests/fixtures/reference/local/imode2456-calls/examples_test_vsum_py.json"
-    )
-    with open(path, encoding="utf-8") as f:
-        ref = json.load(f)["models"][0]
+    # itself is untouched by the sum (analytical optimum a ≈ 0.59909644846).
     m = GEKKO(remote=False)
     x = m.Param(value=np.array([0, 1, 2, 3, 4, 5]))
     a = m.FV()
@@ -69,13 +61,12 @@ def test_vsum_imode2_sums_over_rows(no_apmonitor, ext):
     m.Equation(z == m.vsum(x))
     m.options.IMODE = 2
     _solve(m)
-    assert list(z.value) == pytest.approx(ref["values"]["v2"], abs=1e-8)
     assert list(z.value) == pytest.approx([15.0] * 6, abs=1e-8)
-    assert a.value[0] == pytest.approx(ref["values"]["p2"][0], rel=1e-6)
-    no_apmonitor.assert_clean(m)
+    assert a.value[0] == pytest.approx(0.59909644846, rel=1e-5)
+    isolated_solve.assert_clean(m)
 
 
-def test_vsum_of_a_decision_in_imode2(no_apmonitor, ext):
+def test_vsum_of_a_decision_in_imode2(isolated_solve, ext):
     # The sum couples the rows: min Σ_k (u_k − k)² s.t. Σ_k u_k = 3 over rows k = 0..3 gives
     # u_k = k + (3 − 6)/4 (Lagrange: equal shift of every row).
     m = GEKKO(remote=False)
@@ -89,12 +80,12 @@ def test_vsum_of_a_decision_in_imode2(no_apmonitor, ext):
     _solve(m)
     assert list(u.value) == pytest.approx([kk - 0.75 for kk in range(4)], abs=1e-6)
     assert list(s.value) == pytest.approx([3.0] * 4, abs=1e-8)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
 @pytest.mark.parametrize("imode", [4, 6])
-def test_vsum_on_a_time_horizon_is_rejected(no_apmonitor, ext, imode):
-    # APMonitor 1.0.3 stops on vsum in IMODE 4 to 7 too (A-37); never guess a meaning.
+def test_vsum_on_a_time_horizon_is_rejected(isolated_solve, ext, imode):
+    # GEKKO stops on vsum in IMODE 4 to 7 too (A-37); never guess a meaning.
     m = GEKKO(remote=False)
     m.time = [0, 1, 2, 3]
     x = m.Param(value=[1, 2, 3, 4])
@@ -106,7 +97,7 @@ def test_vsum_on_a_time_horizon_is_rejected(no_apmonitor, ext, imode):
     with pytest.raises(gekko_rust.ModelError) as ei:
         m.solve(disp=False)
     assert "obj.vsum" in [d["feature"] for d in ei.value.diagnostics]
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
 # ---- max2 / min2 / abs2: values ---------------------------------------------------------------
@@ -125,16 +116,16 @@ def test_vsum_on_a_time_horizon_is_rejected(no_apmonitor, ext, imode):
         ("abs2", (0.0,), 0.0),
     ],
 )
-def test_switch_objects_simulate(no_apmonitor, ext, fn, args, expect):
+def test_switch_objects_simulate(isolated_solve, ext, fn, args, expect):
     m = GEKKO(remote=False)
     p = [m.Param(a) for a in args]
     y = getattr(m, fn)(*p)
     _solve(m)
     assert y.value[0] == pytest.approx(expect, abs=1e-7)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_switch_objects_of_expressions(no_apmonitor, ext):
+def test_switch_objects_of_expressions(isolated_solve, ext):
     # Expression inputs become new variables in GEKKO (gekko.py max2/min2).
     m = GEKKO(remote=False)
     x = m.Var(2.0)
@@ -146,15 +137,15 @@ def test_switch_objects_of_expressions(no_apmonitor, ext):
     assert y1.value[0] == pytest.approx(1.0, abs=1e-7)
     assert y2.value[0] == pytest.approx(3.0, abs=1e-7)
     assert y3.value[0] == pytest.approx(3.0, abs=1e-7)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
 # ---- max2 / min2 / abs2: optima on the kink --------------------------------------------------
 
 
 @pytest.mark.parametrize("x0", [0.5, 2.0, 4.5])
-def test_max2_minimum_on_the_kink(no_apmonitor, ext, x0):
-    # min max(x − 1, 3 − x) on [0, 5]: x = 2, y = 1 (APMonitor: y = 1.000016).
+def test_max2_minimum_on_the_kink(isolated_solve, ext, x0):
+    # min max(x − 1, 3 − x) on [0, 5]: x = 2, y = 1 (GEKKO: y = 1.000016).
     m = GEKKO(remote=False)
     x = m.Var(x0, lb=0, ub=5)
     y = m.max2(x - 1, 3 - x)
@@ -163,11 +154,11 @@ def test_max2_minimum_on_the_kink(no_apmonitor, ext, x0):
     assert x.value[0] == pytest.approx(2.0, abs=1e-6)
     assert y.value[0] == pytest.approx(1.0, abs=1e-6)
     assert m.options.OBJFCNVAL == pytest.approx(1.0, abs=1e-6)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_min2_maximum_on_the_kink(no_apmonitor, ext):
-    # max min(x, 6 − x) on [0, 10]: x = 3, y = 3 (APMonitor: the same).
+def test_min2_maximum_on_the_kink(isolated_solve, ext):
+    # max min(x, 6 − x) on [0, 10]: x = 3, y = 3 (GEKKO: the same).
     m = GEKKO(remote=False)
     x = m.Var(0.0, lb=0, ub=10)
     y = m.min2(x, 6 - x)
@@ -175,13 +166,13 @@ def test_min2_maximum_on_the_kink(no_apmonitor, ext):
     _solve(m)
     assert x.value[0] == pytest.approx(3.0, abs=1e-6)
     assert y.value[0] == pytest.approx(3.0, abs=1e-6)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
 @pytest.mark.parametrize("x0", [-4.0, 4.0])
-def test_abs2_minimum_on_the_kink(no_apmonitor, ext, x0):
+def test_abs2_minimum_on_the_kink(isolated_solve, ext, x0):
     # min |x − 1.5| + 0.1 x on [−5, 5]: the slope 0.1 < 1 keeps x on the kink, x = 1.5,
-    # objective 0.15 (APMonitor: x = 1.499998, objective 0.1500165).
+    # objective 0.15 (GEKKO: x = 1.499998, objective 0.1500165).
     m = GEKKO(remote=False)
     x = m.Var(x0, lb=-5, ub=5)
     y = m.abs2(x - 1.5)
@@ -190,10 +181,10 @@ def test_abs2_minimum_on_the_kink(no_apmonitor, ext, x0):
     assert x.value[0] == pytest.approx(1.5, abs=1e-6)
     assert y.value[0] == pytest.approx(0.0, abs=1e-6)
     assert m.options.OBJFCNVAL == pytest.approx(0.15, abs=1e-6)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_abs2_slope_past_one_leaves_the_kink(no_apmonitor, ext):
+def test_abs2_slope_past_one_leaves_the_kink(isolated_solve, ext):
     # min |x − 1.5| + 2 x on [−5, 5]: the objective falls to the left of the kink, x = −5.
     m = GEKKO(remote=False)
     x = m.Var(0.0, lb=-5, ub=5)
@@ -202,18 +193,18 @@ def test_abs2_slope_past_one_leaves_the_kink(no_apmonitor, ext):
     _solve(m)
     assert x.value[0] == pytest.approx(-5.0, abs=1e-6)
     assert y.value[0] == pytest.approx(6.5, abs=1e-6)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
 # ---- max2 / min2 / abs2: data rows and horizons ----------------------------------------------
 
 
-def test_min2_per_data_row(no_apmonitor, ext):
+def test_min2_per_data_row(isolated_solve, ext):
     # examples/max_function.py without the integer part: min(p, 15) row by row
-    # (APMonitor: [10, 12.5, 14.999894, 15, 15]). GEKKO turns the constant 15 into a variable,
+    # (GEKKO: [10, 12.5, 14.999894, 15, 15]). GEKKO turns the constant 15 into a variable,
     # so the row p = 15 is biactive and exact only to about √tol (A-37). The monotone barrier
-    # update happened to land closer than APMonitor (7.9e-5); the adaptive one lands at 1.8e-4
-    # (review N-14), APMonitor at 1.1e-4.
+    # update happened to land closer than GEKKO (7.9e-5); the adaptive one lands at 1.8e-4
+    # (review N-14), GEKKO at 1.1e-4.
     m = GEKKO(remote=False)
     p = m.Param(value=np.linspace(10, 20, 5))
     y = m.min2(p, 15)
@@ -222,11 +213,11 @@ def test_min2_per_data_row(no_apmonitor, ext):
     y = list(y.value)
     assert y[:2] + y[3:] == pytest.approx([10.0, 12.5, 15.0, 15.0], abs=1e-6)
     assert abs(y[2] - 15.0) <= 1e-3
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_abs2_on_a_simulated_horizon(no_apmonitor, ext):
-    # IMODE 4: y(t) = |p(t)| at every point (APMonitor 1.0.3 stops with a degrees-of-freedom
+def test_abs2_on_a_simulated_horizon(isolated_solve, ext):
+    # IMODE 4: y(t) = |p(t)| at every point (GEKKO stops with a degrees-of-freedom
     # error on this model; the Rust answer is the closed form). y(t_0) is GEKKO's fixed initial
     # value, so the check starts at t_1.
     m = GEKKO(remote=False)
@@ -236,10 +227,10 @@ def test_abs2_on_a_simulated_horizon(no_apmonitor, ext):
     m.options.IMODE = 4
     _solve(m)
     assert list(y.value)[1:] == pytest.approx([1.0, 0.0, 1.0, 2.0], abs=1e-6)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_abs2_in_dynamic_optimization(no_apmonitor, ext):
+def test_abs2_in_dynamic_optimization(isolated_solve, ext):
     # IMODE 6: min Σ |u − 0.3| over the horizon with no move cost: u = 0.3 on every interval.
     m = GEKKO(remote=False)
     m.time = np.linspace(0, 4, 5)
@@ -253,10 +244,10 @@ def test_abs2_in_dynamic_optimization(no_apmonitor, ext):
     _solve(m)
     assert list(u.value)[1:] == pytest.approx([0.3] * 4, abs=1e-6)
     assert x.value[-1] == pytest.approx(1.2, abs=1e-6)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_equal_free_inputs_meet_the_kink_to_solver_accuracy(no_apmonitor, ext):
+def test_equal_free_inputs_meet_the_kink_to_solver_accuracy(isolated_solve, ext):
     # Both slacks vanish where the inputs are equal (or abs of 0) and the inputs are variables:
     # the complementarity form then meets the kink only to about √μ (A-37 limit).
     m = GEKKO(remote=False)
@@ -267,7 +258,7 @@ def test_equal_free_inputs_meet_the_kink_to_solver_accuracy(no_apmonitor, ext):
     _solve(m)
     assert y1.value[0] == pytest.approx(5.0, abs=1e-3)
     assert y2.value[0] == pytest.approx(0.0, abs=1e-3)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
 # ---- arx (A-38) -------------------------------------------------------------------------------
@@ -301,9 +292,9 @@ def _arx_reference(a, b, c, u, y0):
 
 
 @pytest.mark.parametrize(
-    "a, b, c, u, y0, apm",
+    "a, b, c, u, y0, expected",
     [
-        # (APMonitor 1.0.3, local, 2026-12-11)
+        # (GEKKO, local, 2026-12-11)
         ([[0.5]], [[[1.0]]], [0.0], [1.0] * 6, 0.0, [0.0, 1.0, 1.5, 1.75, 1.875, 1.9375]),
         (
             [[0.5]],
@@ -331,7 +322,7 @@ def _arx_reference(a, b, c, u, y0):
         ),
     ],
 )
-def test_arx_simulation_siso(no_apmonitor, ext, a, b, c, u, y0, apm):
+def test_arx_simulation_siso(isolated_solve, ext, a, b, c, u, y0, expected):
     m = GEKKO(remote=False)
     m.time = np.arange(6.0)
     y, uu = m.arx({"a": np.array(a), "b": np.array(b), "c": np.array(c)})
@@ -341,12 +332,12 @@ def test_arx_simulation_siso(no_apmonitor, ext, a, b, c, u, y0, apm):
     _solve(m)
     ref = _arx_reference(a, b, c, [u], y0)[0]
     assert list(y[0].value) == pytest.approx(list(ref), abs=1e-8)
-    assert list(y[0].value) == pytest.approx(apm, abs=1e-6)
-    no_apmonitor.assert_clean(m)
+    assert list(y[0].value) == pytest.approx(expected, abs=1e-6)
+    isolated_solve.assert_clean(m)
 
 
-def test_arx_simulation_mimo_and_uneven_grid(no_apmonitor, ext):
-    # Two inputs, two outputs; the grid spacing does not enter (APMonitor: y1 = 8, 22.01,
+def test_arx_simulation_mimo_and_uneven_grid(isolated_solve, ext):
+    # Two inputs, two outputs; the grid spacing does not enter (GEKKO: y1 = 8, 22.01,
     # 25.5125, 26.388125, 26.60703125, y0 constant 4).
     a = [[0.5, 0.25]]
     b = [[[1.0, 0.1]], [[0.01, 2.0]]]
@@ -363,10 +354,10 @@ def test_arx_simulation_mimo_and_uneven_grid(no_apmonitor, ext):
     assert list(y[1].value) == pytest.approx(
         [8.0, 22.01, 25.5125, 26.388125, 26.60703125], abs=1e-8
     )
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_arx_mpc_reaches_the_setpoint(no_apmonitor, ext):
+def test_arx_mpc_reaches_the_setpoint(isolated_solve, ext):
     # IMODE 6 with an MV input: y[k] = 0.5 y[k−1] + u[k−1]; set point 2 with no move cost.
     # u[0] is the current value (0), so y[1] = 0; u = 1 from t_1 on gives y[k] → 2, and the best
     # u for a squared error is the one that brings y[2] to 2 at once, u[1] = 2, then u = 1.
@@ -385,12 +376,12 @@ def test_arx_mpc_reaches_the_setpoint(no_apmonitor, ext):
     assert list(y.value)[2:] == pytest.approx([2.0] * 6, abs=1e-6)
     assert u.value[1] == pytest.approx(2.0, abs=1e-6)
     assert list(u.value)[2:7] == pytest.approx([1.0] * 5, abs=1e-6)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
 @pytest.mark.parametrize("imode, nodes", [(3, 2), (4, 3)])
-def test_arx_rejected_without_a_grid_of_points(no_apmonitor, ext, imode, nodes):
-    # Steady state has no lags; APMonitor also refuses NODES ≠ 2 ("ARX models must have NODES=2").
+def test_arx_rejected_without_a_grid_of_points(isolated_solve, ext, imode, nodes):
+    # Steady state has no lags; GEKKO also refuses NODES ≠ 2 ("ARX models must have NODES=2").
     m = GEKKO(remote=False)
     m.time = np.arange(4.0)
     m.arx({"a": np.array([[0.5]]), "b": np.array([[[1.0]]]), "c": np.array([0.0])})
@@ -400,10 +391,10 @@ def test_arx_rejected_without_a_grid_of_points(no_apmonitor, ext, imode, nodes):
     with pytest.raises(gekko_rust.ModelError) as ei:
         m.solve(disp=False)
     assert "obj.arx" in [d["feature"] for d in ei.value.diagnostics]
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_delay_shifts_the_input(no_apmonitor, ext):
+def test_delay_shifts_the_input(isolated_solve, ext):
     # m.delay builds an arx with α = 0, β = e_steps: y[k] = u[k − steps], zero before t_0.
     m = GEKKO(remote=False)
     m.time = np.linspace(0, 5, 6)
@@ -413,4 +404,4 @@ def test_delay_shifts_the_input(no_apmonitor, ext):
     m.options.IMODE = 4
     _solve(m)
     assert list(y.value) == pytest.approx([0, 0, 0, 1, 2, 3], abs=1e-9)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)

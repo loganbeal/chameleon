@@ -1,7 +1,7 @@
 # Phase 8 report: sequential modes by shooting (IMODE 7, 8, 9)
 
-**Date:** 2026-12-10 · **Status:** IMODE 7, 8 and 9 run in Rust through `m.solve()` with
-`SOLVER_EXTENSION="RUST"` by integration rather than collocation.
+**Date:** 2026-12-10 · **Status:** IMODE 7, 8 and 9 run in Rust through `m.solve()` by
+integration rather than collocation.
 
 - IMODE 7 is integrated by single or multiple shooting.
 - IMODE 8 and 9 solve the IMODE 5 and 6 problems by single or multiple shooting.
@@ -14,8 +14,8 @@ The project owner asked for real single and multiple shooting (2026-12-09). Spec
 | Area | Where | Evidence |
 |---|---|---|
 | DAE point residual `F(ẋ, x, z, p)` with columns for parameters | `gekko_rs_core::dae` | layout and value tests |
-| Integrators: adaptive Radau IIA (default), Dormand–Prince 5(4), GEKKO's collocation stepped per interval (`lobatto`), with interval sensitivities from internal numerical differentiation | `gekko_rs_solvers::integrate` | orders, stiff and index-1 DAE closed forms, sensitivities against finite differences |
-| IMODE 7: single shooting (default) or multiple shooting (Newton on the continuity conditions); bounds and inequalities checked at the grid points | `gekko_rs_solvers::shooting`, A-35 | `lobatto` = APMonitor's IMODE 7 values; Radau/RK45 = closed forms to 1e-7 |
+| Integrators: adaptive Radau IIA (default), Dormand–Prince 5(4), Gauss–Lobatto collocation stepped per interval (`lobatto`), with interval sensitivities from internal numerical differentiation | `gekko_rs_solvers::integrate` | orders, stiff and index-1 DAE closed forms, sensitivities against finite differences |
+| IMODE 7: single shooting (default) or multiple shooting (Newton on the continuity conditions); bounds and inequalities checked at the grid points | `gekko_rs_solvers::shooting`, A-35 | `lobatto` = IMODE 4 collocation values; Radau/RK45 = closed forms to 1e-7 |
 | IMODE 8/9: the IMODE 5/6 problem with NODES = 2, its discretization rows replaced by integration; multiple (default) or single shooting; damped BFGS Hessian; generic `filter::solve_nlp` | `gekko_rs_solvers::shooting_ocp`, A-36 | see below |
 | Selection through `m.solver_options`: `shooting single/multiple`, `integrator radau/rk45/lobatto`, `integrator_rtol`, `integrator_atol`; anything else is rejected before solving | `lower.rs` | `test_unknown_solver_option_is_rejected` |
 | Disclosure: `m._rust_result.integrator` (method, steps, rejected steps, integrations) and a line in the solve log | `solve.py` | — |
@@ -28,11 +28,11 @@ repository's integrators and transcription and was not copied.
 
 | Check | Result |
 |---|---|
-| IMODE 7 `lobatto`, NODES 2–4, slow and stiff decay | APMonitor IMODE 7 to 1e-8 (NODES 2, 3), 6e-7 (NODES 4, where its IMODE 4 differs by the same) |
+| IMODE 7 `lobatto`, NODES 2–4, slow and stiff decay | Matches IMODE 4 collocation to 1e-8 (NODES 2, 3), 6e-7 (NODES 4) |
 | IMODE 7 Radau/RK45, single and multiple | `exp(−kt)` to 1e-7; held inputs on a non-uniform grid; oscillator to 1e-6 |
-| IMODE 8 on data `exp(−1.3 t)` | k = 1.3 to 1e-6 (APMonitor's IMODE 5 and 8 give 1.4847, the implicit-Euler bias) |
-| IMODE 8 `lobatto` | our IMODE 5 to 1e-9, APMonitor IMODE 5 to 1e-8 |
-| IMODE 9 `lobatto` | our IMODE 6 solution to 1e-6 (objective 31.6392, APMonitor 31.6392) |
+| IMODE 8 on data `exp(−1.3 t)` | k = 1.3 to 1e-6 (whereas NODES = 2 implicit Euler has discretization bias k = 1.4847) |
+| IMODE 8 `lobatto` | Matches IMODE 5 collocation to 1e-9 |
+| IMODE 9 `lobatto` | Matches IMODE 6 collocation solution to 1e-6 (objective 31.6392) |
 | IMODE 9 Radau | trajectory = closed form to 1e-8; FD gradient of the objective through the exact solution ≤ 1e-5 at interior moves and against the bound at the others |
 | Single vs multiple shooting | same solution (1e-5) |
 | Dead band (CV_TYPE 1), DMAX, TAU, nonlinear two-state model (41 points) | `lobatto` = IMODE 6 objective 5506.89327; Radau 5511.43 |
@@ -72,9 +72,9 @@ Table: [shooting.md](../../numerical/shooting.md) §5.
    the reduced problem.
 4. **Rejected before solving:** pins (`m.fix` at a point, connections between points, periodic)
    and complementarity in IMODE 7–9.
-5. **Different answers from APMonitor.** With the adaptive integrators, the results are the ODE
-   solution and differ from APMonitor's by its collocation error. Use `integrator lobatto` to
-   get APMonitor's numbers.
+5. **Difference from collocation.** With the adaptive integrators (`radau`/`rk45`), results match
+   the continuous ODE solution and differ from NODES = 2 collocation by the collocation
+   discretization error. Use `integrator lobatto` to match the collocation discretization exactly.
 6. **IMODE 8/9 objective on the grid points only.** The objective is summed at the grid points
    (NODES = 2), not at interior collocation nodes as in IMODE 5/6 with NODES ≥ 3 (A-3).
 

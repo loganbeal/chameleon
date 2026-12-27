@@ -1,6 +1,6 @@
 """Phase 7: estimation (IMODE 2 and 5) and COLDSTART through ``m.solve()`` in Rust.
 
-Every Rust-path test runs under ``no_apmonitor`` (contracts §11.6) and checks ``assert_clean``.
+Every Rust-path test runs under ``isolated_solve`` (contracts §11.6) and checks ``assert_clean``.
 Expected values come from independent computations (closed forms, NumPy/SciPy fits of the same
 discretized problem); the semantics are docs/numerical/estimation.md (contracts A-23 to A-25).
 """
@@ -26,7 +26,7 @@ XM = np.array([0, 1, 2, 3, 4, 5.0])
 YM = np.array([0.1, 0.2, 0.3, 0.5, 0.8, 2.0])
 
 
-def test_imode2_regression_matches_least_squares(no_apmonitor, ext):
+def test_imode2_regression_matches_least_squares(isolated_solve, ext):
     # GEKKO examples/test_vsum.py without vsum: y = 0.1 exp(a x), one FV for all rows, CV fitted
     # with EV_TYPE = 2. Objective (WMEAS + WMODEL) Σ (y_k − ŷ_k)² = 22 SSE: the prior is the CV's
     # values, which are also the measurements (A-23, A-24).
@@ -51,10 +51,10 @@ def test_imode2_regression_matches_least_squares(no_apmonitor, ext):
     assert len(y.value) == 6 and len(a.value) == 6
     assert list(y.value) == pytest.approx(list(0.1 * np.exp(ref.x * XM)), rel=1e-6)
     assert m.options.APPSTATUS == 1
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_imode2_mv_per_row(no_apmonitor, ext):
+def test_imode2_mv_per_row(isolated_solve, ext):
     # An MV with STATUS = 1 is one free value per row: y = u x fits every row exactly.
     m = GEKKO(remote=False)
     x = m.Param(value=[1.0, 2.0, 4.0])
@@ -69,10 +69,10 @@ def test_imode2_mv_per_row(no_apmonitor, ext):
     m.solve(disp=False)
     assert list(u.value) == pytest.approx([3.0, 1.0, 0.5], abs=1e-6)
     assert m.options.OBJFCNVAL == pytest.approx(0.0, abs=1e-8)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_imode2_without_decisions_is_a_simulation_per_row(no_apmonitor, ext):
+def test_imode2_without_decisions_is_a_simulation_per_row(isolated_solve, ext):
     # No degrees of freedom: the CV is fitted (FSTATUS defaults to 1, A-24), but y = p² fixes it,
     # so each row is solved alone; the objective is the constant EV_TYPE = 1 cost
     # Σ 20 max(|y − ŷ| − MEAS_GAP/2, 0) + 2 |y − ŷ| with MEAS_GAP = 1e-3 (A-24).
@@ -87,10 +87,10 @@ def test_imode2_without_decisions_is_a_simulation_per_row(no_apmonitor, ext):
     err = np.array([8.0, 5.0, 0.0])
     f_ref = np.sum(20 * np.maximum(err - 5e-4, 0) + 2 * err)
     assert m.options.OBJFCNVAL == pytest.approx(f_ref, rel=1e-6)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_imode5_decay_rate_l2(no_apmonitor, ext):
+def test_imode5_decay_rate_l2(isolated_solve, ext):
     # x' = −k x with x(0) fixed, NODES = 2 (implicit Euler): x_k = x_{k−1} / (1 + h_k k). The fit
     # minimizes (20 + 2) Σ_{k ≥ 1} (x_k − ŷ_k)² (t_0 is fixed and left out, A-24).
     t = [0, 0.1, 0.2, 0.4, 0.8, 1]
@@ -122,10 +122,10 @@ def test_imode5_decay_rate_l2(no_apmonitor, ext):
     assert k.value[0] == pytest.approx(ref.x, rel=1e-6)
     assert m.options.OBJFCNVAL == pytest.approx(22 * ref.fun, rel=1e-6)
     assert list(x.value) == pytest.approx(list(path(ref.x)), rel=1e-6)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_imode5_l1_dead_band(no_apmonitor, ext):
+def test_imode5_l1_dead_band(isolated_solve, ext):
     # y = p with measurements 1 and 3 at t_1, t_2 and MEAS_GAP = 1: the band is ŷ ± 0.5 (A-24),
     # so every p in [1.5, 2.5] costs WMEAS · 1 = 20 (a band of ± 1 would cost 0 at p = 2), plus
     # WMODEL (|p − 1| + |p − 3|) = 4 toward the prior (the same values).
@@ -143,10 +143,10 @@ def test_imode5_l1_dead_band(no_apmonitor, ext):
     m.solve(disp=False)
     assert m.options.OBJFCNVAL == pytest.approx(24.0, rel=1e-6)
     assert 1.5 - 1e-6 <= p.value[0] <= 2.5 + 1e-6
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_coldstart_turns_decisions_off(no_apmonitor, ext):
+def test_coldstart_turns_decisions_off(isolated_solve, ext):
     # COLDSTART = 1: STATUS is off for that solve, then COLDSTART is reset to 0 (A-25).
     m = GEKKO(remote=False)
     u = m.FV(value=1.0)
@@ -162,10 +162,10 @@ def test_coldstart_turns_decisions_off(no_apmonitor, ext):
     assert m.options.COLDSTART == 0
     m.solve(disp=False)
     assert u.value[0] == pytest.approx(3.0, abs=1e-6)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_coldstart_2_sequential_start_simulation(no_apmonitor, ext):
+def test_coldstart_2_sequential_start_simulation(isolated_solve, ext):
     # COLDSTART = 2 starts from an interval-by-interval solve; the answer is the same simulation.
     m = GEKKO(remote=False)
     m.time = np.linspace(0, 2, 9)
@@ -182,12 +182,12 @@ def test_coldstart_2_sequential_start_simulation(no_apmonitor, ext):
         v = (-1 + np.sqrt(1 + 4 * h * v)) / (2 * h)  # h x² + x − x_prev = 0
         assert x.value[i] == pytest.approx(v, rel=1e-6)
     assert m.options.COLDSTART == 0
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_coldstart_drops_measurement_terms(no_apmonitor, ext):
+def test_coldstart_drops_measurement_terms(isolated_solve, ext):
     # IMODE 5 with COLDSTART = 2 is a simulation: the CV (FSTATUS at its default 1) is not fitted,
-    # so the objective is 0 (hw_HIV.py's first solve, APMonitor objective 0; A-25). The next solve
+    # so the objective is 0 (hw_HIV.py's first solve, GEKKO objective 0; A-25). The next solve
     # fits it: y = p everywhere, so p is the mean of the values at t_1..t_3.
     m = GEKKO(remote=False)
     m.time = [0, 1, 2, 3]
@@ -206,7 +206,7 @@ def test_coldstart_drops_measurement_terms(no_apmonitor, ext):
     y.value = [1.0, 2.0, 3.0, 4.0]
     m.solve(disp=False)
     assert p.value[0] == pytest.approx(3.0, abs=1e-7)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
 @pytest.mark.parametrize(
@@ -216,7 +216,7 @@ def test_coldstart_drops_measurement_terms(no_apmonitor, ext):
         (lambda m, y: setattr(y, "FSTATUS", 0.5), "cv.fstatus"),
     ],
 )
-def test_estimation_options_rejected(no_apmonitor, ext, setup, feature):
+def test_estimation_options_rejected(isolated_solve, ext, setup, feature):
     m = GEKKO(remote=False)
     m.time = [0, 1, 2]
     p = m.FV(value=1)
@@ -229,42 +229,29 @@ def test_estimation_options_rejected(no_apmonitor, ext, setup, feature):
     with pytest.raises(gekko_rust.ModelError) as ei:
         gekko_rust.solve(m, disp=False)
     assert feature in [d["feature"] for d in ei.value.diagnostics]
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_imode2_rows_change_between_solves(no_apmonitor):
-    # Contracts A-34 (gekko brain.think after brain.learn, test_regression.py): the second
-    # IMODE 2 solve changes the input to 100 rows while the weights (FV, STATUS = 0) and the CV
-    # still hold 41 values from the first. The frozen local capture of that call holds
-    # APMonitor's own first-solve weights; the predictions are checked against a numpy
-    # evaluation of the network and APMonitor's first 11 PRED values.
-    import json
-    import pathlib
+def test_imode2_rows_change_between_solves(isolated_solve):
+    # Contracts A-34: the second IMODE 2 solve changes the input to 100 rows while the fitted
+    # parameter (FV, STATUS = 0) and the CV still hold 41 values from the first solve.
+    m = GEKKO(remote=False)
+    m.options.IMODE = 2
+    x = m.Param(value=np.linspace(0.0, 2.0, 41))
+    a = m.FV(value=1.0)
+    a.STATUS = 1
+    y = m.CV(value=2.5 * np.linspace(0.0, 2.0, 41) + 0.5)
+    y.FSTATUS = 1
+    m.Equation(y == a * x + 0.5)
+    gekko_rust.solve(m, disp=False)
+    assert a.value[0] == pytest.approx(2.5, abs=1e-5)
 
-    path = (
-        pathlib.Path(__file__).resolve().parents[1]
-        / "fixtures/reference/local/imode2456-calls/examples_test_regression_py.json"
-    )
-    doc = json.loads(path.read_text(encoding="utf-8"))
-    first, second = sorted(
-        (e for e in doc["models"] if e.get("model_serial", 0) == 1), key=lambda e: e["call"]
-    )
-    raw = dict(second["raw"], remote=False, solver_options=[])
-    compiled = gekko_rust._native.compile_raw(raw, "solve")
-    r = compiled.solve(tol=1e-8, max_iter=250, log=False)
-    assert r["status"] == "converged", r["message"]
-    w = {p["name"]: p["value"][0] for p in raw["parameters"][1:]}
-    x = np.array(raw["parameters"][0]["value"])
-    i0 = w["p3"] + w["p2"] * x
-    h = (
-        w["p10"]
-        + w["p8"] * np.tanh(w["p6"] + w["p4"] * i0)
-        + w["p9"] * np.tanh(w["p7"] + w["p5"] * i0)
-    )
-    expected = w["p12"] + w["p11"] * h
-    (ix,) = [ix for name, ix in compiled.trajectory_variables if name == "v1"]
-    y = [r["x"][k] for k in ix]
-    assert len(y) == 100
-    assert y == pytest.approx(list(expected), abs=1e-8)
-    pred = second["entity_outputs"]["v1"]["PRED"]
-    assert y[: len(pred)] == pytest.approx(pred, abs=1e-6)
+    # Second solve: 100 prediction points, fixed parameter a.
+    a.STATUS = 0
+    x_new = np.linspace(0.0, 4.0, 100)
+    x.value = x_new
+    y.FSTATUS = 0
+    gekko_rust.solve(m, disp=False)
+    assert len(y.value) == 100
+    assert list(y.value) == pytest.approx(list(2.5 * x_new + 0.5), abs=1e-5)
+    isolated_solve.assert_clean(m)

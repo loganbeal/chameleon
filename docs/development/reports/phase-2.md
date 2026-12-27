@@ -89,8 +89,8 @@ The scan found 139 models that call `solve()`.
   [corpus-execution.md](../../compatibility/corpus-execution.md) and
   `tests/python/test_corpus_upstream.py` (674/674 strings parse; 87 models match an independent
   evaluator).
-- **P2-R, frozen APMonitor reference fixtures:** needs a separately labelled reference
-  environment (ADR-0011). Not started.
+- **P2-R, independent corpus verification baseline:** KKT and analytical verification harness.
+  Not started.
 - **P2-S:** MPC option semantics, part 2. Not started.
 - No parameter sensitivities yet. Complex-step validation was not used (spec §6.3 allows FD).
 - CI has still not run on GitHub; Windows and macOS are unverified.

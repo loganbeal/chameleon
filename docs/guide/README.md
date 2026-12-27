@@ -1,7 +1,7 @@
 # GEKKO-RS user guide
 
-GEKKO-RS solves [GEKKO](https://github.com/BYU-PRISM/GEKKO) 1.3.3 models in Rust, inside your
-Python process, without APMonitor. This guide is for people who use GEKKO and want to run their
+GEKKO-RS solves [GEKKO](https://github.com/BYU-PRISM/GEKKO) 1.3.3 models in Rust, directly inside your
+Python process. This guide is for people who use GEKKO and want to run their
 models on GEKKO-RS, and for Rust developers who want the solver without Python.
 
 ## Read in this order
@@ -14,14 +14,13 @@ models on GEKKO-RS, and for Rust developers who want the solver without Python.
 | 4. [Options](options.md) | Every GEKKO option: honoured, ignored or rejected, with the exact error messages |
 | 5. [Supported features](supported-features.md) | Entities, functions, objects and modes, with the compatibility measurements |
 | 6. [Diagnostics and troubleshooting](diagnostics.md) | Exceptions, `gekko_rust.check`, the iteration log, `m._rust_result`, and what to try when a model fails |
-| 7. [Differences from APMonitor](apmonitor-differences.md) | Where results can differ from GEKKO's default backend, and why |
 
 ## Reference
 
 | Page | Contents |
 |---|---|
 | [Python API](python-api.md) | Every public function, class and exception in `gekko_rust` |
-| [Performance](performance.md) | Benchmark method and results against APMonitor |
+| [Performance](performance.md) | Benchmark method and timing results |
 | [Using GEKKO-RS from Rust](rust-api.md) | Building, differentiating and solving models with the Rust crates |
 
 ## Background and internals
@@ -33,7 +32,7 @@ GEKKO-RS, but it explains how and why things work the way they do.
 |---|---|
 | [`numerical/`](../numerical/) | The mathematics: interior point, filter line search, collocation, shooting, automatic differentiation, integer variables, estimation, MPC option semantics, each with literature references |
 | [`architecture/`](../architecture/) | Layers, crates, the direct-AST model schema (ADR-0018) and legacy expression grammar reference |
-| [`compatibility/`](../compatibility/) | The support manifest, the GEKKO 1.3.3 integration contracts and assumptions, and the generated drop-in and reference-agreement reports |
+| [`compatibility/`](../compatibility/) | The support manifest, the GEKKO 1.3.3 integration contracts and assumptions, and the generated drop-in report |
 | [`decisions/`](../decisions/README.md) | Architecture decision records (ADRs) |
 | [`development/`](../development/) | Roadmap, phase reports and reviews |
 | [`SPEC.md`](../SPEC.md) | The engineering specification |

@@ -101,7 +101,7 @@ def _is_gekko(t):
     suppress_health_check=[HealthCheck.function_scoped_fixture, HealthCheck.too_slow],
 )
 @given(trees(5))
-def test_random_expression_matches_float(no_apmonitor, tree):
+def test_random_expression_matches_float(isolated_solve, tree):
     # constant-only subtrees must still involve a GEKKO object overall
     assume(_is_gekko(tree))
     try:
@@ -121,4 +121,4 @@ def test_random_expression_matches_float(no_apmonitor, tree):
     c = compile_model(m)
     actual = c.evaluate_constraints()[0]
     assert abs(actual - expected) <= 1e-9 * max(1.0, abs(expected)), (actual, expected, tree)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)

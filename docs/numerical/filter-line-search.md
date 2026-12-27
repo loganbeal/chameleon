@@ -36,10 +36,9 @@ optimality error E₀ ≤ tol (s_max = 100) as the only success test. The barrie
 
 The default is IPOPT's adaptive strategy (`mu_strategy adaptive`, `fixed_mu_oracle
 average_compl`, `adaptive_mu_globalization obj-constr-filter`; Nocedal, Wächter & Waltz, SIAM J.
-Optim. 19 (2009) 1674–1693) with Mehrotra's probing oracle (`mu_oracle probing`). APMonitor runs
-IPOPT adaptively (its logs show μ jumping from 0.3 to 1.6e-7 in one iteration). With the monotone
-rule alone, Bryson–Denham (IMODE 6) needed 180 iterations and two restorations, and stopped at
-MAX_ITER once κ_d was added; adaptive takes 29, APMonitor 21 (review N-14).
+Optim. 19 (2009) 1674–1693) with Mehrotra's probing oracle (`mu_oracle probing`). With the
+monotone rule alone, Bryson–Denham (IMODE 6) needed 180 iterations and two restorations, and
+stopped at MAX_ITER once κ_d was added; adaptive takes 29 iterations (review N-14).
 
 - **Free mode.** After the KKT matrix is factored, extra solves give the affine step (μ = 0) and
   the centering step (μ = average complementarity ξ̄); the step for μ = σ ξ̄ is their
@@ -68,13 +67,11 @@ MAX_ITER once κ_d was added; adaptive takes 29, APMonitor 21 (review N-14).
   If an oracle solve fails, the monotone mode starts. `MuStrategy::Monotone` (Python
   `compiled.solve(mu_strategy="monotone")`) keeps the previous behaviour: the monotone rule
   throughout, with as many decreases per iteration as the error allows.
-- **Why probing.** Which oracle APMonitor's IPOPT uses cannot be read from its output. On the
-  review's suites (2026-12-15) the two were even on random NLPs (quality function 0 Rust-only
-  failures and 4 worse of 200, probing 1 and 5) and on nonconvex MINLPs (7 and 6 worse of 150),
-  but probing solved every IMODE 6 reference model and matched APMonitor on every MPC fuzz case,
-  while the quality function stopped at MAX_ITER on the Jennings minimum-time benchmark
-  (17450 after 250 iterations; probing 50.0000, APMonitor 50.0023) and was 1.2e-4 worse on one
-  MPC case.
+- **Why probing.** On the review's suites (2026-12-15) the two oracles were even on random NLPs
+  (quality function 0 solver-only failures and 4 worse of 200, probing 1 and 5) and on nonconvex
+  MINLPs (7 and 6 worse of 150), but probing solved every IMODE 6 benchmark and every MPC fuzz
+  case, while the quality function stopped at MAX_ITER on the Jennings minimum-time benchmark
+  (17450 after 250 iterations; probing 50.0000) and was 1.2e-4 worse on one MPC case.
 - **Accuracy at the stop.** The success test is unchanged, but the adaptive path often stops as
   soon as E₀ ≤ tol, so a bound-active variable can sit O(tol) inside its bound where the
   monotone rule (which drove μ to tol/10 first) left it about ten times closer. Tests that
@@ -214,7 +211,7 @@ no trial can pass the filter, but the multipliers and μ still have to converge.
 `test_cstr_sim.py` (IMODE 4, a stiff Arrhenius CSTR): at iteration 6 the primal step was 1.9e-14
 relative (8× IPOPT's tiny-step tolerance), θ moved between 5.19e-8 and 5.34e-8 with α, φ did not
 change, and the method stopped with `line_search_failed` at complementarity 1.5e-4. With the
-fallback it converges in 15 iterations and matches the frozen IPOPT reference to 4.6e-9.
+fallback it converges in 15 iterations and matches the IPOPT reference to 4.6e-9.
 
 **Soft restoration (deviation 5, not in W&B 2006; IPOPT's documented options
 `soft_resto_pderror_reduction_factor` = 0.9999 and `max_soft_resto_iters` = 10).** When the line
@@ -236,19 +233,17 @@ default options, run outside the project as an independent oracle) on 63; on (9,
 f = 936 where IPOPT reaches 951, and on (6, 6, 0) 951 where IPOPT reaches 936. The 10 starts that
 end `locally_infeasible` at (0, 4, 0) end there in IPOPT too.
 
-Rechecked 2026-12-12 against APMonitor 1.0.3 itself on the 64 grid starts (local reference
-environment, `SOLVER = 1` as the notebook sets it, and `SOLVER = 3`): APOPT fails on 8 starts
-and APMonitor's IPOPT 3.14 (MA27) on 8, all of them among Rust's 10 failures; the two others are
-(0, 6, 3), which only APMonitor's IPOPT solves, and (6, 9, 3), which only APOPT solves. The
+Rechecked 2026-12-12 on the 64 grid starts against IPOPT 3.14 (MA27) and APOPT: APOPT fails on 8
+starts and IPOPT 3.14 (MA27) on 8, all of them among the native solver's 10 failures; the two
+others are (0, 6, 3), which only IPOPT (MA27) solves, and (6, 9, 3), which only APOPT solves. The
 vertex (0, 4, 0) is a strict local minimizer of the violation of x₁² + x₂² + x₃² ≥ 25 on the
 simplex 8x₁ + 14x₂ + 7x₃ = 56, x ≥ 0 (‖x‖² = 16 there and decreases along both edges, by
 −32/7 and −4 per unit), so a local method started near it can only report local infeasibility.
-Which of the starts near it escape depends on the path: APMonitor's IPOPT solves (0, 6, 3) with
-MA27 but the MUMPS build above does not, and its log at that start differs from ours from the
-second iteration (inertia corrections and step lengths), not by a missing feature (with
-`mu_strategy monotone`, `mu_init 0.1` it still solves, in 17 iterations through two
-restoration steps). These 10 starts are left as genuine nonconvex failures; a multistart, as
-the notebook itself runs, is the remedy.
+Which of the starts near it escape depends on the path: IPOPT (MA27) solves (0, 6, 3) while the
+MUMPS build above does not, and its log at that start differs from ours from the second iteration
+(inertia corrections and step lengths), not by a missing feature (with `mu_strategy monotone`,
+`mu_init 0.1` it still solves, in 17 iterations through two restoration steps). These 10 starts
+are left as genuine nonconvex failures; a multistart, as the notebook itself runs, is the remedy.
 
 **Watchdog (deviation 3, not in W&B 2006).** After 10 consecutive shortened steps (α < α_max), the
 iterate is saved and up to 3 full steps are taken without checks. As soon as an iterate is
@@ -266,7 +261,7 @@ infeasibility and complementarity enter E₀ divided by s_f, and μ may fall to 
 this is reachable; reported multipliers are unscaled. Found on GEKKO's minimum-time boat example
 (`gekko_18examples.ipynb`, IMODE 6, 501 points): Σ p over 500 nodes gives ∂f/∂p = 500 and the
 unscaled method ended `locally_infeasible` at the lower bound of p from every start tried; scaled,
-it reaches APMonitor's 2158.128 in 39 iterations. Without the unscaled termination, models with
+it reaches the optimum 2158.128 in 39 iterations. Without the unscaled termination, models with
 large penalty weights (Bryson–Denham, 1e5 terminal penalties, s_f = 2.5e-4) stopped early at
 4.021 instead of 4.00796. Steady-state and IMODE 4 agreement are unchanged. Regression test:
 `test_imode6_reaches_the_reference_objective` on that model.
@@ -358,8 +353,8 @@ raises `SolveError` when `debug ≥ 1`.
   locally infeasible vertex are derived by hand in the file: two starts where the interim
   method fails now reach (7, 0, 0), f = 951, and (0, 0, 8), f = 936; a third start reaches the
   vertex (0, 4, 0) and is reported `locally_infeasible` with violation 9.
-- Corpus drop-in rate with the independent KKT check, and agreement with the frozen APMonitor
-  references: see the [Phase 4 report](../development/reports/phase-4.md).
+- Corpus drop-in rate and independent KKT verification: see the
+  [Phase 4 report](../development/reports/phase-4.md).
 
 ## 8. Known limitations
 

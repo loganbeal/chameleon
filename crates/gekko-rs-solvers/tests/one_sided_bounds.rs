@@ -51,7 +51,7 @@ fn unused_one_sided_variable_does_not_diverge() {
             "{:?}",
             r.x
         );
-        // The damping keeps w bounded (APMonitor's IPOPT leaves it at 8.8e4 on the same model).
+        // The damping keeps w bounded (without it w grows to ~8.8e4 on the same model).
         assert!(r.x[2].abs() < 1e7, "w = {}", r.x[2]);
         assert!(if lower_only {
             r.x[2] > 0.0

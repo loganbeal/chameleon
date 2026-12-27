@@ -22,7 +22,7 @@
 
 Build a modern, fully open-source, Rust-native computational backend for the Python GEKKO optimization package.
 
-The new backend must eliminate the need to execute APMonitor or communicate with an APMonitor server.
+The new backend must execute all model compilation and numerical solving natively in-process in Rust, without invoking external solver binaries or communicating with a remote server.
 
 Existing GEKKO Python models should run through the new backend with minimal changes to user code.
 
@@ -72,26 +72,26 @@ The current GEKKO behavior must remain unchanged unless the Rust backend is expl
 
 ## 1.2 Non-negotiable requirements
 
-1. No APMonitor executable may be invoked by the Rust execution path.
-2. No communication with an APMonitor server.
-3. No use of APMonitor as a runtime numerical dependency.
+1. No external solver executable may be invoked by the Rust execution path.
+2. No communication with a remote solver server.
+3. No use of proprietary or external solver binaries as a runtime numerical dependency.
 4. No proprietary HSL dependency.
 5. Numerical algorithms and model compilation must run natively in Rust.
 6. The core Rust libraries must not depend on Python.
 7. The public Python integration must preserve existing GEKKO variable, equation, and result semantics within the declared compatibility scope.
 8. All unsupported features must produce explicit errors before solving.
-9. No silent fallback to the standard GEKKO/APMonitor solver.
+9. No silent fallback to an external solver.
 10. Every numerical algorithm must have independent correctness and regression tests.
 11. Model compilation and allocated numerical workspaces must be reusable across repeated solves.
 12. Performance claims must be supported by reproducible benchmarks.
 
-Development-time comparison against GEKKO, Ipopt, and other reference solvers is permitted. Those reference systems must not be required by production installations.
+Development-time comparison against Ipopt, SciPy, and other reference solvers is permitted. Those reference systems must not be required by production installations.
 
 ## 1.3 Definition of success
 
 The initial production milestone is achieved when the Rust backend can independently compile and solve a representative collection of continuous GEKKO models across simulation, optimization, estimation, and MPC; return compatible Python results; and pass numerical correctness, reliability, and packaging tests.
 
-Matching every undocumented APMonitor internal behavior is not required.
+Matching undocumented internal behaviors of external solvers is not required.
 
 Numerical agreement and externally observable user behavior matter more than internal implementation equivalence.
 
@@ -103,7 +103,7 @@ Numerical agreement and externally observable user behavior matter more than int
 
 GEKKO is the first supported modeling frontend, not the foundational internal architecture.
 
-The Rust core should consume a general intermediate representation rather than Python objects or APMonitor syntax.
+The Rust core should consume a general intermediate representation rather than Python objects or legacy text formats.
 
 Maintain a strict separation between:
 
@@ -263,8 +263,6 @@ gekko/gk_global_options.py
 gekko/gk_solver_extension.py
 gekko/gk_solver_extension_amplpy.py
 gekko/gk_solver_extension_pyomo.py
-gekko/gk_write_files.py
-gekko/gk_post_solve.py
 ```
 
 Inspect the actual versioned source rather than assuming these files expose stable internal contracts.
@@ -289,9 +287,9 @@ Create a versioned document containing the observed integration contracts.
 
 Use a thin Python adapter that extracts the existing GEKKO in-memory model and constructs a structured Rust model.
 
-Do not generate `.apm`, `.dbs`, or other APMonitor files for execution.
+Do not generate temporary model text or database files on disk for execution.
 
-Do not call the normal GEKKO local or remote execution path.
+Do not invoke any external solver binary or remote execution path.
 
 Initially implement an independently callable integration:
 
@@ -303,7 +301,7 @@ result = solve(m)
 
 This must work before modifying GEKKO's extension dispatch.
 
-Next, integrate with the existing `SOLVER_EXTENSION` mechanism in a small, maintainable GEKKO patch or fork.
+Next, integrate with the existing `SOLVER_EXTENSION` mechanism in a small, maintainable GEKKO integration layer.
 
 Desired behavior:
 
@@ -312,7 +310,7 @@ m.options.SOLVER_EXTENSION = "RUST"
 m.solve()
 ```
 
-Provide a proof that this path bypasses APMonitor model generation, binary invocation, and server communication.
+Provide a proof that this path runs completely in-process without model file generation, external binary invocation, or network communication.
 
 The implementation must not assume that registering a new string value is sufficient. Inspect and modify the actual option validation and dispatch mechanisms as needed.
 
@@ -1061,10 +1059,10 @@ Explicitly defer:
 
 - ~~Binary variables, general integer variables, MINLP, discrete switching logic that requires
   integer decisions~~ — brought into scope by ADR-0017 (owner, 2026-12-11): integer variables
-  are supported wherever APMonitor accepts them, by nonlinear branch and bound, never relaxed.
+  are supported in IMODE 1–7 by nonlinear branch and bound, never relaxed.
 - Mixed-integer complementarity formulations.
 - Specialized flowsheet objects not covered by the continuous-control scope.
-- External APMonitor-specific features that cannot be reproduced without undocumented behavior.
+- External solver-specific features that cannot be reproduced without undocumented behavior.
 
 Do not silently replace a mixed-integer model with its continuous relaxation.
 
@@ -1160,7 +1158,7 @@ Track execution time, memory, allocation count, and solver iteration counts.
 
 ## 15.2 Differential testing
 
-Use the existing GEKKO/APMonitor backend as an independent behavioral reference during development.
+Use independent open-source reference solvers (such as Ipopt and SciPy) and analytical solutions as behavioral references during development.
 
 The reference system is used only in separately labeled development and benchmark environments.
 
@@ -1272,8 +1270,8 @@ Measure separately:
 
 Compare:
 
-1. Cold solve: GEKKO/APMonitor versus Rust.
-2. Warm solve: GEKKO/APMonitor versus Rust.
+1. Cold solve: Rust solver from initial guesses.
+2. Warm solve: Rust solver reusing compiled models and previous iterates.
 3. Repeated MPC solve with parameter updates.
 4. Larger sparse NLP models.
 5. Stiff DAE simulation.
@@ -1339,7 +1337,7 @@ Catch internal Rust panics at suitable boundaries where feasible and translate t
 
 Use MIT OR Apache-2.0 for newly authored Rust code, subject to legal review of incorporated components.
 
-Do not incorporate HSL or proprietary APMonitor numerical code.
+Do not incorporate HSL or proprietary external numerical code.
 
 Mathematical algorithms may be independently implemented from public literature.
 
@@ -1466,7 +1464,7 @@ Tasks:
 
 - Workspace builds.
 - Python extension imports.
-- A GEKKO model can be inspected without APMonitor execution.
+- A GEKKO model can be inspected in-process without external solver execution.
 - Unsupported features can be detected.
 - Architecture and schema are documented.
 
@@ -1490,7 +1488,7 @@ Tasks:
 - A static GEKKO model compiles.
 - Expressions evaluate correctly.
 - Malformed expressions produce useful errors.
-- No APMonitor dependency is present.
+- No external solver binary dependency is present.
 
 ## Phase 2 — Automatic differentiation
 
@@ -1531,8 +1529,8 @@ Tasks:
 
 - IMODE 1 and 3 benchmarks pass within the declared feature scope.
 - Python results are populated.
-- APMonitor is not executed.
-- Reference GEKKO comparison tests pass.
+- All solves run in-process without spawning external solver processes.
+- Reference numerical comparison tests pass.
 
 **This is the first major public prototype milestone.**
 
@@ -1594,7 +1592,7 @@ Tasks:
 
 **Exit criteria:**
 
-- Supported IMODE 6 models execute without APMonitor.
+- Supported IMODE 6 models execute natively in Rust.
 - Reference MPC trajectories are reproduced within declared tolerances.
 - Repeated solves reuse compiled structures.
 - Closed-loop performance and feasibility are validated.
@@ -1786,9 +1784,9 @@ Stubs are permitted only when explicitly labeled, isolated, and excluded from su
 
 ### Rule 2: No silent fallbacks
 
-Never call APMonitor or another solver without an explicit selection and clear disclosure.
+Never call an external solver without an explicit selection and clear disclosure.
 
-The production Rust backend must not depend on APMonitor.
+The production Rust backend must not depend on any external solver binary.
 
 ### Rule 3: No unsupported success claims
 
@@ -1832,7 +1830,7 @@ Begin with Phase 0, followed by the smallest useful vertical slice of Phase 1.
 
 The immediate objective is **not** to implement an NLP solver.
 
-The immediate objective is to build a system that accepts an existing GEKKO Python model, extracts its contents without APMonitor, constructs a validated Rust model representation, and evaluates simple mathematical expressions.
+The immediate objective is to build a system that accepts an existing GEKKO Python model, extracts its contents in-process, constructs a validated Rust model representation, and evaluates simple mathematical expressions.
 
 Proceed in this exact order:
 
@@ -1845,7 +1843,7 @@ Proceed in this exact order:
 7. Implement basic equation residual evaluation.
 8. Return diagnostics and evaluated residuals to Python.
 9. Create tests for at least ten small GEKKO models.
-10. Prove the entire evaluation path does not invoke APMonitor.
+10. Prove the entire evaluation path runs in-process without spawning external solver binaries or opening network connections.
 11. Document limitations.
 12. Produce a written Phase 1 completion report.
 
@@ -1893,7 +1891,7 @@ Its architecture should ultimately permit:
 
 The immediate product objective, however, is narrower:
 
-**Produce a correct, robust, open-source Rust backend for GEKKO's continuous optimization, simulation, estimation, and MPC workflows, without invoking APMonitor.**
+**Produce a correct, robust, open-source Rust backend for GEKKO's continuous optimization, simulation, estimation, and MPC workflows, running natively in-process in Rust.**
 
 Prioritize compatibility, numerical correctness, testability, and reusable compiled models. Optimize performance once a validated implementation exists.
 

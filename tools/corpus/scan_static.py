@@ -5,8 +5,8 @@ and records which GEKKO features each model uses. Feature ids follow
 ``docs/compatibility/manifest.toml``; a model is "blocked" by every feature whose manifest status
 is not ``supported``/``supported-limited``.
 
-Why static: running third-party scripts would need a sandbox that guarantees APMonitor is never
-reached; a static scan needs no execution at all. Limits: expression strings are not produced
+Why static: running third-party scripts would need a sandbox that isolates execution;
+a static scan needs no execution at all. Limits: expression strings are not produced
 (P1-4a needs a reviewed execution sandbox), and features reached through helper functions or
 dynamic attribute access are missed (counts are lower bounds).
 
@@ -311,7 +311,7 @@ def report(repo: pathlib.Path) -> str:
     w(f"- Source: https://github.com/BYU-PRISM/gekko (MIT), commit `{commit}`")
     w("- Files: `examples/*.py`, `e2e/*.py`, `examples/*.ipynb`, `docs/*.ipynb` (code cells)")
     w(
-        "- Method: Python `ast` only. **No script is executed**, so APMonitor cannot be reached. "
+        "- Method: Python `ast` only. **No script is executed**. "
         "Counts are lower bounds: features reached through helper functions or dynamic access "
         "are missed. `remote` is counted only when set to True or to a non-literal value "
         "(GEKKO 1.3.3 defaults to `remote=False`).\n"

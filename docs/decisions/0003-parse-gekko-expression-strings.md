@@ -6,7 +6,8 @@
 
 ## Context
 GEKKO 1.3.3's operator overloading produces **strings**; no expression tree exists in memory
-(contracts §2). The spec forbids generating `.apm`/`.dbs` files for execution and forbids `eval`.
+(contracts §2). The spec forbids generating external model/database text files for execution and
+forbids `eval`.
 
 ## Decision
 1. The Python adapter reads GEKKO's in-memory lists directly (never calls `_build_model`,
@@ -27,7 +28,7 @@ GEKKO 1.3.3's operator overloading produces **strings**; no expression tree exis
 - **Monkey-patch `GK_Operators` to build a Python-side tree.** Avoids parsing, but alters GEKKO
   behavior for all users of the process, must patch every builder, and still cannot see strings
   created before patching. Rejected for now; may be revisited as an optional fast path.
-- **Parse the generated `.apm` file.** Violates spec §4.2. Rejected.
+- **Parse a generated external text model file.** Violates spec §4.2. Rejected.
 - **Pyomo/AMPL converter approach (character scanner).** Not a real parser; known edge cases
   (number `e` handling, sign runs). Rejected.
 

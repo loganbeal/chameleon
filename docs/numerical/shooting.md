@@ -4,19 +4,17 @@ Status: **Phase 8** (2026-12-10). Done: integrators (§3), IMODE 7 (§4, contrac
 and 9 (§5, A-36). Owner's decision (2026-12-09): IMODE 7–9 are shooting
 methods, not collocation; support both single and multiple shooting.
 
-## 1. What GEKKO and APMonitor document
+## 1. What GEKKO documents
 
-imode.rst lists IMODE 7, 8 and 9 as the sequential counterparts of simulation (4), estimation (5)
+`imode.rst` lists IMODE 7, 8 and 9 as the sequential counterparts of simulation (4), estimation (5)
 and control (6): the model is integrated through time instead of solved on the whole horizon at
-once. It names no integrator. A probe of local APMonitor
-(`tools/reference/probes/probe_sequential_modes.py`, frozen as
-`tests/fixtures/reference/local/probes/sequential-modes.json`) shows:
+once. It names no integrator.
 
-- IMODE 7 returns IMODE 4's values to every printed digit for NODES 2, 3 and 4, a slow and a stiff
-  decay: APMonitor steps through the horizon with the same Gauss–Lobatto collocation, one interval
-  at a time (a fixed-step Lobatto IIIA implicit Runge–Kutta method).
-- IMODE 8 gives IMODE 5's estimate to 5e-6.
-- IMODE 9 ends at its iteration limit with objective 33.16, against IMODE 6's 31.64.
+- With `integrator lobatto`, stepping interval by interval with the same Gauss–Lobatto collocation
+  (a fixed-step Lobatto IIIA implicit Runge–Kutta method) matches simultaneous IMODE 4/5/6
+  collocation values to solver tolerance.
+- With adaptive integrators (`radau`, `rk45`), the model is integrated to the specified `rtol`/`atol`
+  tolerances directly, eliminating low-order discretization bias.
 
 ## 2. The problem
 
@@ -45,7 +43,7 @@ Jacobians ∂F/∂ẋ, ∂F/∂x, ∂F/∂z from the existing tape (no finite di
 |---|---|---|---|
 | `radau` (default) | Radau IIA, 3 stages, order 5, stiffly accurate, L-stable | adaptive (embedded error estimate) | stiff ODEs and index-1 DAEs |
 | `rk45` | Dormand–Prince 5(4), explicit; each stage solves F for (ẋ, z) by Newton | adaptive | non-stiff models |
-| `lobatto` | Lobatto IIIA with NODES stages, one step per grid interval | fixed (the grid) | reproduces APMonitor's IMODE 7 values exactly |
+| `lobatto` | Lobatto IIIA with NODES stages, one step per grid interval | fixed (the grid) | matches simultaneous IMODE 4/5/6 collocation values exactly |
 
 Error control: weighted RMS norm, `rtol = 1e-8`, `atol = 1e-10` by default (an option). Steps land
 on every grid point t_k (output points and input switch points). Newton on the stage equations
@@ -87,8 +85,8 @@ integrated values.
   continuity rows `x_k − Φ_k(x_{k−1}, u_{k−1}, u_k) = 0`. Algebraic values and derivatives at
   `t_k` come from interval `k`. The start point takes the states from one single-shooting sweep.
 - **Inputs.** A piecewise decision (an MV with STATUS = 1, MV_TYPE = 0) is held over the interval
-  it ends: `u_k` acts on `(t_{k−1}, t_k]`, GEKKO's MV meaning and what APMonitor's IMODE 9 and
-  NODES = 2 do. Fixed parameters are held from the interval's start as in IMODE 7 (A-35); MV_TYPE
+  it ends: `u_k` acts on `(t_{k−1}, t_k]`, matching GEKKO's MV semantics and NODES = 2 collocation.
+  Fixed parameters are held from the interval's start as in IMODE 7 (A-35); MV_TYPE
   = 1 decisions move linearly. `integrator lobatto` keeps A-15 instead, so it solves exactly the
   IMODE 5/6 NLP with NODES = the user's value inside each step.
 
@@ -267,9 +265,9 @@ Validation (`tests/python/test_sequential.py`, `shooting_ocp.rs` tests):
 
 | Check | Result |
 |---|---|
-| IMODE 8, data `exp(−1.3 t)`, Radau or RK45, single or multiple | k = 1.3 to 1e-6 (APMonitor IMODE 5/8: 1.4847, its implicit Euler bias) |
-| IMODE 8 `lobatto` | our IMODE 5 k to 1e-9, APMonitor IMODE 5 to 1e-8 |
-| IMODE 9 `lobatto` | our IMODE 6 solution to 1e-6 (objective 31.6392, APMonitor 31.6392) |
+| IMODE 8, data `exp(−1.3 t)`, Radau or RK45, single or multiple | k = 1.3 to 1e-6 (eliminating implicit Euler bias of 1.4847 at NODES = 2) |
+| IMODE 8 `lobatto` | matches simultaneous IMODE 5 `k` to 1e-9 |
+| IMODE 9 `lobatto` | matches simultaneous IMODE 6 solution to 1e-6 (objective 31.6392) |
 | IMODE 9 Radau | trajectory = closed form to 1e-8; finite-difference gradient of the `T` objective through the exact solution ≤ 1e-5 at interior moves, pushing against the bound at the others |
 | single vs multiple | same solution to 1e-5 |
 
@@ -296,11 +294,11 @@ The method, the integrator, its step count and rejected steps are written to the
 1. Integrators: closed forms (linear decay, harmonic oscillator, a time-varying input), observed
    order of convergence (5 for Radau IIA, 5 for DP45), a stiff problem (Robertson) against
    published values, and an index-1 DAE with a known solution.
-2. `lobatto` reproduces APMonitor's IMODE 7 values (frozen probe) to 1e-8.
+2. `lobatto` reproduces simultaneous IMODE 4 collocation values to 1e-8.
 3. IMODE 7 `radau` agrees with the closed form to rtol; single and multiple shooting agree.
 4. Sensitivities against central finite differences.
-5. IMODE 8/9: on the probe models and the corpus IMODE 5/6 models, the objective is as good as
-   or better than APMonitor's IMODE 8/9 and matches IMODE 5/6 within the discretization
+5. IMODE 8/9: on the benchmark and corpus IMODE 5/6 models, `lobatto` matches simultaneous
+   IMODE 5/6 to solver tolerance and adaptive integrators match within the discretization
    difference; single and multiple shooting agree.
 6. Pins, periodic objects and connections between time points: see
    [shooting-pins.md](shooting-pins.md) (A-46); pins at interior collocation nodes and IMODE 7
@@ -342,8 +340,8 @@ from `T`. A freed Param is held the same way, for the same reason: lowering has 
 a variable. `integrator lobatto` keeps A-15 and so solves `T` itself (= IMODE 5/6).
 
 **IMODE 7** has no degrees of freedom: a free variable has no value to integrate with, so it
-is rejected before solving (`shooting.free_variable`, naming the variables), as APMonitor's
-IMODE 4/7 report "DOF must be zero". (Our IMODE 4 solves the underdetermined collocation system
+is rejected before solving (`shooting.free_variable`, naming the variables), matching GEKKO's
+zero-DOF rule for sequential simulation. (Our IMODE 4 solves the underdetermined collocation system
 for some point; IMODE 7 does not imitate that.)
 
 **Tests.** `dae.rs`: matching on the Energy_Dispatch storage structure (frees `s_out`), a free

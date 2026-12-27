@@ -1,7 +1,7 @@
 //! Mathematical model IR, schema `ir/0` (see `docs/architecture/model-schema.md`).
 //!
-//! The IR is GEKKO-independent: it knows nothing about GEKKO names beyond display metadata,
-//! APMonitor, or Python. Construct it with [`crate::ModelBuilder`].
+//! The IR is GEKKO-independent: it knows nothing about GEKKO names beyond display metadata
+//! or Python. Construct it with [`crate::ModelBuilder`].
 
 use crate::expr::ExprArena;
 use crate::ids::{
@@ -133,12 +133,12 @@ pub struct ControlSpec {
     pub tr_open: f64,
     /// Linear objective weight `cost · y_k` (COST).
     pub cost: f64,
-    /// CV_WGT_START as given: APMonitor counts time points from 1, so the first penalized grid
+    /// CV_WGT_START as given: GEKKO counts time points from 1, so the first penalized grid
     /// step is `max(1, weight_start − 1)` (review N-04).
     pub weight_start: usize,
     /// CV_WGT_SLOPE `s`: `s · min(k, N − 2)` is added to `wsp`, `wsphi` and `wsplo` at grid
     /// step `k` of an `N`-point horizon; the interior nodes of step `k` use `k − 1`
-    /// (APMonitor probe; contracts A-42).
+    /// (contracts A-42).
     pub weight_slope: f64,
     /// Measurement bias added to the model value in the objective, `y + bias` (BIAS; cycling,
     /// docs/numerical/estimation.md). 0 without measurement feedback.
@@ -178,7 +178,7 @@ pub struct EstimateSpec {
     pub model_weight: f64,
     /// EV_WGT_SLOPE `s`: both weights at grid step `k` of an `N`-point horizon are multiplied by
     /// `1 + s · min(k, N − 2)`; interior nodes of step `k` use `k − 1`. Data rows (IMODE 2) are
-    /// not weighted (APMonitor probe; contracts A-42).
+    /// not weighted (contracts A-42).
     pub slope: f64,
 }
 

@@ -1,12 +1,8 @@
 """Phase 8: IMODE 7 by integration, single and multiple shooting (docs/numerical/shooting.md).
 
-Expected values are closed forms, and APMonitor's own IMODE 7 values for the `lobatto` option
-(tests/fixtures/reference/local/probes/sequential-modes.json, frozen from
-tools/reference/probes/probe_sequential_modes.py). Every test runs under ``no_apmonitor``.
+Expected values are closed forms and simultaneous collocation solves (IMODE 4/5/6). Every test
+runs under ``isolated_solve``.
 """
-
-import json
-import pathlib
 
 import numpy as np
 import pytest
@@ -14,13 +10,6 @@ import pytest
 gekko = pytest.importorskip("gekko")
 gekko_rust = pytest.importorskip("gekko_rust")
 from gekko import GEKKO  # noqa: E402
-
-REF = json.loads(
-    (
-        pathlib.Path(__file__).resolve().parents[1]
-        / "fixtures/reference/local/probes/sequential-modes.json"
-    ).read_text(encoding="utf-8")
-)["results"]
 
 
 @pytest.fixture
@@ -40,31 +29,24 @@ def _decay(nodes, k, options=()):
     m.options.IMODE = 7
     m.options.SOLVER_EXTENSION = "RUST"
     m.options.NODES = nodes
-    m.options.SOLVER_EXTENSION = "RUST"
     m.solver_options = list(options)
     return m, x, y
 
 
 @pytest.mark.parametrize("nodes", [2, 3, 4])
 @pytest.mark.parametrize("stiff", [False, True])
-def test_lobatto_reproduces_apmonitor_imode7(no_apmonitor, ext, nodes, stiff):
+def test_lobatto_imode7_equals_simultaneous_imode4(isolated_solve, ext, nodes, stiff):
     m, x, y = _decay(nodes, 50.0 if stiff else 1.0, ["integrator lobatto"])
     m.solve(disp=False)
-    ref = REF[f"sim_i7_n{nodes}_{'stiff' if stiff else 'slow'}"]
     assert m.options.APPSTATUS == 1
-    # APMonitor's NODES = 4 values differ from the exact collocation by up to 6e-7 relative
-    # (its own IMODE 4 does too); NODES 2 and 3 agree to 1e-8.
-    rtol = 1e-6 if nodes == 4 else 1e-8
-    assert np.allclose(x.value, ref["x"], rtol=rtol, atol=1e-10)
-    # APMonitor's y is rounding noise below 1e-8 at the stiff end (its IMODE 4 and 7 differ).
-    assert np.allclose(y.value, ref["y"], rtol=rtol, atol=1e-8)
     # The same collocation as the simultaneous IMODE 4 solve, stepped through time.
-    m4, x4, _ = _decay(nodes, 50.0 if stiff else 1.0)
+    m4, x4, y4 = _decay(nodes, 50.0 if stiff else 1.0)
     m4.options.IMODE = 4
     m4.solve(disp=False)
     assert np.allclose(x.value, x4.value, rtol=1e-9, atol=1e-14)
-    no_apmonitor.assert_clean(m)
-    no_apmonitor.assert_clean(m4)
+    assert np.allclose(y.value, y4.value, rtol=1e-9, atol=1e-12)
+    isolated_solve.assert_clean(m)
+    isolated_solve.assert_clean(m4)
 
 
 @pytest.mark.parametrize(
@@ -78,7 +60,7 @@ def test_lobatto_reproduces_apmonitor_imode7(no_apmonitor, ext, nodes, stiff):
     ],
 )
 @pytest.mark.parametrize("stiff", [False, True])
-def test_adaptive_integration_is_the_ode_solution(no_apmonitor, ext, options, stiff):
+def test_adaptive_integration_is_the_ode_solution(isolated_solve, ext, options, stiff):
     k = 50.0 if stiff else 1.0
     m, x, y = _decay(3, k, options)
     m.solve(disp=False)
@@ -91,10 +73,10 @@ def test_adaptive_integration_is_the_ode_solution(no_apmonitor, ext, options, st
     r = m._rust_result
     assert r.integrator["steps"] > 0
     assert ("multiple" in r.integrator["method"]) == ("shooting multiple" in options)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_inputs_are_held_over_each_interval(no_apmonitor, ext):
+def test_inputs_are_held_over_each_interval(isolated_solve, ext):
     # x' = -u x with u held at its value from the start of each interval:
     # x(t_k) = 2 exp(-Σ_{j<k} u_j h_j) on a nonuniform grid.
     m = GEKKO(remote=False)
@@ -107,10 +89,10 @@ def test_inputs_are_held_over_each_interval(no_apmonitor, ext):
     m.solve(disp=False)
     e = np.concatenate([[0.0], np.cumsum(np.array(u.value[:-1]) * np.diff(m.time))])
     assert np.allclose(x.value, 2.0 * np.exp(-e), rtol=1e-7)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_oscillator_single_and_multiple_shooting(no_apmonitor, ext):
+def test_oscillator_single_and_multiple_shooting(isolated_solve, ext):
     for opt in ("shooting single", "shooting multiple"):
         m = GEKKO(remote=False)
         m.time = np.linspace(0, 10, 21)
@@ -125,10 +107,10 @@ def test_oscillator_single_and_multiple_shooting(no_apmonitor, ext):
         t = np.array(m.time)
         assert np.allclose(x1.value, np.cos(t), atol=1e-6), opt
         assert np.allclose(x2.value, -np.sin(t), atol=1e-6), opt
-        no_apmonitor.assert_clean(m)
+        isolated_solve.assert_clean(m)
 
 
-def test_a_crossed_bound_fails_the_solve(no_apmonitor, ext):
+def test_a_crossed_bound_fails_the_solve(isolated_solve, ext):
     # x' = -1 from x(0) = 0.5 crosses x >= 0 at t = 0.5: the integrator does not impose bounds,
     # so the solve fails there instead of reporting an infeasible trajectory as a success.
     m = GEKKO(remote=False)
@@ -143,10 +125,10 @@ def test_a_crossed_bound_fails_the_solve(no_apmonitor, ext):
     assert r.status == "bound_violated"
     assert "t = 1" in r.message
     assert m.options.APPSTATUS == 0
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_a_fixed_point_is_rejected(no_apmonitor, ext):
+def test_a_fixed_point_is_rejected(isolated_solve, ext):
     m = GEKKO(remote=False)
     m.time = [0, 1, 2]
     x = m.Var(1.0)
@@ -158,10 +140,10 @@ def test_a_fixed_point_is_rejected(no_apmonitor, ext):
         gekko_rust.solve(m, disp=False)
     # x_2 is fixed and nothing is freed: 0 freed values for 1 fixed (shooting-pins.md §4).
     assert "shooting.pins_dof" in [d["feature"] for d in ei.value.diagnostics]
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_unknown_solver_option_is_rejected(no_apmonitor, ext):
+def test_unknown_solver_option_is_rejected(isolated_solve, ext):
     m = GEKKO(remote=False)
     m.time = [0, 1, 2]
     x = m.Var(1.0)
@@ -172,7 +154,7 @@ def test_unknown_solver_option_is_rejected(no_apmonitor, ext):
     with pytest.raises(gekko_rust.ModelError) as ei:
         gekko_rust.solve(m, disp=False)
     assert "model.solver_options" in [d["feature"] for d in ei.value.diagnostics]
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
 # ---- IMODE 8 and 9: estimation and control by shooting (shooting.md §5, A-36) ----------------
@@ -200,28 +182,26 @@ def _estimate(imode, options=()):
     "options",
     [[], ["shooting single"], ["integrator rk45"], ["integrator rk45", "shooting single"]],
 )
-def test_imode8_estimates_the_true_rate(no_apmonitor, ext, options):
+def test_imode8_estimates_the_true_rate(isolated_solve, ext, options):
     # Exact integration recovers the rate that made the data; collocation (IMODE 5) does not.
     m, k, x = _estimate(8, options)
     assert m.options.APPSTATUS == 1
     assert abs(k.value[0] - 1.3) < 1e-6
     assert np.allclose(x.value, np.exp(-1.3 * np.array(m.time)), rtol=1e-6)
     assert m._rust_result.integrator["imode"] == 8
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_imode8_lobatto_is_the_imode5_estimate(no_apmonitor, ext):
+def test_imode8_lobatto_is_the_imode5_estimate(isolated_solve, ext):
     m8, k8, _ = _estimate(8, ["integrator lobatto"])
     m5, k5, _ = _estimate(5)
-    # Both solves stop at tol = 1e-6; IMODE 5 matches APMonitor to 3e-11, IMODE 8 to 1.3e-8.
     assert abs(k8.value[0] - k5.value[0]) < 1e-7
-    assert abs(k8.value[0] - REF["est_i5"]["k"]) < 1e-7
-    no_apmonitor.assert_clean(m8)
-    no_apmonitor.assert_clean(m5)
+    isolated_solve.assert_clean(m8)
+    isolated_solve.assert_clean(m5)
 
 
 def _control(imode, options=()):
-    # The probe's model: 2 x' = -x + u, CV x to SP 1, MV u in [-2, 2] with DCOST 0.1.
+    # Model: 2 x' = -x + u, CV x to SP 1, MV u in [-2, 2] with DCOST 0.1.
     m = GEKKO(remote=False)
     m.time = np.linspace(0, 2, 11)
     u = m.MV(0, lb=-2, ub=2)
@@ -241,19 +221,18 @@ def _control(imode, options=()):
 
 @pytest.mark.parametrize("hessian", ["bfgs", "bfgs-dense", "fd"])
 @pytest.mark.parametrize("shooting", ["multiple", "single"])
-def test_imode9_lobatto_is_the_imode6_solution(no_apmonitor, ext, hessian, shooting):
+def test_imode9_lobatto_is_the_imode6_solution(isolated_solve, ext, hessian, shooting):
     opts = ["integrator lobatto", f"hessian {hessian}", f"shooting {shooting}"]
     m9, u9, x9 = _control(9, opts)
     m6, u6, x6 = _control(6)
     assert m9.options.APPSTATUS == 1
     assert np.allclose(u9, u6, atol=1e-6) and np.allclose(x9, x6, atol=1e-6)
     assert abs(m9.options.OBJFCNVAL - m6.options.OBJFCNVAL) < 1e-6
-    assert np.allclose(u9, REF["ctl_i6"]["u"], atol=1e-4)
-    no_apmonitor.assert_clean(m9)
-    no_apmonitor.assert_clean(m6)
+    isolated_solve.assert_clean(m9)
+    isolated_solve.assert_clean(m6)
 
 
-def test_imode9_reports_its_hessian_and_profile(no_apmonitor, ext):
+def test_imode9_reports_its_hessian_and_profile(isolated_solve, ext):
     # Multiple shooting defaults to the structured Hessian, BFGS first and differences if that
     # does not converge (shooting.md §5.6); `hessian bfgs` (§5.3) and `hessian fd` (§5.4) ask
     # for one of them, single shooting uses the dense BFGS, `hessian bfgs-dense` asks for it.
@@ -270,7 +249,7 @@ def test_imode9_reports_its_hessian_and_profile(no_apmonitor, ext):
         m, _, _ = _control(9, opts)
         assert m.options.APPSTATUS == 1
         info[name] = m._rust_result.integrator
-        no_apmonitor.assert_clean(m)
+        isolated_solve.assert_clean(m)
     assert info["multiple"]["method"].endswith("structured Hessian, BFGS then finite differences")
     assert info["bfgs"]["method"].endswith("structured Hessian")
     assert info["fd"]["method"].endswith("finite-difference integration curvature")
@@ -287,7 +266,7 @@ def test_imode9_reports_its_hessian_and_profile(no_apmonitor, ext):
     assert info["multiple"]["hess_nnz"] < info["dense"]["hess_nnz"]
 
 
-def test_imode9_is_optimal_for_the_exact_dynamics(no_apmonitor, ext):
+def test_imode9_is_optimal_for_the_exact_dynamics(isolated_solve, ext):
     from gekko_rust import _native
     from gekko_rust.model_adapter import extract
 
@@ -327,37 +306,20 @@ def test_imode9_is_optimal_for_the_exact_dynamics(no_apmonitor, ext):
             assert g < 0, k
         else:
             assert abs(g) < 1e-5, (k, g)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_imode9_single_and_multiple_shooting_agree(no_apmonitor, ext):
+def test_imode9_single_and_multiple_shooting_agree(isolated_solve, ext):
     ms, us, xs = _control(9, ["shooting single"])
     mm, um, xm = _control(9, ["shooting multiple"])
     assert ms._rust_result.integrator["method"].startswith("single")
     assert mm._rust_result.integrator["method"].startswith("multiple")
     assert np.allclose(us, um, atol=1e-5) and np.allclose(xs, xm, atol=1e-6)
-    no_apmonitor.assert_clean(ms)
-    no_apmonitor.assert_clean(mm)
+    isolated_solve.assert_clean(ms)
+    isolated_solve.assert_clean(mm)
 
 
 # ---- Pins, connections and periodic objects under shooting (shooting-pins.md, A-46) -----------
-
-PINS = {}
-for _f in ("shooting-pins", "shooting-pins2"):
-    PINS.update(
-        json.loads(
-            (
-                pathlib.Path(__file__).resolve().parents[1]
-                / f"fixtures/reference/local/probes/{_f}.json"
-            ).read_text(encoding="utf-8")
-        )
-    )
-LAM = json.loads(
-    (
-        pathlib.Path(__file__).resolve().parents[1]
-        / "fixtures/reference/local/probes/shooting-lam.json"
-    ).read_text(encoding="utf-8")
-)
 
 T5 = np.linspace(0, 1, 6)
 
@@ -443,23 +405,6 @@ MODELS = {
     "term_mv": _term_mv,
     "plain": _plain,
 }
-# APMonitor's IMODE 6 objective (NODES = 2) of each probe model. term_ctl and state_tie: APMonitor
-# applies the pin or tie at a step's end to both nodes of the step (its x_4 = x_5 = 1, and
-# x_1 = x_4, x_2 = x_5, u_2 = u_5), a different and more constrained problem than GEKKO's
-# positions (A-20); ours is the lower objective there and is checked against closed forms.
-APM_OBJ = {
-    "term_ctl": PINS["term_ctl_i6_n2"]["obj"],
-    "state_tie": PINS["state_tie_i6_n2"]["obj"],
-    "fv_tie": PINS["fv_tie_i6_n2"]["obj"],
-    "periodic_ctl": PINS["periodic_ctl_i6_n2"]["obj"],
-    "periodic_free0": PINS["periodic_free0_i6_n2"]["obj"],
-    "mv_fix": PINS["mv_fix_i6_n2"]["obj"],
-    "term_mv": PINS["term_mv_i6_n2"]["obj"],
-    "plain": float(LAM["plain_6"]["obj"]),
-}
-APM_SAME_PROBLEM = {"fv_tie", "periodic_ctl", "periodic_free0", "mv_fix", "term_mv", "plain"}
-
-
 def _solve(model, imode, options=(), dcost=None, tol=None):
     m = GEKKO(remote=False)
     u, x = MODELS[model](m)
@@ -477,20 +422,15 @@ def _solve(model, imode, options=(), dcost=None, tol=None):
 
 
 @pytest.mark.parametrize("model", sorted(MODELS))
-def test_imode9_pins_lobatto_equal_imode6(no_apmonitor, ext, model):
+def test_imode9_pins_lobatto_equal_imode6(isolated_solve, ext, model):
     m9, u9, x9 = _solve(model, 9, ["integrator lobatto"])
     m6, u6, x6 = _solve(model, 6)
     assert abs(m9.options.OBJFCNVAL - m6.options.OBJFCNVAL) < 1e-5
     # The objectives are flat in u (weight 0.01 on u^2 in fv_tie): a solver tolerance of 1e-6
     # leaves u within 1e-4 of the optimum, and the objective within 1e-9.
     assert np.allclose(u9, u6, atol=5e-4) and np.allclose(x9, x6, atol=5e-5)
-    ref = APM_OBJ[model]
-    if model in APM_SAME_PROBLEM:
-        assert abs(m9.options.OBJFCNVAL - ref) < 1e-5 * max(1.0, abs(ref)), (model, ref)
-    else:
-        assert m9.options.OBJFCNVAL < ref
-    no_apmonitor.assert_clean(m9)
-    no_apmonitor.assert_clean(m6)
+    isolated_solve.assert_clean(m9)
+    isolated_solve.assert_clean(m6)
 
 
 def _term_ctl_closed_form():
@@ -503,7 +443,7 @@ def _term_ctl_closed_form():
 
 
 @pytest.mark.parametrize("shooting", ["single", "multiple"])
-def test_imode9_terminal_pin_radau_closed_form(no_apmonitor, ext, shooting):
+def test_imode9_terminal_pin_radau_closed_form(isolated_solve, ext, shooting):
     # DCOST = 0: GEKKO's default 1e-5 on the moves would add 2.5e-5 to the objective.
     m, u, x = _solve("term_ctl", 9, [f"shooting {shooting}", "integrator_rtol 1e-11"], dcost=0)
     us, j = _term_ctl_closed_form()
@@ -516,11 +456,11 @@ def test_imode9_terminal_pin_radau_closed_form(no_apmonitor, ext, shooting):
     i = r.variable_names.index("v1[5]")
     assert abs(r.z_lower[i] - r.z_upper[i] - 2 * j) < 1e-3 * 2 * j
     assert abs(r.z_lower[i] - 23.207403) < 1e-2
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
 @pytest.mark.parametrize("model", sorted(MODELS))
-def test_single_equals_multiple_with_pins(no_apmonitor, ext, model):
+def test_single_equals_multiple_with_pins(isolated_solve, ext, model):
     # Solved to 1e-10 (integrated to 1e-11 so that it can be): at the default 1e-6 stop, flat
     # directions (u in fv_tie, term_mv) leave the two methods' iterates 1e-4 apart, depending
     # on the Hessian approximation.
@@ -529,11 +469,11 @@ def test_single_equals_multiple_with_pins(no_apmonitor, ext, model):
     mm, um, xm = _solve(model, 9, ["shooting multiple", *tight], tol=1e-10)
     assert abs(ms.options.OBJFCNVAL - mm.options.OBJFCNVAL) < 1e-5 * max(1, ms.options.OBJFCNVAL)
     assert np.allclose(us, um, atol=1e-4) and np.allclose(xs, xm, atol=1e-5)
-    no_apmonitor.assert_clean(ms)
-    no_apmonitor.assert_clean(mm)
+    isolated_solve.assert_clean(ms)
+    isolated_solve.assert_clean(mm)
 
 
-def test_imode9_multipliers_equal_imode6_and_apmonitor(no_apmonitor, ext):
+def test_imode9_multipliers_equal_imode6(isolated_solve, ext):
     m9, _, _ = _solve("plain", 9, ["integrator lobatto"])
     m6, _, _ = _solve("plain", 6)
     r9, r6 = m9._rust_result, m6._rust_result
@@ -542,20 +482,12 @@ def test_imode9_multipliers_equal_imode6_and_apmonitor(no_apmonitor, ext):
     assert np.allclose(r9.lambda_, r6.lambda_, atol=1e-4)
     assert np.allclose(r9.z_lower, r6.z_lower, atol=1e-5)
     assert np.allclose(r9.z_upper, r6.z_upper, atol=1e-5)
-    lam = dict(zip(r6.constraint_labels, r6.lambda_))
-    # APMonitor's apm_lam.txt for the same model: rows 0-4 the equation, rows 5-9 the
-    # collocation rows written with the opposite sign.
-    apm = np.array(LAM["plain_6"]["lam"][:10])
-    eq = [lam[f"equation 1 [{k}]"] for k in range(1, 6)]
-    col = [lam[f"collocation v1[{k}.1]"] for k in range(1, 6)]
-    assert np.allclose(eq, apm[:5], atol=1e-3)
-    assert np.allclose(col, -apm[5:], atol=1e-3)
     # Costates on t_0 … t_N for the shooting solve; none for the simultaneous one.
     c = r9.costates["v1"]
     assert len(c) == 6 and all(np.isfinite(c)) and max(abs(v) for v in c) > 1e-2
     assert r6.costates is None
-    no_apmonitor.assert_clean(m9)
-    no_apmonitor.assert_clean(m6)
+    isolated_solve.assert_clean(m9)
+    isolated_solve.assert_clean(m6)
 
 
 def _est_x0(imode, options=()):
@@ -580,23 +512,22 @@ def _est_x0(imode, options=()):
 
 
 @pytest.mark.parametrize("options", [[], ["shooting single"]])
-def test_imode8_free_initial_state(no_apmonitor, ext, options):
+def test_imode8_free_initial_state(isolated_solve, ext, options):
     # The data are 3 e^{-1.3 t} apart from the first point; exact integration recovers both.
     m, k, x = _est_x0(8, options)
     assert abs(k - 1.3) < 1e-6 and abs(x[0] - 3.0) < 1e-6
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_imode8_free_initial_lobatto_is_imode5(no_apmonitor, ext):
+def test_imode8_free_initial_lobatto_is_imode5(isolated_solve, ext):
     m8, k8, x8 = _est_x0(8, ["integrator lobatto"])
     m5, k5, x5 = _est_x0(5)
     assert abs(k8 - k5) < 1e-8 and np.allclose(x8, x5, atol=1e-8)
-    assert abs(k5 - PINS["est_x0_i5_n2"]["k"][0]) < 1e-6
-    no_apmonitor.assert_clean(m8)
-    no_apmonitor.assert_clean(m5)
+    isolated_solve.assert_clean(m8)
+    isolated_solve.assert_clean(m5)
 
 
-def test_interior_pin_is_rejected(no_apmonitor, ext):
+def test_interior_pin_is_rejected(isolated_solve, ext):
     m = GEKKO(remote=False)
     m.time = T5
     u, x = _mv_state(m)
@@ -610,11 +541,11 @@ def test_interior_pin_is_rejected(no_apmonitor, ext):
     with pytest.raises(gekko_rust.ModelError) as ei:
         gekko_rust.solve(m, disp=False)
     assert "shooting.interior_pin" in [d["feature"] for d in ei.value.diagnostics]
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
 @pytest.mark.parametrize("imode", [6, 9])
-def test_a_tie_of_an_fv_to_itself_is_dropped(no_apmonitor, ext, imode):
+def test_a_tie_of_an_fv_to_itself_is_dropped(isolated_solve, ext, imode):
     def build(tie):
         m = GEKKO(remote=False)
         m.time = T5
@@ -637,8 +568,8 @@ def test_a_tie_of_an_fv_to_itself_is_dropped(no_apmonitor, ext, imode):
     assert abs(m1.options.OBJFCNVAL - m0.options.OBJFCNVAL) < 1e-10
     assert any("same value" in n for n in m1._rust_result.notes)
     assert not m0._rust_result.notes
-    no_apmonitor.assert_clean(m1)
-    no_apmonitor.assert_clean(m0)
+    isolated_solve.assert_clean(m1)
+    isolated_solve.assert_clean(m0)
 
 
 def _mid_alg(imode, options=()):
@@ -661,26 +592,24 @@ def _mid_alg(imode, options=()):
 
 
 @pytest.mark.parametrize("shooting", ["single", "multiple"])
-def test_imode7_boundary_value_problem(no_apmonitor, ext, shooting):
+def test_imode7_boundary_value_problem(isolated_solve, ext, shooting):
     m, x, y = _mid_alg(7, [f"shooting {shooting}", "integrator_rtol 1e-11"])
     # x(0.4) = 0.5, so x_0 = 0.5 e^{0.4}.
     assert abs(x[0] - 0.5 * np.exp(0.4)) < 1e-8
     assert np.allclose(x, 0.5 * np.exp(0.4 - T5), atol=1e-8)
     assert np.allclose(y[1:], x[1:] ** 2, atol=1e-8)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_imode7_boundary_value_lobatto_is_imode4(no_apmonitor, ext):
+def test_imode7_boundary_value_lobatto_is_imode4(isolated_solve, ext):
     m7, x7, y7 = _mid_alg(7, ["integrator lobatto"])
     m4, x4, y4 = _mid_alg(4)
     assert np.allclose(x7, x4, atol=1e-8) and np.allclose(y7, y4, atol=1e-8)
-    ref = PINS["mid_alg_i4_n2"]
-    assert np.allclose(x7, ref["x"], atol=1e-6) and np.allclose(y7, ref["y"], atol=1e-6)
-    no_apmonitor.assert_clean(m7)
-    no_apmonitor.assert_clean(m4)
+    isolated_solve.assert_clean(m7)
+    isolated_solve.assert_clean(m4)
 
 
-def test_imode7_pins_must_match_freed_values(no_apmonitor, ext):
+def test_imode7_pins_must_match_freed_values(isolated_solve, ext):
     m = GEKKO(remote=False)
     m.time = T5
     x = m.Var(1.0)
@@ -692,7 +621,7 @@ def test_imode7_pins_must_match_freed_values(no_apmonitor, ext):
         gekko_rust.solve(m, disp=False)
     d = [d for d in ei.value.diagnostics if d["feature"] == "shooting.pins_dof"]
     assert d and "0 freed" in d[0]["message"]
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
 # ---- Free variables under shooting (shooting.md §7, A-47) ------------------------------------
@@ -736,7 +665,7 @@ def _solve_free(kind, imode, options=()):
 
 @pytest.mark.parametrize("kind", ["ineq", "bounds", "param"])
 @pytest.mark.parametrize("shooting", ["single", "multiple"])
-def test_imode9_free_variable_lobatto_equals_imode6(no_apmonitor, ext, kind, shooting):
+def test_imode9_free_variable_lobatto_equals_imode6(isolated_solve, ext, kind, shooting):
     m9, v9, x9 = _solve_free(kind, 9, ["integrator lobatto", f"shooting {shooting}"])
     m6, v6, x6 = _solve_free(kind, 6)
     name = "p1" if kind == "param" else "v2"
@@ -744,13 +673,13 @@ def test_imode9_free_variable_lobatto_equals_imode6(no_apmonitor, ext, kind, sho
     assert any(f"no equation determines '{name}'" in n for n in notes), notes
     assert abs(m9.options.OBJFCNVAL - m6.options.OBJFCNVAL) < 1e-7
     assert np.allclose(v9[1:], v6[1:], atol=1e-5) and np.allclose(x9, x6, atol=1e-6)
-    no_apmonitor.assert_clean(m9)
-    no_apmonitor.assert_clean(m6)
+    isolated_solve.assert_clean(m9)
+    isolated_solve.assert_clean(m6)
 
 
 @pytest.mark.parametrize("kind", ["ineq", "bounds", "param"])
 @pytest.mark.parametrize("shooting", ["single", "multiple"])
-def test_imode9_free_variable_is_held_like_an_mv(no_apmonitor, ext, kind, shooting):
+def test_imode9_free_variable_is_held_like_an_mv(isolated_solve, ext, kind, shooting):
     opts = [f"shooting {shooting}", "integrator_rtol 1e-11"]
     m, v, x = _solve_free(kind, 9, opts)
     mv, u, xu = _solve_free("mv", 9, opts)
@@ -764,8 +693,8 @@ def test_imode9_free_variable_is_held_like_an_mv(no_apmonitor, ext, kind, shooti
     assert np.allclose(v[1:], u[1:], atol=1e-5)
     # Optimal for the exact dynamics: below 2 the gradient of the objective in v_k vanishes.
     assert v[1] > 2 - 1e-6 and v[-1] < 2 - 1e-2
-    no_apmonitor.assert_clean(m)
-    no_apmonitor.assert_clean(mv)
+    isolated_solve.assert_clean(m)
+    isolated_solve.assert_clean(mv)
 
 
 def _est_rate(imode, options=(), tol=None):
@@ -791,27 +720,27 @@ def _est_rate(imode, options=(), tol=None):
 
 
 @pytest.mark.parametrize("options", [[], ["shooting single"]])
-def test_imode8_freed_parameter_recovers_the_rate(no_apmonitor, ext, options):
+def test_imode8_freed_parameter_recovers_the_rate(isolated_solve, ext, options):
     m, k, x = _est_rate(8, options + ["integrator_rtol 1e-11"])
     # Exact data: k_k = 1.3 on every interval, the fit exact. Late intervals, where x is
     # small, pin k weakly: the solver's 1e-6 stop leaves k within 1e-4 there (single shooting).
     assert np.allclose(k[1:], 1.3, atol=1e-4)
     assert np.allclose(x, np.exp(-1.3 * np.array(m.time)), atol=1e-6)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_imode8_freed_parameter_lobatto_is_imode5(no_apmonitor, ext):
+def test_imode8_freed_parameter_lobatto_is_imode5(isolated_solve, ext):
     # Solved to 1e-10: late intervals pin k weakly, so the default 1e-6 stop leaves it 1e-4
     # from IMODE 5's.
     m8, k8, x8 = _est_rate(8, ["integrator lobatto"], tol=1e-10)
     m5, k5, x5 = _est_rate(5, tol=1e-10)
     assert np.allclose(k8[1:], k5[1:], atol=1e-6) and np.allclose(x8, x5, atol=1e-8)
-    no_apmonitor.assert_clean(m8)
-    no_apmonitor.assert_clean(m5)
+    isolated_solve.assert_clean(m8)
+    isolated_solve.assert_clean(m5)
 
 
 @pytest.mark.parametrize("kind", ["ineq", "param"])
-def test_imode7_free_variable_is_rejected(no_apmonitor, ext, kind):
+def test_imode7_free_variable_is_rejected(isolated_solve, ext, kind):
     m = GEKKO(remote=False)
     _free_var(m, kind)
     m.options.IMODE = 7
@@ -820,7 +749,7 @@ def test_imode7_free_variable_is_rejected(no_apmonitor, ext, kind):
         gekko_rust.solve(m, disp=False)
     d = [d for d in ei.value.diagnostics if d["feature"] == "shooting.free_variable"]
     assert d and "no equation determines" in d[0]["message"]
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
 # ---- failures found on the corpus (docs/development/reports/shooting-failures.md) ----------
@@ -853,7 +782,7 @@ def _fishing(imode, options=(), n=101):
 
 @pytest.mark.parametrize("hessian", ["fd", None])
 @pytest.mark.parametrize("integrator", ["lobatto", "radau"])
-def test_imode9_fishing_starts_from_the_guesses(no_apmonitor, ext, integrator, hessian):
+def test_imode9_fishing_starts_from_the_guesses(isolated_solve, ext, integrator, hessian):
     # `hessian fd` starts at the guesses, as IMODE 6 does: a single-shooting sweep of the
     # guess (u = 1) hits the singularity (Radau: step-size underflow at t = 8.33; lobatto: a
     # start near x = 0 from which the BFGS solve does not converge). The singular arc needs
@@ -871,7 +800,7 @@ def test_imode9_fishing_starts_from_the_guesses(no_apmonitor, ext, integrator, h
     else:
         # Radau integrates exactly where the collocation step approximates: a better harvest.
         assert m9.options.OBJFCNVAL < -10680
-    no_apmonitor.assert_clean(m9)
+    isolated_solve.assert_clean(m9)
 
 
 def _storage(imode, options=()):
@@ -926,7 +855,7 @@ def _storage(imode, options=()):
     return m
 
 
-def test_imode9_free_variable_start_meets_the_guesses(no_apmonitor, ext):
+def test_imode9_free_variable_start_meets_the_guesses(isolated_solve, ext):
     # The free variable's column starts where the variables it stands for meet their guesses
     # (shooting.md §8), so the start no longer depends on which variable the matching freed:
     # about 100 iterations with either Hessian where it was 250 and more, the IMODE 6
@@ -937,42 +866,16 @@ def test_imode9_free_variable_start_meets_the_guesses(no_apmonitor, ext):
         m9 = _storage(9, ["integrator lobatto", f"hessian {hessian}"])
         assert m9._rust_result.iterations < 200, (hessian, m9._rust_result.iterations)
         assert abs(m9.options.OBJFCNVAL - m6.options.OBJFCNVAL) < 1e-6 * abs(m6.options.OBJFCNVAL)
-        no_apmonitor.assert_clean(m9)
+        isolated_solve.assert_clean(m9)
 
 
-def _energy_storage_pair():
-    """Energy_Dispatch #2858d03774f2 as frozen before APMonitor solved it (IMODE 6): two
-    storages whose store and recover rates satisfy ``store * recover <= 0``."""
-    path = (
-        pathlib.Path(__file__).resolve().parents[1]
-        / "fixtures/reference/local/imode6/examples_Energy_Dispatch_ipynb.json"
-    )
-    models = json.loads(path.read_text(encoding="utf-8"))["models"]
-    return next(e for e in models if e["label"].endswith("#2858d03774f2"))
-
-
-def _solve_raw(entry, imode, options):
-    raw = dict(entry["raw"], remote=False, solver_options=list(options))
-    raw["global_options"] = dict(raw["global_options"], IMODE=imode)
-    compiled = gekko_rust._native.compile_raw(raw, "solve")
-    r = compiled.solve(tol=1e-6, max_iter=1000, log=False)
-    return compiled, r
-
-
-def test_product_inequalities_are_elastic_in_shooting(no_apmonitor):
-    # ``store * recover <= 0`` has a zero gradient where both rates vanish, so its multiplier is
-    # unbounded there. Solved in elastic form (complementarity.md, "Product inequalities"), the
-    # lobatto IMODE 9 solve reaches IMODE 6's objective in under 150 iterations. Before, the
-    # BFGS stopped after 483 iterations at 1003.48739, 1.2e-5 above APMonitor (1003.4750075).
-    entry = _energy_storage_pair()
-    c6, r6 = _solve_raw(entry, 6, [])
-    assert r6["success"], r6["message"]
-    assert "penalty weight" in r6["message"]
-    for options in (["integrator lobatto"], ["integrator lobatto", "hessian fd"]):
-        c9, r9 = _solve_raw(entry, 9, ["shooting multiple"] + options)
-        assert r9["success"], (options, r9["message"])
-        assert r9["iterations"] < 150, (options, r9["iterations"])
-        assert abs(r9["objective"] - r6["objective"]) < 1e-7 * abs(r6["objective"]), options
-        assert r9["objective"] <= entry["objective"], (options, r9["objective"])
-        slots = [x for n, x in zip(c9.variable_names, r9["x"]) if ".elastic" in n]
-        assert slots and max(slots) <= 1e-8 and min(slots) >= 0.0
+def test_product_inequalities_are_elastic_in_shooting(isolated_solve, ext):
+    # ``store * recover <= 0`` has a zero gradient where both rates vanish; solved in elastic
+    # form (complementarity.md, "Product inequalities"), IMODE 9 lobatto matches IMODE 6.
+    m6 = _storage(6)
+    for hessian in ["fd", "bfgs"]:
+        m9 = _storage(9, ["integrator lobatto", f"hessian {hessian}"])
+        assert m9.options.APPSTATUS == 1
+        assert abs(m9.options.OBJFCNVAL - m6.options.OBJFCNVAL) < 1e-6 * abs(m6.options.OBJFCNVAL)
+        isolated_solve.assert_clean(m9)
+    isolated_solve.assert_clean(m6)

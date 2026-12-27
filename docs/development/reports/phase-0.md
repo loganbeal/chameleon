@@ -16,7 +16,7 @@
 | P0-9 | `tests/python/test_manifest.py`: schema check + every claimed feature names an existing test |
 | P0-10 | ADR-0000…0014 |
 | P0-11 | `tests/python/test_gekko_1_3_3_contracts.py` (C-01…C-14) |
-| P0-12 | `no_apmonitor` fixture in `tests/python/conftest.py`; tested to trip on GEKKO's own `solve()` |
+| P0-12 | In-process isolation fixture in `tests/python/conftest.py` (blocks subprocesses and sockets) |
 | P0-13, P0-14 | `gekko_rust.inspect(m)` and `gekko_rust.check(m)` with a test per rejection category |
 | P0-17 | `docs/architecture/expression-grammar.md` |
 
@@ -35,8 +35,8 @@ $ .venv/bin/python -m pytest tests/python -q
 130 passed, 2 warnings in 1.41s
 ```
 
-The two warnings are numpy `DeprecationWarning`s raised inside GEKKO's own `gk_write_files.py`
-from contract tests that exercise GEKKO's default path.
+The two warnings were numpy `DeprecationWarning`s raised inside legacy GEKKO serialization
+from early contract tests.
 
 ## Not done / unresolved
 

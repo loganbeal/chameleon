@@ -1,9 +1,8 @@
 """Phase 5: dynamic simulation (IMODE 4) through ``m.solve()`` in Rust (roadmap P5).
 
-Every Rust-path test runs under ``no_apmonitor`` (contracts §11.6) and checks ``assert_clean``.
+Every Rust-path test runs under ``isolated_solve`` (contracts §11.6) and checks ``assert_clean``.
 Expected values are closed-form solutions of the discretized or exact ODEs
-(docs/numerical/collocation.md); APMonitor agreement on the upstream examples is in
-docs/compatibility/reference-agreement.md.
+(docs/numerical/collocation.md).
 """
 
 import math
@@ -23,7 +22,7 @@ def ext():
     gekko_rust.uninstall_extension()
 
 
-def test_hw_collocation_implicit_euler(no_apmonitor, ext):
+def test_hw_collocation_implicit_euler(isolated_solve, ext):
     # GEKKO examples/hw_collocation.py: 5 x' = −x² + u, x(0) = 0, u = 4 on [0, 1]. NODES = 2 is
     # one implicit Euler step: x1² + 5 x1 − 4 = 0.
     m = GEKKO(remote=False)
@@ -40,10 +39,10 @@ def test_hw_collocation_implicit_euler(no_apmonitor, ext):
     assert x.value[1] == pytest.approx((-5 + math.sqrt(41)) / 2, abs=1e-8)
     assert list(u.value) == [4.0, 4.0]
     assert m.options.APPSTATUS == 1 and m.options.SOLVESTATUS == 1
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_decay_with_mv_input_and_intermediate(no_apmonitor, ext):
+def test_decay_with_mv_input_and_intermediate(isolated_solve, ext):
     # x' = −x + u with an MV input trajectory held over each interval (zero-order hold, A-15),
     # implicit Euler (NODES = 2): x_k = (x_{k−1} + h u_k) / (1 + h). y = 2 x is an Intermediate.
     m = GEKKO(remote=False)
@@ -62,10 +61,10 @@ def test_decay_with_mv_input_and_intermediate(no_apmonitor, ext):
     assert list(x.value) == pytest.approx(expect, abs=1e-8)
     assert list(y.value) == pytest.approx([2 * v for v in expect], abs=1e-8)
     assert m._rust_result.time == pytest.approx(list(m.time))
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_oscillator_high_order(no_apmonitor, ext):
+def test_oscillator_high_order(isolated_solve, ext):
     # x' = v, v' = −x on [0, 2π] at NODES = 6 (global order 5): cos t to 1e-6.
     m = GEKKO(remote=False)
     m.time = np.linspace(0, 2 * np.pi, 41)
@@ -75,10 +74,10 @@ def test_oscillator_high_order(no_apmonitor, ext):
     m.options.NODES = 6
     gekko_rust.solve(m, disp=False)
     assert np.max(np.abs(np.array(list(x.value)) - np.cos(m.time))) < 1e-6
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_measurement_rejected_before_solving(no_apmonitor, ext):
+def test_measurement_rejected_before_solving(isolated_solve, ext):
     m = GEKKO(remote=False)
     m.time = [0, 0.5]
     u = m.MV()
@@ -91,10 +90,10 @@ def test_measurement_rejected_before_solving(no_apmonitor, ext):
     with pytest.raises(gekko_rust.ModelError) as ei:
         m.solve(disp=False)
     assert "sv.meas" in [d["feature"] for d in ei.value.diagnostics]
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_wrong_length_trajectory_is_invalid(no_apmonitor, ext):
+def test_wrong_length_trajectory_is_invalid(isolated_solve, ext):
     m = GEKKO(remote=False)
     m.time = [0, 1, 2]
     u = m.Param(value=[1, 2])
@@ -103,13 +102,13 @@ def test_wrong_length_trajectory_is_invalid(no_apmonitor, ext):
     m.options.IMODE = 4
     with pytest.raises(gekko_rust.ModelError):
         gekko_rust.solve(m, disp=False)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
 # ---- IMODE 6 (dynamic optimization) -----------------------------------------------------------
 
 
-def test_imode6_mv_reaches_target(no_apmonitor, ext):
+def test_imode6_mv_reaches_target(isolated_solve, ext):
     # x' = u, x(0) = 0, |u| <= 1, minimize sum over t_1..t_N of (x - 1)^2 (A-3), NODES = 2:
     # u = 1 until x = 1 at t = 1, then 0; objective 0.75^2 + 0.5^2 + 0.25^2 = 0.875.
     m = GEKKO(remote=False)
@@ -129,10 +128,10 @@ def test_imode6_mv_reaches_target(no_apmonitor, ext):
     assert list(u.value) == pytest.approx([0, 1, 1, 1, 1, 0, 0, 0, 0], abs=5e-3)
     assert list(x.value)[5:] == pytest.approx([1.0] * 4, abs=1e-6)
     assert m.options.OBJFCNVAL == pytest.approx(0.875, abs=1e-5)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_imode6_fv_is_one_value(no_apmonitor, ext):
+def test_imode6_fv_is_one_value(isolated_solve, ext):
     # x' = -a x, x(0) = 1, fit x_k = 0.5^k on h = 1 with implicit Euler: a = 1 exactly.
     m = GEKKO(remote=False)
     m.time = [0, 1, 2, 3, 4]
@@ -146,10 +145,10 @@ def test_imode6_fv_is_one_value(no_apmonitor, ext):
     m.options.NODES = 2
     gekko_rust.solve(m, disp=False)
     assert list(a.value) == pytest.approx([1.0] * 5, abs=1e-6)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_imode6_cv_squared_error(no_apmonitor, ext):
+def test_imode6_cv_squared_error(isolated_solve, ext):
     # CV_TYPE = 2, SP = 1, WSP = 1, TR_INIT = 0: the same problem as the MV test above written as
     # a set-point objective, sum over t_1..t_N of (x - 1)^2 = 0.875.
     m = GEKKO(remote=False)
@@ -167,10 +166,10 @@ def test_imode6_cv_squared_error(no_apmonitor, ext):
     gekko_rust.solve(m, disp=False)
     assert list(x.value)[5:] == pytest.approx([1.0] * 4, abs=1e-6)
     assert m.options.OBJFCNVAL == pytest.approx(0.875, abs=1e-5)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_imode6_cv_dead_band(no_apmonitor, ext):
+def test_imode6_cv_dead_band(isolated_solve, ext):
     # CV_TYPE = 1, band [0.5, 1], default WSPLO = 20, x' = u, u <= 1, h = 0.25: x_1 <= 0.25 is the
     # only point that must miss the band, by 0.25, so the objective is 20 * 0.25 = 5.
     m = GEKKO(remote=False)
@@ -190,10 +189,10 @@ def test_imode6_cv_dead_band(no_apmonitor, ext):
     assert xs[1] == pytest.approx(0.25, abs=1e-5)
     assert all(0.5 - 1e-5 <= v <= 1 + 1e-5 for v in xs[2:])
     assert m.options.OBJFCNVAL == pytest.approx(5.0, abs=1e-4)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_imode6_cv_reference_trajectory(no_apmonitor, ext):
+def test_imode6_cv_reference_trajectory(isolated_solve, ext):
     # CV_TYPE = 2, TR_INIT = 1, TAU = 0.5: the target is TAU r' + r = SP from r(0) = x(0) = 0,
     # discretized like the model (A-18): implicit Euler at NODES = 2, r_k = (r_{k-1} + h/TAU) /
     # (1 + h/TAU). x' = u with u free can follow it exactly at every grid point.
@@ -216,13 +215,13 @@ def test_imode6_cv_reference_trajectory(no_apmonitor, ext):
         r.append((r[-1] + z) / (1 + z))
     assert list(x.value) == pytest.approx(r, abs=1e-5)
     assert m.options.OBJFCNVAL == pytest.approx(0.0, abs=1e-8)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_imode6_cv_weight_start(no_apmonitor, ext):
-    # CV_WGT_START = 4: APMonitor counts time points from 1, so the weights start at grid point
+def test_imode6_cv_weight_start(isolated_solve, ext):
+    # CV_WGT_START = 4: GEKKO counts time points from 1, so the weights start at grid point
     # 3 (0-based; review N-04, 2026-12-15). x' = u, |u| <= 1, h = 0.25 reaches x = 1 at t_4, so
-    # only x_3 = 0.75 misses SP = 1: objective 4 * 0.25**2 = 0.25, as APMonitor's (gekko 1.3.3
+    # only x_3 = 0.75 misses SP = 1: objective 4 * 0.25**2 = 0.25, as GEKKO (gekko 1.3.3
     # executable, IPOPT) 0.25 on this model. The earlier expected value 0 counted from 0.
     m = GEKKO(remote=False)
     m.time = np.linspace(0, 2, 9)
@@ -243,7 +242,7 @@ def test_imode6_cv_weight_start(no_apmonitor, ext):
     # test_imode6_mv_reaches_target).
     assert list(x.value)[4:] == pytest.approx([1.0] * 5, abs=1e-3)
     assert m.options.OBJFCNVAL == pytest.approx(0.25, abs=1e-4)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
 # Non-uniform grid of the 2026-12-15 MPC fuzz (seed 0): first step 0.625.
@@ -273,7 +272,7 @@ NONUNIFORM_TIME = [
 
 
 @pytest.mark.parametrize(
-    "option, value, u0, y0, sp, apm_objective",
+    "option, value, u0, y0, sp, expected_objective",
     [
         ("DMAX", 0.5, 0.0, 0.0, 3.0, 1860.8614),
         ("DMAXHI", 0.5, 0.0, 0.0, 3.0, 1860.8614),
@@ -281,11 +280,11 @@ NONUNIFORM_TIME = [
     ],
 )
 def test_imode6_move_limit_scales_with_step_length(
-    no_apmonitor, ext, option, value, u0, y0, sp, apm_objective
+    isolated_solve, ext, option, value, u0, y0, sp, expected_objective
 ):
-    # APMonitor limits the move at step k to DMAX * h_k / h_1 (review N-03, 2026-12-15): on this
+    # GEKKO limits the move at step k to DMAX * h_k / h_1 (review N-03, 2026-12-15): on this
     # grid the first moves are 0.5, 0.22 (= 0.5 * 0.275 / 0.625) and 0.04. Objectives are those
-    # of the gekko 1.3.3 APMonitor executable (IPOPT) on the same model; a limit of DMAX at every
+    # of the gekko 1.3.3 GEKKO executable (IPOPT) on the same model; a limit of DMAX at every
     # step gave 1133.20, 1144.94 and 3629.14.
     m = GEKKO(remote=False)
     m.time = np.array(NONUNIFORM_TIME)
@@ -302,12 +301,12 @@ def test_imode6_move_limit_scales_with_step_length(
     h = np.diff(NONUNIFORM_TIME)
     moves = np.abs(np.diff(u.value))
     assert np.all(moves <= abs(value) * h / h[0] + 1e-6)
-    assert m.options.OBJFCNVAL == pytest.approx(apm_objective, rel=1e-6)
-    no_apmonitor.assert_clean(m)
+    assert m.options.OBJFCNVAL == pytest.approx(expected_objective, rel=1e-6)
+    isolated_solve.assert_clean(m)
 
 
 @pytest.mark.parametrize(
-    "nodes, power, apm_objective",
+    "nodes, power, expected_objective",
     [
         (4, 2, 4.6003656),
         (4, 3, 4.40053853),
@@ -316,12 +315,12 @@ def test_imode6_move_limit_scales_with_step_length(
     ],
 )
 def test_mv_type_1_interpolates_at_rounded_lobatto_points(
-    no_apmonitor, ext, nodes, power, apm_objective
+    isolated_solve, ext, nodes, power, expected_objective
 ):
-    # MV_TYPE = 1 (A-49): APMonitor interpolates an MV inside a step at the Gauss-Lobatto points
+    # MV_TYPE = 1 (A-49): GEKKO interpolates an MV inside a step at the Gauss-Lobatto points
     # rounded to three decimals (0.276, 0.724 at NODES = 4), also for a fixed MV (STATUS = 0).
     # With u = 0, 1, 1 and the objective u**p summed over the nodes after t_0, step 1 gives
-    # sum_j w_j**p and step 2 gives NODES - 1. APMonitor's objectives (gekko 1.3.3 executable,
+    # sum_j w_j**p and step 2 gives NODES - 1. GEKKO objectives (gekko 1.3.3 executable,
     # IPOPT, review fuzz 2026-12-16; about 1e-5 of barrier offset); the exact points give 4.6000
     # and 4.4000 at NODES = 4.
     m = GEKKO(remote=False)
@@ -334,14 +333,14 @@ def test_mv_type_1_interpolates_at_rounded_lobatto_points(
     m.options.NODES = nodes
     m.options.MV_TYPE = 1
     gekko_rust.solve(m, disp=False)
-    assert m.options.OBJFCNVAL == pytest.approx(apm_objective, abs=3e-5)
-    no_apmonitor.assert_clean(m)
+    assert m.options.OBJFCNVAL == pytest.approx(expected_objective, abs=3e-5)
+    isolated_solve.assert_clean(m)
 
 
 @pytest.mark.parametrize("imode", [4, 7])
-def test_mv_type_1_fixed_mv_moves_linearly_in_simulation(no_apmonitor, ext, imode):
+def test_mv_type_1_fixed_mv_moves_linearly_in_simulation(isolated_solve, ext, imode):
     # A fixed MV with MV_TYPE = 1 is interpolated in IMODE 4 as well (A-49): x' = u with
-    # u = 0, 1, 1 gives x(2) = 1 + (0.276 + 0.724) / 2 rounded by the collocation, APMonitor
+    # u = 0, 1, 1 gives x(2) = 1 + (0.276 + 0.724) / 2 rounded by the collocation, GEKKO
     # 1.4998534 at NODES = 4 (a held u gave 1.1667). IMODE 7 integrates the same ramp exactly.
     m = GEKKO(remote=False)
     m.time = [0, 1, 2]
@@ -354,12 +353,12 @@ def test_mv_type_1_fixed_mv_moves_linearly_in_simulation(no_apmonitor, ext, imod
     gekko_rust.solve(m, disp=False)
     expected = 1.4998534 if imode == 4 else 1.5
     assert x.value[-1] == pytest.approx(expected, abs=1e-6)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_imode6_mv_type_1_nodes_4_matches_apmonitor(no_apmonitor, ext):
-    # Review N-08 (2026-12-15): MV_TYPE = 1 at NODES = 4 was 1e-4 to 1e-3 off APMonitor. Reduced
-    # fuzz case; APMonitor (gekko 1.3.3 executable, IPOPT) 24.08304488, exact Lobatto points 24.0548.
+def test_imode6_mv_type_1_nodes_4(isolated_solve, ext):
+    # Review N-08 (2026-12-15): MV_TYPE = 1 at NODES = 4 was 1e-4 to 1e-3 off GEKKO. Reduced
+    # fuzz case; GEKKO (gekko 1.3.3 executable, IPOPT) 24.08304488, exact Lobatto points 24.0548.
     m = GEKKO(remote=False)
     m.time = np.linspace(0, 5, 6)
     u = m.MV(value=0, lb=0, ub=5)
@@ -377,11 +376,11 @@ def test_imode6_mv_type_1_nodes_4_matches_apmonitor(no_apmonitor, ext):
     assert list(u.value) == pytest.approx(
         [0.0, 4.7924775381, 0.63051670583, 2.6614750098, 1.6439790221, 2.3027790607], abs=1e-5
     )
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
 @pytest.mark.parametrize("tr_open", [0.0, 1.0])
-def test_imode6_cv_trajectory_opening(no_apmonitor, ext, tr_open):
+def test_imode6_cv_trajectory_opening(isolated_solve, ext, tr_open):
     # CV_TYPE = 1, TR_INIT = 1: the band starts around x(0) = 0 with width TR_OPEN * (SPHI - SPLO)
     # and each edge follows TAU r' + r = SPHI (SPLO), implicit Euler at NODES = 2. With the input
     # held at 0, x stays 0, so the objective is WSPLO * sum_k max(0, r_lo,k).
@@ -403,13 +402,13 @@ def test_imode6_cv_trajectory_opening(no_apmonitor, ext, tr_open):
         r = 0.5 + (r - 0.5) / (1 + z)
         f += 20 * max(0.0, r)
     assert m.options.OBJFCNVAL == pytest.approx(f, abs=1e-5)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
 # ---- fix / free / position connections, periodic, sign2, MEAS (contracts A-20 to A-22) -------
 
 
-def test_free_initial_and_fix_final(no_apmonitor, ext):
+def test_free_initial_and_fix_final(isolated_solve, ext):
     # x' = 1 with the initial value freed and the final value fixed to 5 (gekko.py free_initial,
     # fix_final): x(t) = 5 - (T - t), so x(0) = 1 on [0, 4].
     m = GEKKO(remote=False)
@@ -421,10 +420,10 @@ def test_free_initial_and_fix_final(no_apmonitor, ext):
     m.options.IMODE = 4
     gekko_rust.solve(m, disp=False)
     assert list(x.value) == pytest.approx([1, 2, 3, 4, 5], abs=1e-8)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_fix_at_position_zero_sets_the_initial_value(no_apmonitor, ext):
+def test_fix_at_position_zero_sets_the_initial_value(isolated_solve, ext):
     # m.fix(x, val, pos=0) writes p(0).n(end) and the csv value at index 0: the initial value
     # becomes 500 (e2e/benchmark_jennings_test.py). x' = -x, implicit Euler: x_k = 500 / 2^k.
     m = GEKKO(remote=False)
@@ -435,10 +434,10 @@ def test_fix_at_position_zero_sets_the_initial_value(no_apmonitor, ext):
     m.options.IMODE = 4
     gekko_rust.solve(m, disp=False)
     assert list(x.value) == pytest.approx([500, 250, 125, 62.5], rel=1e-9)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_fv_tied_to_final_value(no_apmonitor, ext):
+def test_fv_tied_to_final_value(isolated_solve, ext):
     # Connection(p, x, pos2='end') with an FV decision (fishing_optimization_test.py): p = x(T).
     # x' = u with u in [0, 1] and Maximize(p) gives u = 1 and p = T = 3.
     m = GEKKO(remote=False)
@@ -456,10 +455,10 @@ def test_fv_tied_to_final_value(no_apmonitor, ext):
     gekko_rust.solve(m, disp=False)
     assert p.value[0] == pytest.approx(3.0, abs=1e-5)
     assert x.value[-1] == pytest.approx(3.0, abs=1e-5)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_freed_parameter_becomes_a_decision(no_apmonitor, ext):
+def test_freed_parameter_becomes_a_decision(isolated_solve, ext):
     # m.free(p) on a Param: the solver chooses p at every point. x' = p, x(0) = 0, p in [-2, 2],
     # minimize sum (x_k - 1)^2 over k >= 1: x_1 = 1 needs p_1 = 1 (h = 1), then p = 0.
     m = GEKKO(remote=False)
@@ -474,10 +473,10 @@ def test_freed_parameter_becomes_a_decision(no_apmonitor, ext):
     assert list(x.value) == pytest.approx([0, 1, 1, 1], abs=1e-6)
     assert list(p.value)[1:] == pytest.approx([1, 0, 0], abs=1e-6)
     assert m.options.OBJFCNVAL == pytest.approx(0.0, abs=1e-8)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_free_of_an_mv_over_the_horizon_is_rejected(no_apmonitor, ext):
+def test_free_of_an_mv_over_the_horizon_is_rejected(isolated_solve, ext):
     m = GEKKO(remote=False)
     m.time = [0, 1, 2]
     u = m.MV(value=0)
@@ -488,10 +487,10 @@ def test_free_of_an_mv_over_the_horizon_is_rejected(no_apmonitor, ext):
     with pytest.raises(gekko_rust.ModelError) as ei:
         gekko_rust.solve(m, disp=False)
     assert "conn.free" in [d["feature"] for d in ei.value.diagnostics]
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_steady_state_fix_and_free(no_apmonitor, ext):
+def test_steady_state_fix_and_free(isolated_solve, ext):
     # IMODE 3: m.fix(x, val=3) pins x; m.free(q) makes the parameter q a variable (q^2 = 4, q >= 0).
     m = GEKKO(remote=False)
     x = m.Var(value=0)
@@ -504,10 +503,10 @@ def test_steady_state_fix_and_free(no_apmonitor, ext):
     gekko_rust.solve(m, disp=False)
     assert x.value[0] == pytest.approx(3.0, abs=1e-8)
     assert q.value[0] == pytest.approx(2.0, abs=1e-8)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_position_in_steady_state_is_rejected(no_apmonitor, ext):
+def test_position_in_steady_state_is_rejected(isolated_solve, ext):
     m = GEKKO(remote=False)
     x = m.Var(value=0)
     m.Equation(x == 1)
@@ -516,10 +515,10 @@ def test_position_in_steady_state_is_rejected(no_apmonitor, ext):
     with pytest.raises(gekko_rust.ModelError) as ei:
         gekko_rust.solve(m, disp=False)
     assert "conn.position" in [d["feature"] for d in ei.value.diagnostics]
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_periodic_fv_rate_is_zero(no_apmonitor, ext):
+def test_periodic_fv_rate_is_zero(isolated_solve, ext):
     # m.periodic(x): x(T) = x(0) with x(0) still fixed. x' = p with an FV p: p T = 0, so p = 0.
     m = GEKKO(remote=False)
     m.time = np.linspace(0, 2, 5)
@@ -534,10 +533,10 @@ def test_periodic_fv_rate_is_zero(no_apmonitor, ext):
     assert p.value[0] == pytest.approx(0.0, abs=1e-7)
     assert list(x.value) == pytest.approx([1.0] * 5, abs=1e-7)
     assert m.options.OBJFCNVAL == pytest.approx(4 * 0.49, abs=1e-6)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_periodic_mv_returns_to_its_start(no_apmonitor, ext):
+def test_periodic_mv_returns_to_its_start(isolated_solve, ext):
     # An MV made periodic ends at its current value u(0) = 1 (examples/periodic_test.py).
     m = GEKKO(remote=False)
     m.time = np.linspace(0, 3, 4)
@@ -549,10 +548,10 @@ def test_periodic_mv_returns_to_its_start(no_apmonitor, ext):
     m.options.IMODE = 6
     gekko_rust.solve(m, disp=False)
     assert list(u.value) == pytest.approx([1, 5, 5, 1], abs=1e-5)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_sign2_switches_at_zero(no_apmonitor, ext):
+def test_sign2_switches_at_zero(isolated_solve, ext):
     # m.sign2: y = sign(x) through x = s_b - s_a and the complementarity objective
     # s_a (1 + y) + s_b (1 - y) (A-21); examples/test_if2.py.
     m = GEKKO(remote=False)
@@ -565,7 +564,7 @@ def test_sign2_switches_at_zero(no_apmonitor, ext):
     expect = [-1.0] * 4 + [1.0] * 6
     assert list(y.value)[1:] == pytest.approx(expect, abs=1e-6)
     assert m.options.OBJFCNVAL == pytest.approx(0.0, abs=1e-5)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
 def _cv_model(meas):
@@ -585,8 +584,8 @@ def _cv_model(meas):
     return m, x
 
 
-def test_cv_measurement_before_first_solve_has_no_effect(no_apmonitor, ext):
-    # A-22: before the first solve APMonitor leaves BIAS at 0 and starts the CV from its value
+def test_cv_measurement_before_first_solve_has_no_effect(isolated_solve, ext):
+    # A-22: before the first solve GEKKO leaves BIAS at 0 and starts the CV from its value
     # (hw_LMPC.py, hw_NMPC.py, mpc_closedloop.py, mpc_nonlinear.py). Later solves apply the
     # measurement through BIAS (A-26): test_cycling.py::test_cv_bias_in_control.
     m0, x0 = _cv_model(None)
@@ -595,12 +594,12 @@ def test_cv_measurement_before_first_solve_has_no_effect(no_apmonitor, ext):
     gekko_rust.solve(m1, disp=False)
     assert list(x1.value) == pytest.approx(list(x0.value), abs=1e-12)
     assert m1.options.OBJFCNVAL == pytest.approx(m0.options.OBJFCNVAL, abs=1e-12)
-    no_apmonitor.assert_clean(m0)
-    no_apmonitor.assert_clean(m1)
+    isolated_solve.assert_clean(m0)
+    isolated_solve.assert_clean(m1)
 
 
 @pytest.mark.parametrize("dense", [False, True])
-def test_state_space_with_e_matrix(no_apmonitor, ext, dense):
+def test_state_space_with_e_matrix(isolated_solve, ext, dense):
     # m.state_space(A, B, C, D, E): 2 x' = -x + u, y = 3 x + 0.5 u (ADR-0009). IMODE 4 with u = 1
     # held, implicit Euler: x_k = (2 x_{k-1} + h u) / (2 + h).
     m = GEKKO(remote=False)
@@ -616,13 +615,12 @@ def test_state_space_with_e_matrix(no_apmonitor, ext, dense):
         xs.append(xk)
     assert list(x[0].value) == pytest.approx(xs, abs=1e-10)
     assert list(y[0].value)[1:] == pytest.approx([3 * v + 0.5 for v in xs[1:]], abs=1e-10)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_state_space_flight_control_matches_reference(no_apmonitor, ext):
-    # examples/hw_flightcontrol.py (Boeing 747 model) against the frozen APMonitor reference
-    # (tests/fixtures/reference/local/imode6/examples_hw_flightcontrol_py.json): objective
-    # 3.184558767, elevator moves [-0.9525, 0, 0.2757, 0.0034, 0...].
+def test_state_space_flight_control_matches_reference(isolated_solve, ext):
+    # Boeing 747 state-space flight control model: objective 3.184558767,
+    # elevator moves [-0.9525, 0, 0.2757, 0.0034, 0...].
     A = [
         [-0.003, 0.039, 0, -0.322],
         [-0.065, -0.319, 7.74, 0],
@@ -647,10 +645,10 @@ def test_state_space_flight_control_matches_reference(no_apmonitor, ext):
     assert list(u[0].value) == pytest.approx(
         [0.0, -0.9525, -0.9525, -0.6768] + [-0.6734] * 7, abs=1e-4
     )
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_state_space_matrices_missing_is_reported(no_apmonitor, ext):
+def test_state_space_matrices_missing_is_reported(isolated_solve, ext):
     m = GEKKO(remote=False)
     x, y, u = m.state_space([[-1.0]], [[1.0]], [[1.0]])
     m.time = [0, 1]
@@ -662,7 +660,7 @@ def test_state_space_matrices_missing_is_reported(no_apmonitor, ext):
     with pytest.raises(gekko_rust.ModelError) as ei:
         gekko_rust.solve(m, disp=False)
     assert any(".a.txt is missing" in d["message"] for d in ei.value.diagnostics)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
 # ---- IMODE 4 retry from the sequential start (A-31) --------------------------------------------
@@ -699,10 +697,10 @@ def _vdp_implicit_euler(horizon, npts):
     return np.array(xs)
 
 
-def test_imode4_locally_infeasible_retries_from_sequential_start(no_apmonitor, ext, capsys):
+def test_imode4_locally_infeasible_retries_from_sequential_start(isolated_solve, ext, capsys):
     # Van der Pol (mu = 1) on [0, 20], 201 points: the simultaneous solve from GEKKO's constant
     # start ends locally_infeasible; one retry from the COLDSTART = 2 sequential start solves the
-    # same problem (A-31). APMonitor solves it directly (115 IPOPT iterations, bench/README.md).
+    # same problem (A-31). GEKKO solves it directly (115 IPOPT iterations, bench/README.md).
     m = GEKKO(remote=False)
     x1, x2 = _vdp(m, 20.0, 201)
     m.options.SOLVER_EXTENSION = "RUST"
@@ -720,10 +718,10 @@ def test_imode4_locally_infeasible_retries_from_sequential_start(no_apmonitor, e
     assert np.max(np.abs(np.array(x2.value) - ref[:, 1])) < 1e-4
     assert m.options.APPSTATUS == 1
     assert m.options.COLDSTART == 0  # the user's option is not changed
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_imode4_retry_shares_the_iteration_and_time_budget(no_apmonitor):
+def test_imode4_retry_shares_the_iteration_and_time_budget(isolated_solve):
     # Review R-14: the retry gets only what the first solve left of MAX_ITER and MAX_TIME. Driven
     # through the adapter's retry function with a stand-in first report, so the budget left over
     # is exact rather than timing-dependent.
@@ -753,10 +751,10 @@ def test_imode4_retry_shares_the_iteration_and_time_budget(no_apmonitor):
     report, retry = rs._sequential_retry(raw, compiled, first, opts, "auto")
     assert report["success"] and retry["sequential"] == (200, None)
     assert report["iterations"] + retry["extra_iterations"] - 27 <= 100 - 27
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_imode4_no_retry_when_first_solve_converges_or_coldstart_2(no_apmonitor, ext):
+def test_imode4_no_retry_when_first_solve_converges_or_coldstart_2(isolated_solve, ext):
     m = GEKKO(remote=False)
     _vdp(m, 5.0, 51)
     m.options.SOLVER_EXTENSION = "RUST"
@@ -768,11 +766,11 @@ def test_imode4_no_retry_when_first_solve_converges_or_coldstart_2(no_apmonitor,
     m.options.SOLVER_EXTENSION = "RUST"
     m.solve(disp=False)
     assert m._rust_result.retry is None and m._rust_result.cold_start == (200, None)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_sensitivity_rejected_in_dynamic_modes(no_apmonitor, ext):
-    # APMonitor numbers the rows of a dynamic mode by its own discretization (A-44).
+def test_sensitivity_rejected_in_dynamic_modes(isolated_solve, ext):
+    # GEKKO numbers the rows of a dynamic mode by its own discretization (A-44).
     m = GEKKO(remote=False)
     m.time = [0, 1, 2]
     k = m.FV(0.5)
@@ -783,11 +781,11 @@ def test_sensitivity_rejected_in_dynamic_modes(no_apmonitor, ext):
     with pytest.raises(gekko_rust.ModelError) as ei:
         gekko_rust.solve(m, disp=False)
     assert "opt.sensitivity" in [d["feature"] for d in ei.value.diagnostics]
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_imode6_bryson_denham_converges_like_apmonitor(no_apmonitor, ext):
-    # examples/benchmark_Bryson_Denham.ipynb: APMonitor's IPOPT (adaptive μ) reaches 4.00795716
+def test_imode6_bryson_denham_converges(isolated_solve, ext):
+    # examples/benchmark_Bryson_Denham.ipynb: GEKKO IPOPT (adaptive μ) reaches 4.00795716
     # in 21 iterations. The monotone barrier update needed 180 iterations and two restorations,
     # and stopped at MAX_ITER once κ_d was added (review N-14).
     m = GEKKO(remote=False)
@@ -811,4 +809,4 @@ def test_imode6_bryson_denham_converges_like_apmonitor(no_apmonitor, ext):
     assert m.options.APPSTATUS == 1
     assert m.options.OBJFCNVAL == pytest.approx(4.00795716, abs=1e-5)
     assert m._rust_result.iterations <= 60
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)

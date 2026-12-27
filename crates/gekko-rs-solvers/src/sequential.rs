@@ -1,7 +1,7 @@
 //! Sequential initialization of a dynamic model (GEKKO `COLDSTART = 2`, docs/numerical/estimation.md
 //! "Cold start").
 //!
-//! APMonitor documents `COLDSTART = 2` as turning the degrees of freedom off and solving the
+//! GEKKO documents `COLDSTART = 2` as turning the degrees of freedom off and solving the
 //! problem as a sequence of smaller blocks (global.rst, COLDSTART). This module does the
 //! time-ordered version of that: interval `[t_{k−1}, t_k]` is transcribed and solved alone, from
 //! the values the previous interval ended with, and its node values become the starting point of

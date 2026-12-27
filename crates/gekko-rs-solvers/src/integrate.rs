@@ -8,8 +8,8 @@
 //! - [`Method::Rk45`]: the explicit Dormand–Prince 5(4) pair, adaptive with its embedded
 //!   estimate. Each stage solves `F` for `(ẋ, z)` at the stage state (index 1 required).
 //! - [`Method::Collocation`]: GEKKO's Gauss–Lobatto collocation with `NODES` points, one step per
-//!   grid interval and parameters held as in the simultaneous transcription (A-15). This is what
-//!   APMonitor's IMODE 7 computes.
+//!   grid interval and parameters held as in the simultaneous transcription (A-15). This matches
+//!   collocated IMODE 7 simulation.
 //!
 //! Inputs (parameters, decisions) are held over each grid interval at the value from its start
 //! (zero-order hold; a decision with MV_TYPE = 1 moves linearly), and at every grid point the

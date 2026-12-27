@@ -5,7 +5,7 @@ This module is used only when converting:
 
 * raw string expressions passed by user code (e.g. ``m.Equation("x^2 + y = 7")``);
 * models created by unpatched upstream ``gekko==1.3.3`` (where ``GK_Operators`` builds strings);
-* frozen legacy ``raw-gekko/0`` JSON fixtures (``tests/corpus/``, ``tests/fixtures/reference/``).
+* legacy ``raw-gekko/0`` JSON corpus fixtures (``tests/corpus/``).
 
 No ``eval`` or dynamic lookup is used; the parser is an iterative shunting-yard matching the
 documented GEKKO expression grammar.

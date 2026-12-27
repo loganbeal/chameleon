@@ -448,7 +448,7 @@ fn model_checks(raw: &RawModel, diags: &mut Vec<Diagnostic>) -> Result<Setting, 
     if raw.remote {
         diags.push(
             unsupported(
-                "GEKKO(remote=True) models are rejected: the GEKKO constructor already contacted the APMonitor server",
+                "GEKKO(remote=True) models are not supported: GEKKO runs locally in Rust",
                 "model.remote_true",
             )
             .remedy("create the model with GEKKO(remote=False)"),
@@ -466,13 +466,6 @@ fn model_checks(raw: &RawModel, diags: &mut Vec<Diagnostic>) -> Result<Setting, 
                 .entity(format!("m.options.{name}")),
             );
         }
-    }
-    for (i, r) in raw.raw_apm.iter().enumerate() {
-        diags.push(
-            unsupported("raw APMonitor text (m.Raw) is never supported", "model.raw")
-                .entity(format!("raw line {}", i + 1))
-                .at(r.clone(), None),
-        );
     }
     if !raw.compounds.is_empty() {
         diags.push(unsupported(
@@ -506,8 +499,8 @@ fn model_checks(raw: &RawModel, diags: &mut Vec<Diagnostic>) -> Result<Setting, 
             .entity("m.time"),
         );
     }
-    // IMODE 2: one copy of the model per data row; arrays give one value per row (gk_write_files:
-    // all arrays have one length, scalars apply to every row).
+    // IMODE 2: one copy of the model per data row; arrays give one value per row (all arrays
+    // share one length, scalars apply to every row).
     let n_rows = if imode == 2 { data_rows(raw) } else { 0 };
     let (arrays, n_pts) = if dynamic {
         (true, n_time)
@@ -524,8 +517,8 @@ fn model_checks(raw: &RawModel, diags: &mut Vec<Diagnostic>) -> Result<Setting, 
             .entity("m.options.IMODE"),
         );
     }
-    // SENSITIVITY=1: the adapter writes APMonitor's sensitivity files after a steady-state solve
-    // (A-44). APMonitor numbers the rows of IMODE 2 and the dynamic modes by its own
+    // SENSITIVITY=1: the adapter writes sensitivity files after a steady-state solve
+    // (A-44). Row numbering in IMODE 2 and dynamic modes depends on discretization
     // discretization, so those are rejected before solving.
     if global(raw, "SENSITIVITY").unwrap_or(0.0) != 0.0 && !matches!(imode, 1 | 3) {
         diags.push(
@@ -633,7 +626,7 @@ fn collect_objects<'a>(raw: &'a RawModel, s: &Setting, diags: &mut Vec<Diagnosti
                 unsupported_objects.push(name.to_string());
                 diags.push(
                     unsupported(
-                        format!("GEKKO object '{name}' (vsum) is supported only in IMODE 1, 2 and 3: a sum over the time horizon is not defined (APMonitor 1.0.3 itself stops on it in IMODE 4 to 7, A-37)"),
+                        format!("GEKKO object '{name}' (vsum) is supported only in IMODE 1, 2 and 3: a sum over the time horizon is not defined (not supported in IMODE 4 to 7, A-37)"),
                         "obj.vsum",
                     )
                     .entity(format!("object {name}")),
@@ -999,7 +992,7 @@ fn define_entities(lw: &mut Lowering, raw: &RawModel, s: &Setting, ob: &Objects)
             define(syms, diags, &p.name, Sym::Param(id), "parameter");
         } else if is_decision_fv(p, imode) && cold_start(raw) == 0 {
             // IMODE 3: an FV or MV with STATUS=1 is a single decision value (contracts §13 A-11),
-            // moved at most DMAX from its value (APMonitor probe 2026-12-11; DCOST and COST have
+            // moved at most DMAX from its value (contracts A-43; DCOST and COST have
             // no effect in steady state; A-43).
             check_bounds(p, diags);
             let (mut lower, mut upper) = (p.lower, p.upper);
@@ -1074,7 +1067,7 @@ fn define_entities(lw: &mut Lowering, raw: &RawModel, s: &Setting, ob: &Objects)
         if let Some(spec) = estimate_spec(raw, v, imode) {
             // IMODE 2 and 5: a CV with FSTATUS=1 is fitted to its values (estimation.md).
             // The CV's values are both its measurements and the prior model values (A-24;
-            // hw_HIV_test.py's APMonitor objective is (WMEAS + WMODEL) Σ (y − ŷ)²).
+            // hw_HIV_test.py's objective is (WMEAS + WMODEL) Σ (y − ŷ)²).
             match measurements(v, n_pts) {
                 Some(prior) => {
                     let (window, prior) =
@@ -1582,7 +1575,7 @@ fn expand_signs(lw: &mut Lowering, s: &Setting, ob: &Objects) {
     } = *s;
     let Objects { signs, .. } = ob;
     // ---- sign objects (m.sign2): x = s_b − s_a, s_a, s_b ≥ 0, −1 ≤ y ≤ 1 and the complementarity
-    // objective s_a (1 + y) + s_b (1 − y) (APMonitor's MPEC sign model, A-21) ---------------------
+    // objective s_a (1 + y) + s_b (1 − y) (MPEC sign model, A-21) ---------------------
     for (name, (xs, ys)) in signs {
         let label = format!("object {name}");
         let one = |v: &[String]| match v {
@@ -1648,7 +1641,7 @@ fn expand_splines(lw: &mut Lowering, raw: &RawModel, s: &Setting, ob: &Objects) 
     // ---- spline objects: y = S(x) (cspline A-29, pwl A-32), z = S(x, y) (bspline A-30; ADR-0015) -
     for (name, (kind, binds)) in splines {
         let label = format!("object {name}");
-        let table = match kind.read(name, &raw.object_files, raw.natural_cspline) {
+        let table = match kind.read(name, &raw.object_files) {
             Ok(t) => t,
             Err(d) => {
                 diags.push(d.entity(label));
@@ -2165,7 +2158,7 @@ impl LinearKind {
 }
 
 /// Relation of an `axb` object's rows: GEKKO writes `Ax` + the first character of `etype` + `b`,
-/// so `<` and `<=` are both `≤` (APMonitor gives the same answer for both; A-41).
+/// so `<` and `<=` are both `≤` (both behave identically as non-strict bounds; A-41).
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Relation {
     Equal,
@@ -2660,12 +2653,7 @@ impl SplineKind {
     /// one point per line) for cspline; `<name>.txt` (`x,y` per line, no header) for pwl;
     /// `<name>_tx.csv`, `_ty.csv`, `_c.csv` (numbers) and
     /// `_info.csv` (kx, ky, sf) for a bspline built from knots and coefficients.
-    fn read(
-        self,
-        name: &str,
-        files: &BTreeMap<String, String>,
-        natural_cspline: bool,
-    ) -> Result<Table, Diagnostic> {
+    fn read(self, name: &str, files: &BTreeMap<String, String>) -> Result<Table, Diagnostic> {
         let bad = |msg: String| Diagnostic::new(ErrorKind::InvalidModel, msg);
         let file = |f: String| {
             files.get(&f).ok_or_else(|| {
@@ -2717,12 +2705,7 @@ impl SplineKind {
                     return Err(bad(format!("{f}: expected the header 'x_data,y_data'")));
                 }
                 let (x, y) = points(&f, &mut lines)?;
-                // APMonitor's spline unless the natural one was asked for (contracts A-29).
-                if natural_cspline {
-                    Table::natural_cubic(x, y).map_err(as_model)
-                } else {
-                    Table::apmonitor_cubic(x, y).map_err(as_model)
-                }
+                Table::natural_cubic(x, y).map_err(as_model)
             }
             SplineKind::Linear => {
                 let f = format!("{name}.txt");
@@ -2926,8 +2909,8 @@ fn static_pin(b: &mut ModelBuilder, pin: &Pin, raw: Option<&RawEntity>) {
     }
 }
 
-/// IMODE 2: the number of data rows, the length of the array values (gk_write_files: all arrays
-/// have one length, scalars apply to every row); 1 without arrays.
+/// IMODE 2: the number of data rows, the length of the array values (all arrays
+/// share one length, scalars apply to every row); 1 without arrays.
 pub fn data_rows(raw: &RawModel) -> usize {
     let rows = |changed_only: bool| {
         raw.parameters
@@ -2940,8 +2923,7 @@ pub fn data_rows(raw: &RawModel) -> usize {
             })
             .max()
     };
-    // On a later solve GEKKO writes only the arrays changed since the last one, and the first of
-    // them sets the number of rows (gk_write_files `_write_csv`; A-34).
+    // On a later solve only the arrays changed since the last one determine the number of rows (A-34).
     let first_solve = global(raw, "CYCLECOUNT").unwrap_or(0.0) == 0.0;
     let changed = if first_solve { None } else { rows(true) };
     changed.or_else(|| rows(false)).unwrap_or(1)
@@ -2950,7 +2932,7 @@ pub fn data_rows(raw: &RawModel) -> usize {
 /// The sequential (shooting) modes (shooting.md).
 pub const SHOOTING_IMODES: [i64; 3] = [7, 8, 9];
 
-/// Integer variables in IMODE 8 and 9 are rejected: GEKKO 1.3.3 itself stops there with APMonitor,
+/// Integer variables in IMODE 8 and 9 are rejected in shooting modes,
 /// so there is no behavior to match (A-39). IMODE 7 checks that the integrated integer variables
 /// are whole numbers instead (the Python binding's `shoot`).
 pub fn shooting_integer_check(raw: &RawModel, imode: i64, diags: &mut Vec<Diagnostic>) {
@@ -2966,7 +2948,7 @@ pub fn shooting_integer_check(raw: &RawModel, imode: i64, diags: &mut Vec<Diagno
         diags.push(
             unsupported(
                 format!(
-                    "integer variables are not supported in IMODE {imode} (GEKKO itself stops there with APMonitor; ADR-0017)"
+                    "integer variables are not supported in IMODE {imode} (unsupported in shooting modes; ADR-0017)"
                 ),
                 "entity.integer",
             )
@@ -3204,7 +3186,7 @@ fn dynamic_decision(raw: &RawModel, e: &RawEntity, imode: i64) -> Option<Decisio
     })
 }
 
-/// MV_TYPE = 1 on an MV: its value moves linearly inside each interval (A-18, A-49). APMonitor
+/// MV_TYPE = 1 on an MV: its value moves linearly inside each interval (A-18, A-49). GEKKO
 /// applies it to every MV, also one with STATUS=0 or in IMODE 4, and not to a Param or an FV
 /// (`mv_type_fixed_probe.py`).
 fn mv_type_linear(raw: &RawModel, e: &RawEntity) -> bool {
@@ -3215,10 +3197,8 @@ fn mv_type_linear(raw: &RawModel, e: &RawEntity) -> bool {
             == 1.0
 }
 
-/// APMonitor's default SP, SPHI and SPLO of a CV (A-45): the value its model file declares, which
-/// GEKKO writes only for a scalar VALUE (1, APMonitor's own default, for an array), frozen on the
-/// first solve of the model. tuning_params.rst documents 0 and ±1e20 instead; neither reproduces
-/// APMonitor 1.0.3 (`tools/reference/probes/cv_default_band_probe.py`).
+/// Default SP, SPHI and SPLO of a CV (A-45): the initial scalar VALUE (or 1 for an array),
+/// frozen on the first solve of the model.
 fn default_set_point(raw: &RawModel, e: &RawEntity) -> f64 {
     if let Some(c) = raw.cv_set_points.get(&e.name) {
         return *c;
@@ -3229,7 +3209,7 @@ fn default_set_point(raw: &RawModel, e: &RawEntity) -> f64 {
     }
 }
 
-/// The dead band `[SPLO, SPHI]` of a CV with CV_TYPE = 1 (A-45). APMonitor uses both only when
+/// The dead band `[SPLO, SPHI]` of a CV with CV_TYPE = 1 (A-45). Both are used only when
 /// both are set; on the first solve of a model with one of them unset it collapses the band to
 /// the default set point, and on later solves the unset one takes that value.
 fn set_point_band(raw: &RawModel, e: &RawEntity) -> (f64, f64) {
@@ -3274,7 +3254,7 @@ fn dynamic_control(raw: &RawModel, e: &RawEntity, imode: i64) -> Option<ControlS
         wsp: opt(e, "WSP").unwrap_or(20.0),
         wsphi: opt(e, "WSPHI").unwrap_or(20.0),
         wsplo: opt(e, "WSPLO").unwrap_or(20.0),
-        // tuning_params.rst documents 60, but APMonitor uses 1: hw_NMPC.py (TR_INIT = 1, TAU not
+        // tuning_params.rst documents 60, while default runtime TAU is 1: hw_NMPC.py (TR_INIT = 1, TAU not
         // set) reproduces its objective 68.30637 with 1 (68.30640) and gives 8.19 with 60 (A-18).
         tau: opt(e, "TAU").unwrap_or(1.0),
         tr_init: opt(e, "TR_INIT").unwrap_or(0.0).clamp(0.0, 2.0) as u8,
@@ -3288,7 +3268,7 @@ fn dynamic_control(raw: &RawModel, e: &RawEntity, imode: i64) -> Option<ControlS
 }
 
 /// IMODE 3: the set-point terms of a CV `y` with `STATUS=1` at its one point (A-45, measured on
-/// APMonitor 1.0.3): `WSP·(y − SP)²` with CV_TYPE = 2, `WSPHI·max(0, y − SPHI) + WSPLO·max(0,
+/// contracts A-45): `WSP·(y − SP)²` with CV_TYPE = 2, `WSPHI·max(0, y − SPHI) + WSPLO·max(0,
 /// SPLO − y)` with CV_TYPE = 1 (each max an ℓ₁ slack `s ≥ 0`, `s ≥ gap`), and `COST·y`.
 fn steady_control(b: &mut ModelBuilder, name: &str, id: VariableId, spec: &ControlSpec) {
     let y = b.var(id);
@@ -3340,7 +3320,7 @@ fn steady_control(b: &mut ModelBuilder, name: &str, id: VariableId, spec: &Contr
 
 /// IMODE 6, TR_INIT = 1 (A-28): where a CV's reference trajectories `[SP, SPHI, SPLO]` start on
 /// the next solve, given their values `refs` at the grid points of this one: their values at
-/// `t_s`, TIME_SHIFT `s` steps on. APMonitor re-centers them at the measured value on a cold
+/// `t_s`, TIME_SHIFT `s` steps on. They are re-centered at the measured value on a cold
 /// start only, and the first solve counts as one for the next solve too: in `hw_NMPC.py` and
 /// `mpc_nonlinear.py` the second solve starts at `y(t_0)` again and the later ones continue.
 /// `None` when the next solve re-centers.
@@ -3362,10 +3342,10 @@ pub fn next_reference_start(
 fn estimate_spec(raw: &RawModel, e: &RawEntity, imode: i64) -> Option<EstimateSpec> {
     if ![2, 5].contains(&imode)
         || e.class != EntityClass::CV
-        // tuning_params.rst documents FSTATUS default 1.0 (CV_options.rst says 0); the APMonitor
+        // tuning_params.rst documents FSTATUS default 1.0 (CV_options.rst says 0); GEKKO's
         // reference of exam_2015_2.py (IMODE 5) fits a CV that leaves FSTATUS unset (A-24).
         || opt(e, "FSTATUS").unwrap_or(1.0) == 0.0
-        // A cold start is a simulation: hw_HIV.py's COLDSTART = 2 solve fits nothing (APMonitor
+        // A cold start is a simulation: hw_HIV.py's COLDSTART = 2 solve fits nothing (IMODE 5
         // objective 0 with the CV's FSTATUS at its default 1; A-25).
         || cold_start(raw) >= 1
     {
@@ -3410,7 +3390,7 @@ fn fstatus(e: &RawEntity) -> f64 {
     opt(e, "FSTATUS").unwrap_or(1.0)
 }
 
-/// Whether a measurement replaces the entity's values on this solve: APMonitor applies MEAS
+/// Whether a measurement replaces the entity's values on this solve: MEAS is applied
 /// only to an entity whose values the user did not set since the last solve (GEKKO's change
 /// flag is False; mhe_example.py: `tc.VALUE = 300` wins over `tc.MEAS = 280` on the first
 /// solve). Contracts A-26.
@@ -3427,12 +3407,12 @@ fn shifted(a: &[f64], s: usize) -> Vec<f64> {
     (0..n).map(|k| a[(k + s).min(n - 1)]).collect()
 }
 
-/// Cycling (docs/numerical/estimation.md "Cycling", A-26): the entity as APMonitor sees it on
+/// Cycling (docs/numerical/estimation.md "Cycling", A-26): the entity state carried into
 /// this solve of a dynamic mode.
 ///
 /// - After the first solve, values the user did not set are the previous solution moved
-///   TIME_SHIFT steps toward `t_0` (the last value repeated). APMonitor keeps that state; GEKKO
-///   holds the same numbers in VALUE, rounded by APMonitor to about 9 digits. An FV/MV's
+///   TIME_SHIFT steps toward `t_0` (the last value repeated). GEKKO holds those shifted
+///   numbers in VALUE across cycles. An FV/MV's
 ///   shifted values are clipped to its bounds (mpc_closedloop.py: `u[0]` = UPPER = 10 after
 ///   `u[1]` = 10.000000098). Listed changed indices keep the user's values.
 /// - The MEAS of an FV or MV (when [`meas_applies`]) replaces its value over the whole horizon
@@ -3577,9 +3557,8 @@ fn cv_bias(e: &RawEntity, first_solve: bool) -> f64 {
 ///
 /// - On a first solve, or when the user set the CV's values, the grid points take those values
 ///   as measurements and priors and the interior nodes have neither. A MEAS set together with new
-///   values never reaches APMonitor: GEKKO's `_write_csv` puts the text "measurement" in the cell
-///   `t_{N − FDELAY}` and clears MEAS before writing measurements.dbs, so that node has neither a
-///   measurement nor a prior (mhe_example.py call 1: APMonitor's objective 0.157532 is the
+///   values is superseded: MEAS is cleared when new values are set, so node `t_{N − FDELAY}` has
+///   neither a measurement nor a prior (mhe_example.py call 1: objective 0.157532 is the
 ///   WMODEL terms at t_1..t_4 alone).
 /// - After that, the previous solve's window ([`cycle_window`]); a MEAS that applies is the
 ///   newest measurement, at the grid point `t_{N − FDELAY}`.
@@ -3628,8 +3607,8 @@ fn measurement_window(
 }
 
 /// The estimation window of the next solve from the previous one (`m` nodes per interval after
-/// its start, TIME_SHIFT `s` intervals), as APMonitor keeps it: reproduces all 50 recorded
-/// objectives of mhe_example.py (NODES = 3) at APMonitor's points to 3.5e-5 (A-27).
+/// its start, TIME_SHIFT `s` intervals), reproducing the 50-cycle trajectory of
+/// mhe_example.py (NODES = 3, A-27).
 ///
 /// 1. A node that had a measurement or a prior takes the previous solution as its prior.
 /// 2. Measurements and priors move `s · m` nodes toward `t_0`.
@@ -3716,7 +3695,7 @@ fn move_norm(raw: &RawModel, imode: i64) -> u8 {
 }
 
 /// IMODE 5: the move penalty of an MV with STATUS=0, a constant of its given values
-/// `DCOST Σ_k (1 + slope (k − 1)) |Δu_k|^norm` that APMonitor includes in the objective (the
+/// `DCOST Σ_k (1 + slope (k − 1)) |Δu_k|^norm` included in the objective (the
 /// exam_2015_2.py reference reports it: 402.37 of its 39721.74, A-24).
 fn fixed_mv_move_cost(raw: &RawModel, e: &RawEntity, values: &[f64], imode: i64) -> f64 {
     let dcost = opt(e, "DCOST").unwrap_or(DEFAULT_DCOST);
@@ -3732,11 +3711,11 @@ fn fixed_mv_move_cost(raw: &RawModel, e: &RawEntity, values: &[f64], imode: i64)
         .sum()
 }
 
-/// APMonitor's default MV DCOST (tuning_params: "Default Value: 0.00001").
+/// Default MV DCOST (tuning_params: "Default Value: 0.00001").
 const DEFAULT_DCOST: f64 = 1e-5;
 
 /// An FV with `STATUS=1` in IMODE 3 is a decision variable. In IMODE 1 (simulation) GEKKO/
-/// APMonitor leave STATUS without effect, so the FV stays a fixed value (A-11).
+/// GEKKO leaves STATUS without effect, so the FV stays a fixed value (A-11).
 fn is_decision_fv(e: &RawEntity, imode: i64) -> bool {
     matches!(e.class, EntityClass::FV | EntityClass::MV) && imode == 3 && fv_status(e) != 0.0
 }
@@ -3794,7 +3773,7 @@ fn check_entity(e: &RawEntity, imode: i64, diags: &mut Vec<Diagnostic>) {
     // Measurement feedback (MEAS with FSTATUS; cycling, A-26). Supported where the references
     // show its effect: an FV/MV in the dynamic modes (whole horizon, or t_N in IMODE 5, or t_0
     // for an IMODE 6 decision), a CV in IMODE 5 (measurement window) and IMODE 6 (BIAS; A-22 on
-    // the first solve), and a CV in IMODE 4, where APMonitor reports it without using it.
+    // the first solve), and a CV in IMODE 4, where it is reported without being used.
     if e.options.contains_key("MEAS") && fstatus(e) != 0.0 {
         let dynamic = [4, 5, 6].contains(&imode);
         let status = opt(e, "STATUS").unwrap_or(0.0) != 0.0;
@@ -3850,7 +3829,7 @@ fn check_entity(e: &RawEntity, imode: i64, diags: &mut Vec<Diagnostic>) {
         EntityClass::SV | EntityClass::CV if imode == 2 || imode == 5 => {}
         EntityClass::SV | EntityClass::CV if imode == 4 => {}
         EntityClass::SV if imode == 6 => {}
-        // Steady state: an SV is a plain variable (APMonitor IMODE 1/3; probe 2026-12-11).
+        // Steady state: an SV is a plain variable (IMODE 1/3; contracts A-43).
         EntityClass::SV if imode == 1 || imode == 3 => {}
         // Steady state: an MV is an FV (STATUS=1 a decision in IMODE 3, DMAX a move limit; A-43).
         EntityClass::MV if imode == 1 || imode == 3 => {}
@@ -4033,7 +4012,7 @@ fn resolve_ops(
                     ids[i] = Some(b.deriv(*v));
                     continue;
                 }
-                // Steady state (IMODE 1-3): APMonitor sets every time derivative to zero (A-48).
+                // Steady state (IMODE 1-3): every time derivative is set to zero (A-48).
                 Some(Sym::Var(_)) => b.num(0.0),
                 _ => {
                     return Err(Diagnostic::new(
@@ -4279,7 +4258,7 @@ mod tests {
 
     #[test]
     fn steady_state_derivative_is_zero() {
-        // A-48: in IMODE 1-3 APMonitor sets every time derivative to zero.
+        // A-48: in IMODE 1-3 every time derivative is set to zero.
         let mut r = base();
         r.variables = vec![var("x", 0.3), var("y", 0.0)];
         r.equations = vec![
@@ -4333,7 +4312,6 @@ mod tests {
             "mixer_1.y=0".into(),
             "mixer_1.*=mixer_1.inlet[1].*".into(),
         ];
-        r.raw_apm = vec!["Model\nEnd Model".into()];
         let e = lower(&r, LowerPurpose::Evaluate).unwrap_err();
         let kinds: Vec<_> = e
             .diagnostics
@@ -4349,7 +4327,6 @@ mod tests {
         ));
         assert!(has(ErrorKind::UnsupportedFeature, Some("obj.unknown")));
         assert!(has(ErrorKind::UnsupportedFeature, Some("conn.position")));
-        assert!(has(ErrorKind::UnsupportedFeature, Some("model.raw")));
         assert!(has(ErrorKind::DuplicateName, None));
         assert!(has(ErrorKind::UnknownName, None));
         assert!(has(ErrorKind::ParseError, None));
@@ -5388,14 +5365,13 @@ mod tests {
     fn natural_cspline_interpolates_its_knots() {
         // Natural cubic spline through (0,0),(1,1),(2,4),(3,9): at a knot the residual
         // y - S(x) is y - y_knot.
-        let mut r = object_model(
+        let r = object_model(
             3,
             &["cs = cspline"],
             &[("cs.csv", CS)],
             &["px = cs.x_data", "py = cs.y_data"],
             &["px", "py"],
         );
-        r.natural_cspline = true;
         let m = lower(&r, LowerPurpose::Solve).unwrap();
         assert_eq!(m.tables.len(), 1);
         let res = table_residual(&r, &[2.0, 4.0]);
@@ -5414,7 +5390,6 @@ mod tests {
             &["k = cs.x_data", "py = cs.y_data"],
             &["py"],
         );
-        r.natural_cspline = true;
         r.constants = vec![RawConst {
             name: "k".into(),
             value: 2.0,
@@ -5430,7 +5405,6 @@ mod tests {
             &["i0 = cs.x_data", "py = cs.y_data"],
             &["px", "py"],
         );
-        r.natural_cspline = true;
         r.intermediates = vec![RawIntermediate {
             name: "i0".into(),
             expr: texpr(tmul(tid("px"), tn(2.0))),

@@ -22,7 +22,7 @@ def features(exc_info):
     return [d["feature"] for d in exc_info.value.diagnostics]
 
 
-def test_01_acceptance(no_apmonitor):
+def test_01_acceptance(isolated_solve):
     m = GEKKO(remote=False)
     x = m.Var(value=2.0)
     y = m.Var(value=3.0)
@@ -30,10 +30,10 @@ def test_01_acceptance(no_apmonitor):
     c = compile_model(m)
     close(c.evaluate_constraints()[0], 0.0)
     close(c.evaluate_constraints(x=[1.0, 2.0])[0], 1.0 + 2.0 - 7.0)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_02_linear_system_with_const(no_apmonitor):
+def test_02_linear_system_with_const(isolated_solve):
     m = GEKKO(remote=False)
     k = m.Const(4.0, name="kk")
     x = m.Var(value=1.0)
@@ -54,7 +54,7 @@ def test_02_linear_system_with_const(no_apmonitor):
     exp = [2 * xv + yv - zv - 3, xv - kv * yv + 3 * zv - 5, xv + yv + zv - kv]
     for a, e in zip(r, exp):
         close(a, e)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
 def _sigmoid(v):
@@ -86,7 +86,7 @@ SMOOTH = [
 
 
 @pytest.mark.parametrize("name,build,ref,val", SMOOTH, ids=[s[0] for s in SMOOTH])
-def test_03_smooth_function(no_apmonitor, name, build, ref, val):
+def test_03_smooth_function(isolated_solve, name, build, ref, val):
     m = GEKKO(remote=False)
     x = m.Var(value=val)
     m.Equation(build(m, x) == 0.25)
@@ -95,10 +95,10 @@ def test_03_smooth_function(no_apmonitor, name, build, ref, val):
     close(c.evaluate_constraints()[0], ref(val) - 0.25)
     val2 = val * 0.8
     close(c.evaluate_constraints(x=[val2])[0], ref(val2) - 0.25)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_04_unary_sign_torture(no_apmonitor):
+def test_04_unary_sign_torture(isolated_solve):
     m = GEKKO(remote=False)
     x = m.Var(value=1.5)
     m.Equation(x - -2 == 0)
@@ -116,10 +116,10 @@ def test_04_unary_sign_torture(no_apmonitor):
     r = c.evaluate_constraints(x=[3.0])
     close(r[3], -9.0)
     close(r[4], 9.0)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_05_reflected_operators(no_apmonitor):
+def test_05_reflected_operators(isolated_solve):
     m = GEKKO(remote=False)
     x = m.Var(value=1.5)
     m.Equation(2 / x == 0)
@@ -132,10 +132,10 @@ def test_05_reflected_operators(no_apmonitor):
         exp = [2 / xv, 2**xv, 3 - xv, 3 * xv]
         for a, e in zip(r, exp):
             close(a, e)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_06_intermediates_chained(no_apmonitor):
+def test_06_intermediates_chained(isolated_solve):
     m = GEKKO(remote=False)
     x = m.Var(value=1.2)
     y = m.Var(value=0.8)
@@ -162,10 +162,10 @@ def test_06_intermediates_chained(no_apmonitor):
     assert len(ints) == 3 == len(c.intermediate_names)
     for u, e in zip(ints, (a, b, d)):
         close(u, e)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_07_inequalities(no_apmonitor):
+def test_07_inequalities(isolated_solve):
     m = GEKKO(remote=False)
     x = m.Var(value=1.0, lb=-2.0, ub=5.0)
     y = m.Var(value=2.0, lb=0.0)
@@ -186,10 +186,10 @@ def test_07_inequalities(no_apmonitor):
     exp = [1 + 2 - 4, 1 - 2 - 1, 1 * 2 - 0.5, 1 + 4 - 1, 1 - 2]
     for a, e in zip(r, exp):
         close(a, e)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_08_objectives(no_apmonitor):
+def test_08_objectives(isolated_solve):
     m = GEKKO(remote=False)
     x = m.Var(value=1.5)
     y = m.Var(value=-0.5)
@@ -201,10 +201,10 @@ def test_08_objectives(no_apmonitor):
         exp = xv**2 - 3 * yv + (xv * yv + 1)
         close(c.evaluate_objective(x=[xv, yv]), exp)
     close(c.evaluate_objective(), 1.5**2 - 3 * -0.5 + (1.5 * -0.5 + 1))
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_09_param_and_fv(no_apmonitor):
+def test_09_param_and_fv(isolated_solve):
     m = GEKKO(remote=False)
     p = m.Param(value=2.5)
     f = m.FV(value=4.0)
@@ -227,10 +227,10 @@ def test_09_param_and_fv(no_apmonitor):
     for a, e in zip(r, exp):
         close(a, e)
     assert abs(r[0] - 6.5) > 1e-6  # differs from default
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_10_large_flat_sum(no_apmonitor):
+def test_10_large_flat_sum(isolated_solve):
     n = 2000
     m = GEKKO(remote=False)
     xs = [m.Var(value=0.5) for _ in range(n)]
@@ -242,10 +242,10 @@ def test_10_large_flat_sum(no_apmonitor):
     exp = math.fsum(vals) - 1
     # naive summation order differs from fsum: looser tolerance justified
     close(c.evaluate_constraints(x=vals)[0], exp, 1e-10)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_10b_object_sum_compiles(no_apmonitor):
+def test_10b_object_sum_compiles(isolated_solve):
     # m.sum on a list builds a sum object: lowered to the row y = x1 + ... + x5 (A-14).
     m = GEKKO(remote=False)
     xs = [m.Var(value=0.5) for _ in range(5)]
@@ -254,10 +254,10 @@ def test_10b_object_sum_compiles(no_apmonitor):
     assert len(c.variable_names) == 6  # five inputs and the sum's output y (value 0)
     res = sorted(abs(r) for r in c.evaluate_constraints())
     assert res == pytest.approx([1.0, 2.5])  # y - 1 and y - Σx at the start
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_11_domain_errors(no_apmonitor):
+def test_11_domain_errors(isolated_solve):
     m = GEKKO(remote=False)
     x = m.Var(value=0.0)
     m.Equation(m.log(x) == 0)
@@ -265,7 +265,7 @@ def test_11_domain_errors(no_apmonitor):
     with pytest.raises(DomainEvaluationError) as ei:
         c.evaluate_constraints()
     assert ei.value.diagnostics[0]["entity"] == "equation 1"
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
     m = GEKKO(remote=False)
     x = m.Var(value=0.0)
@@ -274,7 +274,7 @@ def test_11_domain_errors(no_apmonitor):
     with pytest.raises(DomainEvaluationError) as ei:
         c.evaluate_constraints()
     assert ei.value.diagnostics[0]["entity"] == "equation 1"
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
     m = GEKKO(remote=False)
     x = m.Var(value=-1.0)
@@ -283,7 +283,7 @@ def test_11_domain_errors(no_apmonitor):
     with pytest.raises(DomainEvaluationError) as ei:
         c.evaluate_constraints()
     assert ei.value.diagnostics[0]["entity"] == "equation 1"
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
 def _expect_reject(m, feature, exc=(UnsupportedFeatureError, ModelError)):
@@ -293,37 +293,29 @@ def _expect_reject(m, feature, exc=(UnsupportedFeatureError, ModelError)):
     assert feature in [d["feature"] for d in check(m)]
 
 
-def test_12_raw(no_apmonitor):
-    m = GEKKO(remote=False)
-    m.Var(value=1.0)
-    m.Raw("x=1")
-    _expect_reject(m, "model.raw")
-    no_apmonitor.assert_clean(m)
-
-
-def test_12_integer_var_in_a_sequential_mode(no_apmonitor):
-    # Integer variables are supported in IMODE 1-7 (ADR-0017); IMODE 8/9 are rejected, as GEKKO
-    # itself stops there (tests/python/test_integer.py covers the supported modes).
+def test_12_integer_var_in_a_sequential_mode(isolated_solve):
+    # Integer variables are supported in IMODE 1-7 (ADR-0017); IMODE 8/9 are rejected
+    # (tests/python/test_integer.py covers the supported modes).
     m = GEKKO(remote=False)
     m.time = [0, 1, 2]
     x = m.Var(value=1.0, integer=True)
     m.Equation(x == 1)
     m.options.IMODE = 9
     _expect_reject(m, "entity.integer")
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_12_remote_true(no_apmonitor):
+def test_12_remote_true(isolated_solve):
     m = GEKKO(remote=False)
     x = m.Var(value=1.0)
     m.Equation(x == 1)
     m._remote = True
     _expect_reject(m, "model.remote_true")
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_12_derivative_imode3_is_zero(no_apmonitor):
-    # A-48: APMonitor sets time derivatives to zero in IMODE 1-3, so x.dt() == 1 is 0 = 1.
+def test_12_derivative_imode3_is_zero(isolated_solve):
+    # A-48: time derivatives are zero in IMODE 1-3, so x.dt() == 1 is 0 = 1.
     m = GEKKO(remote=False)
     x = m.Var(value=1.0)
     m.Equation(x.dt() == 1)
@@ -331,10 +323,10 @@ def test_12_derivative_imode3_is_zero(no_apmonitor):
     close(c.evaluate_constraints()[0], -1.0)
     close(c.evaluate_constraints(x=[5.0])[0], -1.0)
     assert "expr.derivative" not in [d["feature"] for d in check(m)]
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_12_imode7(no_apmonitor):
+def test_12_imode7(isolated_solve):
     # IMODE 1 to 9 are supported since Phase 8 (IMODE 7 to 9: tests/python/test_sequential.py);
     # anything else is rejected.
     m = GEKKO(remote=False)
@@ -343,10 +335,10 @@ def test_12_imode7(no_apmonitor):
     m.Equation(x.dt() == -x)
     m.options.IMODE = 10
     _expect_reject(m, "imode.10")
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_12_cv_in_steady_state(no_apmonitor):
+def test_12_cv_in_steady_state(isolated_solve):
     # In IMODE 1 a CV is a plain variable (A-45); its set-point terms apply in IMODE 3 only.
     m = GEKKO(remote=False)
     m.options.IMODE = 1
@@ -356,10 +348,10 @@ def test_12_cv_in_steady_state(no_apmonitor):
     m.Equation(x == y)
     c = compile_model(m)
     assert sorted(c.variable_names) == sorted([y.name, x.name])
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_12_connection(no_apmonitor):
+def test_12_connection(isolated_solve):
     m = GEKKO(remote=False)
     x = m.Var(value=1.0)
     y = m.Var(value=1.0)
@@ -370,33 +362,32 @@ def test_12_connection(no_apmonitor):
     assert c.variable_names == [x.name]
     assert c.aliases == [(y.name, x.name)]
     assert c.evaluate_constraints([3.0]) == pytest.approx([4.0])
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_check_empty_for_supported(no_apmonitor):
+def test_check_empty_for_supported(isolated_solve):
     m = GEKKO(remote=False)
     x = m.Var(value=1.0)
     m.Equation(x**2 == 1)
     assert check(m) == []
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_check_reports_all_problems(no_apmonitor):
+def test_check_reports_all_problems(isolated_solve):
     m = GEKKO(remote=False)
     x = m.Var(value=1.0)
     y = m.SV(value=1.0)
     y.MEAS = 2.0
-    m.Raw("x=1")
     m.Equation(x == y)
     m._remote = True
     d = check(m)
     feats = {e["feature"] for e in d}
-    assert len(d) >= 3
-    assert {"model.raw", "model.remote_true", "sv.meas"} <= feats
-    no_apmonitor.assert_clean(m)
+    assert len(d) >= 2
+    assert {"model.remote_true", "sv.meas"} <= feats
+    isolated_solve.assert_clean(m)
 
 
-def test_compile_does_not_mutate(no_apmonitor):
+def test_compile_does_not_mutate(isolated_solve):
     m = GEKKO(remote=False)
     x = m.Var(value=1.0, lb=0, ub=3)
     p = m.Param(value=2.0)
@@ -426,10 +417,10 @@ def test_compile_does_not_mutate(no_apmonitor):
     assert len(before) > 8
     compile_model(m)
     assert snap() == before
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_duplicate_names(no_apmonitor):
+def test_duplicate_names(isolated_solve):
     m = GEKKO(remote=False)
     a = m.Var(value=1.0, name="a")
     b = m.Var(value=2.0, name="a")
@@ -437,10 +428,10 @@ def test_duplicate_names(no_apmonitor):
     with pytest.raises(ModelError) as ei:
         compile_model(m)
     assert any(d["kind"] == "DuplicateName" for d in ei.value.diagnostics)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_13_sigmoid_equations_array(no_apmonitor):
+def test_13_sigmoid_equations_array(isolated_solve):
     """m.sigmoid (emits sigmd, assumption A-8), m.Equations and m.Array."""
     m = GEKKO(remote=False)
     a = m.Array(m.Var, 3, value=0.5)
@@ -452,4 +443,4 @@ def test_13_sigmoid_equations_array(no_apmonitor):
     close(r[0], 0.7 + 0.2 - 1.0)
     # GEKKO may store either side first; compare magnitudes of the residual.
     close(abs(r[1]), abs(0.1 - 1.0 / (1.0 + math.exp(-0.7))))
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)

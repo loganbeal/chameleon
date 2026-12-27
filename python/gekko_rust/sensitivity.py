@@ -1,23 +1,19 @@
-"""SENSITIVITY=1 on the Rust path: APMonitor's sensitivity files for a steady-state solve (A-44).
+"""SENSITIVITY=1 on the Rust path: steady-state sensitivity files (A-44).
 
-APMonitor 1.0.3 (``SENSITIVITY=1``, IMODE 1 or 3) writes to ``m.path``, besides its web page:
+``SENSITIVITY=1`` (IMODE 1 or 3) writes to ``m.path``:
 
-* ``apm_sens_fv.txt`` / ``apm_sens_mv.txt``: ``d variable_i / d input_j`` as ``i j value`` lines
-  (Fortran ``2I16, E15.4``), column by column, zeros left out. ``j`` counts the FVs and MVs
+* ``sens_fv.txt`` / ``sens_mv.txt``: ``d variable_i / d input_j`` as ``i j value`` lines
+  (``2I16, E15.4``), column by column, zeros left out. ``j`` counts the FVs and MVs
   together in declaration order (plain parameters are not inputs), ``i`` counts the model's
   variables (``m.Var``, ``m.SV``, ``m.CV``) in declaration order;
-* ``apm_sens_obj.txt``: ``d objective / d input_j`` (``E13.4``), one line per input;
+* ``sens_obj.txt``: ``d objective / d input_j`` (``E13.4``), one line per input;
 * ``sensitivity.txt``: the same objective sensitivities in full precision.
 
 Every FV and MV is held at its solved value, STATUS=1 included, so the sensitivity is that of the
 square system of equations in the variables, ``dx/dp = −J_x⁻¹ J_p``; an inequality row has a
-free slack in APMonitor and adds nothing. The objective sensitivity is the total derivative
+free slack and adds nothing. The objective sensitivity is the total derivative
 ``∂f/∂p + ∇_x f · dx/dp`` of the minimized objective (a maximized term counts negated, as in
-OBJFCNVAL). Derived from the probe ``tools/reference/probes/sensitivity_probe.py``.
-
-Not written: ``sensitivity.htm`` and ``apm_sens_A_matrix.txt`` (APMonitor's web page and its
-internal Jacobian layout). Dynamic modes and IMODE 2 are rejected before solving, since
-APMonitor numbers their rows by its own discretization.
+OBJFCNVAL). Dynamic modes and IMODE 2 are rejected before solving.
 """
 
 from __future__ import annotations
@@ -35,9 +31,8 @@ VARIABLE_CLASSES = ("Var", "SV", "CV")
 
 
 def _fortran_list(v: float) -> str:
-    """One real as Intel Fortran list-directed output writes it: 15 significant digits, in a
-    19-character fixed field plus 5 blanks for 0.1 <= |v| < 1e15, else a 24-character
-    ``E+eee`` field (checked against APMonitor's sensitivity.txt)."""
+    """Format one real in 15 significant digits, in a 19-character fixed field plus 5 blanks
+    for 0.1 <= |v| < 1e15, else a 24-character ``E+eee`` field."""
     a = abs(v)
     if a == 0.0 or a < 0.1 or a >= 1e15:
         mant, exp = f"{v:.15E}".split("E")
@@ -129,7 +124,7 @@ def sensitivities(raw: dict, values: dict) -> tuple[list, list, list, list] | No
 
 
 def write_files(path: str, inputs: list, dxdp: list, dfdp: list) -> None:
-    """Write APMonitor's four sensitivity text files to ``path`` (module docstring)."""
+    """Write the four sensitivity text files to ``path`` (module docstring)."""
     scale = max([1.0] + [abs(v) for row in dxdp for v in row])
     tiny = 1e-12 * scale
 
@@ -144,9 +139,9 @@ def write_files(path: str, inputs: list, dxdp: list, dfdp: list) -> None:
         return "".join(line + "\n" for line in lines)
 
     files = {
-        "apm_sens_fv.txt": table("FV"),
-        "apm_sens_mv.txt": table("MV"),
-        "apm_sens_obj.txt": "".join(f"{v:13.4E}\n" for v in dfdp),
+        "sens_fv.txt": table("FV"),
+        "sens_mv.txt": table("MV"),
+        "sens_obj.txt": "".join(f"{v:13.4E}\n" for v in dfdp),
         "sensitivity.txt": "".join(_fortran_list(v) + "\n" for v in dfdp),
     }
     for name, text in files.items():
@@ -158,6 +153,6 @@ def write(m: Any, raw: dict, values: dict) -> None:
     """Compute and write the sensitivity files of a solved steady-state model into m.path."""
     out = sensitivities(raw, values)
     if out is None:
-        return  # APMonitor writes no sensitivity files without an FV or MV
+        return  # no sensitivity files without an FV or MV
     inputs, _, dxdp, dfdp = out
     write_files(m._path, inputs, dxdp, dfdp)

@@ -4,10 +4,8 @@ import subprocess
 import glob
 import re
 import tempfile # for temporary directory
-import uuid
 import numpy as np
 from shutil import rmtree
-from .apm import cmd, get_file # remote solve functions
 from .gk_global_options import GKGlobalOptions
 from .gk_parameter import GKParameter, GK_MV, GK_FV
 from .gk_variable import GKVariable, GK_CV, GK_SV
@@ -27,14 +25,6 @@ if ver == 2:  # Python 2
 else:  # Python 3+
     def compatible_string_strip(s):
         return s.strip()
-
-# detect IPython
-try:
-    __IPYTHON__
-except NameError:
-    ipython=False
-else:
-    ipython=True
 
 def _try(o):
     try:
@@ -104,32 +94,15 @@ class ObjectiveObj(object):
     def __repr__(self):
         return str(self)
 
-def _kill_process_tree(app):
-    '''Stop a process and every process that it started.
-
-    On Windows the solver runs under a command shell. kill() stops only
-    the shell: the solver keeps running and keeps the output pipes open,
-    so the wait for its output never ends.'''
-    if sys.platform.startswith('win'):
-        try:
-            subprocess.call(['taskkill', '/F', '/T', '/PID', str(app.pid)],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except Exception:
-            pass
-    try:
-        app.kill()
-    except Exception:
-        pass
-
 
 #%%Create class
 class GEKKO(object):
     """Create a model object. This is the basic object for solving optimization problems"""
     _ids = count(0) #keep track of number of active class instances to not overwrite each other with default model name
 
-    def __init__(self, remote=False, server='https://byu.apmonitor.com', name=None):
-        self._remote = remote
-        self._server = compatible_string_strip(server)
+    def __init__(self, remote=False, server=None, name=None):
+        self._remote = bool(remote)
+        self._server = compatible_string_strip(server) if server else None
         self.options = GKGlobalOptions()
         self._id = next(self._ids) #instance count of class
         self._gui_open = False
@@ -145,7 +118,6 @@ class GEKKO(object):
         self._connections = []
         self._objects = []
         self._compounds = []
-        self._raw = []
         #number of unnamed constants and intermediates in this model
         self._unnamed_count = 0
 
@@ -159,34 +131,24 @@ class GEKKO(object):
         #Default model name, numbered to allow multiple models
         if name == None:
             name = 'gk_model'+str(self._id)
-            # The server keys applications by client IP and model name. A
-            # process-local counter collides across notebooks behind NAT or
-            # a reverse proxy, where another client's clear can erase a model.
-            if self._remote:
-                name += '_' + uuid.uuid4().hex
         self._model_name = name.lower().replace(" ", "")
         #Path of model folder
         self._path = tempfile.mkdtemp(suffix=self._model_name)
         self.path = self._path #DEPRECATED, temporarily included for backwards compatibility
 
-        #extra, non-default files to send to server (eg solver.opt, cspline.csv)
+        #extra, non-default data files written by object methods (eg cspline.csv)
         self._extra_files = []
         #list of strings for solver options
         self.solver_options = []
-        # Report the actual compiled model, including APMonitor-generated rows.
         self.model_class = None
         self.solver_engine = None
-
-        #clear anything already on the server
-        if self._remote:
-            cmd(self._server,self._model_name,'clear all')
 
 
     #%% Parts of the model
     def Const(self, value=0, name=None):
         """ Define a constant. There is no functional difference between using
         this Const, a python variable or a magic number. However, this Const
-        can be provided a name to make the .apm model more clear."""
+        can be provided a name to make the model clearer."""
         if name is not None:
             name = re.sub(r'\W+', '_', name).lower()
             if name == '':
@@ -200,10 +162,7 @@ class GEKKO(object):
         return const
 
     def Param(self, value=None, lb=None, ub=None, integer=False, name=None):
-        """GK parameters can become MVs and FVs. Since GEKKO defines
-        MVs and FVs directly, there's not much use for parameters. Parameters
-        are effectively constants unless the resulting .apm model is used later
-        and the parameters can be set as MVs or FVs. """
+        """Define a GEKKO parameter (fixed constant or time-varying input)."""
         if name is not None:
             name = re.sub(r'\W+', '_', name).lower()
         else:
@@ -320,9 +279,6 @@ class GEKKO(object):
 
     def Maximize(self,obj):
         self._objectives.append(ObjectiveObj('maximize', obj))
-
-    def Raw(self,raw):
-        self._raw.append(str(raw))
 
     def _unnamed_name(self):
         '''Default name (i0, i1, ...) for a constant or intermediate without
@@ -515,7 +471,7 @@ class GEKKO(object):
     #%% Objects
     # There isn't generalized syntax for objects, so each one is added individually
 
-    # APMonitor Objects
+    # Built-in Model Objects
     # abs2        = absolute value with MPCC
     # abs3        = absolute value with binary variable for switch
     # arx         = auto-regressive exogenous input (time series) model
@@ -534,8 +490,8 @@ class GEKKO(object):
     # sign2       = signum function with MPCC
     # sign3       = signum function with binary variable for switch
     # state_space = continuous/discrete and dense/sparse state space
-    # sum         = summation with APM object
-    # sysid       = linear time invariant system identification (ARX / OE)
+    # sum         = summation object
+    # sysid       = linear time invariant system identification (ARX)
     # vsum        = vertical summation (integral) of a variable in data direction
 
     # --- add to GEKKO ---
@@ -1724,7 +1680,7 @@ class GEKKO(object):
         return x,y,u
 
     def sum(self,x):
-        """ Summation using APM object.
+        """ Summation object.
         Usage: y = m.sum(x)
         Input: Numpy array or List of GEKKO variables, parameters,
                constants, intermediates, or expressions
@@ -1955,168 +1911,9 @@ class GEKKO(object):
 
         # Check if solver solution is required
         if (pred=='model'):
-            if n>=1000:
-               print("sysid recommendation: switch to pred='meas' for faster solution")
-            # create new GEKKO model
-            syid = GEKKO(remote=self._remote,server=self._server)
-            #syid.open_folder()
-
-            syid.Raw('Objects')
-            syid.Raw('  sum_a[1:ny] = sum(%i)'%na)
-            syid.Raw('  sum_b[1:ny][1::nu] = sum(%i)'%nbk)
-            syid.Raw('End Objects')
-            syid.Raw('  ')
-            syid.Raw('Connections')
-            syid.Raw('  a[1:na][1::ny] = sum_a[1::ny].x[1:na]')
-            syid.Raw('  b[1:nb][1::nu][1:::ny] = sum_b[1:::ny][1::nu].x[1:nb]')
-            syid.Raw('  sum_a[1:ny] = sum_a[1:ny].y')
-            syid.Raw('  sum_b[1:ny][1::nu] = sum_b[1:ny][1::nu].y')
-            syid.Raw('End Connections')
-            syid.Raw('  ')
-            syid.Raw('Constants')
-            syid.Raw('  n = %i' %n)
-            syid.Raw('  nu = %i'%nu)
-            syid.Raw('  ny = %i'%ny)
-            syid.Raw('  na = %i'%na)
-            syid.Raw('  nb = %i'%nbk)
-            syid.Raw('  m = %i'%m)
-            syid.Raw('  ')
-            syid.Raw('Parameters')
-            syid.Raw('  a[1:na][1::ny] = 0.9 !>= 0.00001 <= 0.9999999')
-            syid.Raw('  b[1:nb][1::nu][1:::ny] = 0')
-            syid.Raw('  c[1:ny] = 0')
-            syid.Raw('  u[1:n][1::nu]')
-            syid.Raw('  y[1:m][1::ny]')
-            syid.Raw('  z[1:n][1::ny]')
-            syid.Raw('  Ks[1:ny][1::nu] = 1')
-            syid.Raw('  ')
-            syid.Raw('Variables')
-            syid.Raw('  y[m+1:n][1::ny] = 0')
-            syid.Raw('  sum_a[1:ny] = 0 !<= 1')
-            syid.Raw('  sum_b[1:ny][1::nu] = 0')
-            syid.Raw('  K[1:ny][1::nu] = 0 >=-1e8 <=1e8')
-            syid.Raw('  ')
-            syid.Raw('Equations')
-            if pred=='model':
-                # use model to predict next y (Output error)
-                eqn = '  y[m+1:n][1::ny] = a[1][1::ny]*y[m:n-1][1::ny]'
-            else:
-                # use measurement to predict next y (ARX)
-                eqn = '  y[m+1:n][1::ny] = a[1][1::ny]*z[m:n-1][1::ny]'
-            for j in range(1,nu+1):
-                eqn += '+b[1][%i][1::ny]*u[m:n-1][%i]'%(j,j,)
-                for i in range(2,nbk+1):
-                    eqn += '+b[%i][%i][1::ny]*u[m-%i:n-%i][%i]'%(i,j,i-1,i,j,)
-            if pred=='model':
-                # use model to predict next y (Output error)
-                seqn = '+a[%i][1::ny]*y[m-%i:n-%i][1::ny]'
-            else:
-                # use measurement to predict next y (ARX)
-                seqn = '+a[%i][1::ny]*z[m-%i:n-%i][1::ny]'
-            for i in range(2,na+1):
-                eqn += seqn%(i,i-1,i,)
-            eqn += '+c[1::ny]'
-            syid.Raw(eqn)
-            syid.Raw('')
-            syid.Raw('  K[1:ny][1::nu] * (1 - sum_a[1:ny]) = Ks[1:ny][1::nu] * sum_b[1:ny][1::nu]')
-            syid.Raw('  minimize %e * (y[m+1:n][1::ny] - z[m+1:n][1::ny])^2'%objf)
-            syid.Raw('  minimize 1e-3 * a[1:na][1::ny]^2')
-            syid.Raw('  minimize 1e-3 * b[1:nb][1::nu][1:::ny]^2')
-            syid.Raw('  minimize 1e-3 * c[1:ny]^2')
-
-            syid.Raw('File *.csv')
-            for j in range(1,nu+1):
-                for i in range(1,n+1):
-                    syid.Raw('u[%i][%i], %e'%(i,j,u[i-1][j-1]))
-            for k in range(1,ny+1):
-                for i in range(1,n+1):
-                    syid.Raw('z[%i][%i], %e'%(i,k,y[i-1][k-1]))
-            for k in range(1,ny+1):
-                for i in range(1,n+1):
-                    syid.Raw('y[%i][%i], %e'%(i,k,y[i-1][k-1]))
-            for k in range(1,ny+1):
-                for j in range(1,nu+1):
-                    syid.Raw('Ks[%i][%i], %e'%(k,j,Ks[k-1][j-1]))
-                    syid.Raw('K[%i][%i], %e'%(k,j,K[k-1][j-1]))
-            for j in range(1,na+1):
-                for k in range(1,ny+1):
-                    syid.Raw('a[%i][%i], %e'%(j,k,alpha[j-1][k-1]))
-            for k in range(1,ny+1):
-                for j in range(1,nbk+1):
-                    for kk in range(1,nu+1):
-                        syid.Raw('b[%i][%i][%i], %e'%(j,kk,k,beta[k-1][j-1][kk-1]))
-            for j in range(1,ny+1):
-                syid.Raw('c[%i], %e'%(j,gamma[j-1]))
-
-            syid.Raw('End File')
-
-            syid.Raw('File overrides.dbs')
-            syid.Raw(' apm.solver=3')
-            syid.Raw(' apm.imode=2')
-            syid.Raw(' apm.max_iter=800')
-            syid.Raw(' apm.diaglevel='+str(diaglevel-1))
-            for i in range(1,ny+1):
-                name = ' c[' + str(i) + ']'
-                if shift=='calc':
-                    syid.Raw(name+'.status=1')
-                else:
-                    syid.Raw(name+'.status=0')
-            for k in range(1,ny+1):
-                for i in range(1,na+1):
-                    name = ' a[' + str(i) + '][' + str(k) + ']'
-                    syid.Raw(name+'.status=1')
-            for k in range(1,ny+1):
-                for j in range(1,nu+1):
-                    for i in range(1,nbk+1):
-                        name = ' b[' + str(i) + '][' + str(j) + '][' + str(k) + ']'
-                        if i<=nk:
-                            syid.Raw(name+'.status=0')
-                        else:
-                            syid.Raw(name+'.status=1')
-            syid.Raw('End File')
-
-            syid.Raw('File *.info')
-            for i in range(1,ny+1):
-                name = 'c[' + str(i) + ']'
-                syid.Raw('FV, '+name)
-            for k in range(1,ny+1):
-                for i in range(1,na+1):
-                    name = 'a[' + str(i) + '][' + str(k) + ']'
-                    syid.Raw('FV, '+name)
-            for k in range(1,ny+1):
-                for j in range(1,nu+1):
-                    for i in range(1,nbk+1):
-                        name = 'b[' + str(i) + '][' + str(j) + '][' + str(k) + ']'
-                        syid.Raw('FV, '+name)
-            syid.Raw('End File')
-
-            # solve system ID
-            syid.solve(disp=(diaglevel>=1))
-            # retrieve and visualize solution
-            import json
-            with open(syid.path+'//results.json') as f:
-                sol = json.load(f)
-
-            for j in range(ny):
-                for i in range(n):
-                    yn = 'y['+str(i+1)+']['+str(j+1)+']'
-                    ypred[i,j] = sol[yn][0]
-            for j in range(1,ny+1):
-                for i in range(1,na+1):
-                    name = 'a['+str(i)+']['+str(j)+']'
-                    alpha[i-1][j-1] = sol[name][0];
-            for k in range(1,ny+1):
-                for j in range(1,nu+1):
-                    for i in range(1,nbk+1):
-                        name = 'b['+str(i)+']['+str(j)+']['+str(k)+']'
-                        beta[k-1][i-1][j-1] = sol[name][0]
-            for i in range(1,ny+1):
-                name = 'c['+str(i)+']'
-                gamma[i-1] = sol[name][0]
-            for j in range(1,ny+1):
-                for i in range(1,nu+1):
-                    name = 'k['+str(j)+']['+str(i)+']'
-                    K[j-1][i-1] = sol[name][0];
+            raise NotImplementedError(
+                "sysid(pred='model') is not supported in GEKKO-RS; use pred='meas'."
+            )
 
         if shift=='init' or shift=='mean':
             for i in range(ny):
@@ -2214,8 +2011,6 @@ class GEKKO(object):
 
     #%% Import functions from other scripts
     from .gk_debug import gk_logic_tree, verify_input_options, like, name_check
-    from .gk_write_files import _write_solver_options, _generate_dbs_file, _write_info, _write_csv, _build_model
-    from .gk_post_solve import load_JSON, load_results
     from .gk_solver_extension import solver_extension, solve_with_converter, is_eopt
     from .gk_solver_extension_amplpy import solver_extension_amplpy, create_amplpy_object, generate_ampl_file
     from .gk_solver_extension_pyomo import solver_extension_pyomo, create_pyomo_object
@@ -2223,36 +2018,12 @@ class GEKKO(object):
 
     #%% Get a solution
     def solve(self,disp=True,debug=1,GUI=False,**kwargs):
-        """Solve the optimization problem.
-
-        This function has these substeps:
-        -Validates the model and write .apm file (if .apm not supplied)
-        -Validate and write .csv file (if none provided)
-        -Write options to dbs file
-        -Solve the problem using the apm.exe commandline interface.
-        -Load results into python variables.
-        """
+        """Solve the optimization problem using the Rust solver backend (gekko_rust)."""
         if 'remote' in kwargs:
-            raise TypeError('"remote" argument has been moved to model initialization (GEKKO(remote=True))')
-        
+            raise TypeError('"remote" argument has been moved to model initialization (GEKKO(remote=False))')
+
         self.model_class = None
         self.solver_engine = None
-        # Check for integer variables or parameters.      
-        has_integer = any(
-            getattr(v, 'integer', False)
-            for v in (self._variables + self._parameters)
-        )
-        if has_integer and not GEKKO.is_eopt(self.options.SOLVER_EXTENSION):
-            solver = self.options.SOLVER
-            # APOPT (1) and CPOPT (4, the pure-Rust CPOPT engines: cpopt-miplib /
-            # cpopt-minlp) both enforce integrality
-            supports_mip = solver in (1, 4) or str(solver).upper() in ('APOPT', 'CPOPT')
-            if not supports_mip:
-                print("WARNING: Integer variables detected, but the selected solver "
-                      f"(SOLVER={solver})\n"
-                      "         does not support mixed-integer optimization.\n"
-                      "         Integer constraints will be relaxed.\n"
-                      "         Use SOLVER=1 (APOPT) or SOLVER=4 (Rust CPOPT) for integer enforcement.")
 
         # allow solver options to be submitted as dictionary
         if isinstance(self.solver_options, dict):
@@ -2262,314 +2033,19 @@ class GEKKO(object):
             self.solver_options = options
 
         solver_extension_option = self.options.SOLVER_EXTENSION
-        if solver_extension_option and not (isinstance(solver_extension_option, str) and solver_extension_option.upper() == "GEKKO"):
-            # solve using solver extension
+        if (
+            solver_extension_option
+            and not (
+                isinstance(solver_extension_option, str)
+                and solver_extension_option.strip().upper() in ("GEKKO", "RUST")
+            )
+        ):
             self.solver_extension(disp=disp, debug=debug)
             return
 
-        # else solve normally
-        if isinstance(self.options.SOLVER, float):
-            self.options.SOLVER = int(self.options.SOLVER)
-        if isinstance(self.options.SOLVER, str):
-            # allow solver to be specified by string
-            available_solvers = ["ALL", "APOPT", "BPOPT", "IPOPT", "CPOPT"]
-            if self.options.SOLVER.upper() in ("MINOS", "SNOPT"):
-                raise ValueError('Retired solver. Select APOPT=1, BPOPT=2, IPOPT=3 or Rust CPOPT=4.')
-            try:
-                self.options.SOLVER = available_solvers.index(self.options.SOLVER.upper())
-            except:
-                raise ValueError("Solver `%s` not found. If you are trying to use solver extension make sure you set m.options.SOLVER_EXTENSION = True." % self.options.SOLVER)
+        from gekko_rust import solve as _rust_solve
 
-        if self.options.SOLVER in (5, 6, 7, 8):
-            raise ValueError('Retired solver. Select APOPT=1, BPOPT=2, IPOPT=3 or Rust CPOPT=4.')
-        if self.options.SOLVER not in (0, 1, 2, 3, 4):
-            raise ValueError("Solver `%s` not found. Select APOPT=1, BPOPT=2, IPOPT=3 or Rust CPOPT=4 (0 tries all available solvers)." % self.options.SOLVER)
-        if self.options.SOLVER == 4 and self._remote:
-            raise ValueError('Rust CPOPT requires GEKKO(remote=False) with a compatible Rust APMonitor executable.')
-
-        timing = False
-        if timing == True:
-            import time
-
-        if timing == True:
-            t = time.time()
-        # Build the model
-        if self._model != 'provided': #no model was provided
-            self._build_model()
-        if timing == True:
-            print('build model', time.time() - t)
-
-
-        if timing == True:
-            t = time.time()
-        if self._csv_status != 'provided':
-            self._write_csv()
-        if timing == True:
-            print('build csv', time.time() - t)
-
-        if timing == True:
-            t = time.time()
-        self._generate_dbs_file()
-        if timing == True:
-            print('build dbs', time.time() - t)
-
-        if timing == True:
-            t = time.time()
-        self._write_solver_options()
-        if timing == True:
-            print('build solver options', time.time() - t)
-
-        if timing == True:
-            t = time.time()
-        self._write_info()
-        if timing == True:
-            print('write info', time.time() - t)
-
-        if debug >= 3:
-            self.name_check()
-
-        if self._remote == False: # local_solve
-            if timing == True:
-                t = time.time()
-
-            # initialize printing
-            outs = ''
-            record_error = False
-            apm_error = ''
-            sselect = False
-
-            # Calls apmonitor through the command line
-            dirname = os.path.dirname(os.path.realpath(__file__))
-            penv = {"PATH" : self._path }
-            if sys.platform=='win32' or sys.platform=='win64': # Windows 32 or 64 bit
-                apm_exe = os.path.join(dirname,'bin','apm.exe')
-                if not ipython:
-                    sselect = True  # set shell=False for IPython
-            elif sys.platform=='darwin': # MacOS
-                apm_exe = os.path.join(dirname,'bin','apm_mac')
-            elif sys.platform=='linux' or sys.platform=='linux2': # Linux
-                if (os.uname()[4].startswith("aarch64") or os.uname()[4].startswith("arm64")): # ARM64 / AARCH64 processor
-                    apm_exe = os.path.join(dirname,'bin','apm_aarch64')
-                elif (os.uname()[4].startswith("arm") or os.uname()[4].startswith("aarch")): # ARM / AARCH processor 32-bit
-                    apm_exe = os.path.join(dirname,'bin','apm_arm')
-                elif "Microsoft" in os.uname().release or "WSL" in os.uname().release:
-                    if self.options.WSL_EXE==0:
-                        apm_exe = os.path.join(dirname,'bin','apm') # Linux binary
-                    elif self.options.WSL_EXE==1:
-                        apm_exe = os.path.join(dirname,'bin','apm.exe') # WSL is able to run win32 binaries
-                    else:
-                        raise ValueError("WSL executable selection not recognized. Use 0 for Linux executable, or 1 (default) for Windows executable.")
-                else: # Other Linux
-                    apm_exe = os.path.join(dirname,'bin','apm')
-            else:
-                platform = 0
-                raise Exception('Platform '+sys.platform+' not supported for local solve, set remote=True')
-            # Two apm executables are distributed for each platform: apm* runs
-            # APOPT, BPOPT and IPOPT. apm_rust*, the Rust build, runs CPOPT.
-            # GEKKO_APM_EXE selects another local apm executable for any solver.
-            bundled_rust = self.options.SOLVER == 4 and not os.environ.get('GEKKO_APM_EXE')
-            if bundled_rust:
-                folder, file = os.path.split(apm_exe)
-                if sys.platform.startswith('linux'):
-                    file = os.path.splitext(file)[0] # WSL: always the Linux build
-                apm_exe = os.path.join(folder, file.replace('apm', 'apm_rust', 1))
-                if not os.path.isfile(apm_exe):
-                    raise Exception('CPOPT (SOLVER=4) needs the Rust apm executable, which was not found: ' + apm_exe)
-            if self.options.SOLVER == 4:
-                # Each solve recompiles the model. Never reuse a previous type
-                # or derivative data after a change to a parameter or equation.
-                penv['CPOPT_APM_SOLUTION_FILE'] = '1'
-                penv['APM_GEKKO_STORE'] = '1'
-                report = os.path.join(self._path, 'cpopt_solution.json')
-                if os.path.isfile(report):
-                    os.remove(report)
-            # A bundled Rust executable needs the same options.json and
-            # stale-result handling as an explicit GEKKO_APM_EXE override.
-            rust_apm = bundled_rust or os.environ.get('GEKKO_APM_EXE') or os.path.isfile(apm_exe + '.rust')
-            if rust_apm:
-                apm_exe = os.environ.get('GEKKO_APM_EXE') or apm_exe
-                # the Rust apm renders options.json for GEKKO's measurements.dbs /
-                # model-CSV staging only on this opt-in
-                penv['APM_GEKKO_STORE'] = '1'
-                # the engine switches of that build (CPOPT_*, APM_*) reach it only
-                # through this minimal environment, so they are forwarded here
-                for _k, _v in os.environ.items():
-                    if _k.upper().startswith(('CPOPT_', 'APM_')):
-                        penv[_k] = _v
-            # pip and git can drop the permission to execute on Linux and MacOS
-            if not sys.platform.startswith('win') and os.path.isfile(apm_exe) and not os.access(apm_exe, os.X_OK):
-                try:
-                    os.chmod(apm_exe, os.stat(apm_exe).st_mode | 0o111)
-                except OSError:
-                    pass
-            # a run that is refused, crashes or is stopped writes nothing:
-            # remove the previous solve's answer files first so they cannot be
-            # read back as this solve's result
-            for _f in ('options.json', 'results.json', 'results.csv'):
-                try:
-                    os.remove(os.path.join(self._path, _f))
-                except OSError:
-                    pass
-
-            app = subprocess.Popen([apm_exe, self._model_name], stdout=subprocess.PIPE, \
-                                   stderr=subprocess.PIPE, cwd = self._path, bufsize=4096, \
-                                   env = penv, universal_newlines=True, shell=sselect)
-
-            if debug<=1:
-                if ver == 2:  # Python 2 doesn't have timeout
-                    outs, errs = app.communicate()
-                else:  # Python 3+
-                    # limit max time to 1e6
-                    max_time = min(1e6,self.options.max_time)
-                    try:
-                        outs, errs = app.communicate(timeout=max_time)
-                    except subprocess.TimeoutExpired:
-                        _kill_process_tree(app)
-                        outs, errs = app.communicate()
-                        raise Exception('Time Limit Exceeded: ' + str(max_time))
-                if '@error' in outs:
-                    i = outs.find('@error')
-                    apm_error = outs[i:]
-                    record_error = True
-            else:
-                # show each line as the solver writes it; wait for the process
-                # only after its output has been read to the end
-                for line in iter(app.stdout.readline, ""):
-                    if disp == True:
-                        try:
-                            print(line.replace('\n', ''))
-                        except:
-                            pass
-                    # Start recording output if error is detected
-                    if '@error' in line:
-                        record_error = True
-                    if record_error:
-                        apm_error+=line
-                outs, errs = app.communicate()
-
-            if self.options.SOLVER == 4 and os.path.isfile(report):
-                import json as _json
-                with open(report, encoding='utf-8') as _file:
-                    _info = _json.load(_file)
-                self.model_class = _info.get('model_class')
-                self.solver_engine = _info.get('engine')
-            if timing == True:
-                print('solve', time.time() - t)
-            if disp == True:
-                print(outs)
-            if errs and (self.options.SOLVER != 4 or disp or debug > 1
-                         or '@refuse' in errs or penv.get('CPOPT_APM_PROFILE') == '1'):
-                print('APMonitor:' if self.options.SOLVER == 4 else 'Error:', errs)
-            if rust_apm and errs and '@refuse' in errs:
-                # the Rust apm reports a model or option it does not port as
-                # '@refuse: <reason>' on stderr and solves nothing
-                record_error = True
-                apm_error = '@error: Solution Not Found (apm refused the run)\n' + errs[errs.find('@refuse'):].splitlines()[0]
-            if (debug >= 1) and record_error:
-                raise Exception(apm_error)
-        else: #solve on APM server
-            def send_if_exists(extension):
-                path = os.path.join(self._path,self._model_name + '.' + extension)
-                if os.path.isfile(path):
-                    with open(path) as f:
-                        file = f.read()
-                    cmd(self._server, self._model_name, extension+' '+file)
-
-            #clear .apm, .csv, measurements.dbs files already on the server
-            cmd(self._server,self._model_name,'clear apm')
-            cmd(self._server,self._model_name,'clear csv')
-            cmd(self._server,self._model_name,'clear meas')
-
-            #send model file
-            with open(os.path.join(self._path,self._model_name + '.apm')) as f:
-                model = f.read()
-            cmd(self._server, self._model_name, ' '+model)
-            #send csv file
-            send_if_exists('csv')
-            #send info file
-            send_if_exists('info')
-            #send dbs file
-            with open(os.path.join(self._path,'measurements.dbs')) as f:
-                dbs = f.read()
-            # write to measurements.dbs (meas) instead of overrides.dbs (option)
-            cmd(self._server, self._model_name, 'meas '+dbs)
-            #solver options
-            if self.solver_options:
-                opt_file=self._write_solver_options()
-                cmd(self._server,self._model_name, ' '+opt_file)
-
-            #extra files (eg solver.opt, cspline.data)
-            for f_name in self._extra_files:
-                with open(os.path.join(self._path,f_name)) as f:
-                    extra_filedata = f.read() #read data
-                    extra_filedata = 'File ' + f_name + '\n' + extra_filedata + 'End File \n' #format for appending to apm file
-                cmd(self._server,self._model_name, ' '+extra_filedata)
-
-            #solve remotely
-            response = cmd(self._server, self._model_name, 'solve', disp, debug)
-
-            #print APM error message and die
-            if (debug >= 1) and ('@error' in response):
-                raise Exception(response)
-
-            #load results
-            def byte2str(byte):
-                if type(byte) is bytes:
-                    return byte.decode().replace('\r','')
-                else:
-                    return byte
-
-            try:
-                results = byte2str(get_file(self._server,self._model_name,'results.json'))
-                f = open(os.path.join(self._path,'results.json'), 'w')
-                f.write(str(results))
-                f.close()
-                options = byte2str(get_file(self._server,self._model_name,'options.json'))
-                f = open(os.path.join(self._path,'options.json'), 'w')
-                f.write(str(options))
-                f.close()
-                if self.options.CSV_WRITE >= 1:
-                    results = byte2str(get_file(self._server,self._model_name,'results.csv'))
-                    with open(os.path.join(self._path,'results.csv'), 'w') as f:
-                        f.write(str(results))
-                    if self.options.CSV_WRITE >1:
-                        results_all = byte2str(get_file(self._server,self._model_name,'results_all.csv'))
-                        with open(os.path.join(self._path,'results_all.csv'), 'w') as f:
-                            f.write(str(results_all))
-            except Exception as exc:
-                raise ImportError('No solution or server unreachable.\n'+\
-                                  '  Show errors with m.solve(disp=True).\n'+\
-                                  '  Try local solve with m=GEKKO(remote=False).\n'+\
-                                  '  Server: {0}\n  Error: {1}'.format(self._server, exc))
-
-        if timing == True:
-            print('solve', time.time() - t)
-
-        if timing == True:
-            t = time.time()
-        self._sanitize_results_json()
-        if timing == True:
-            print('load results', time.time() - t)
-
-        if timing == True:
-            t = time.time()
-        self.load_results()
-        if timing == True:
-            print('load results', time.time() - t)
-
-        if timing == True:
-            t = time.time()
-        self.load_JSON()
-        if timing == True:
-            print('load JSON', time.time() - t)
-
-        if timing == True:
-            t = time.time()
-        if debug >= 3:
-            self.verify_input_options()
-            self.gk_logic_tree()
-        if timing == True:
-            print('debug', time.time() - t)
+        _rust_solve(self, disp=disp, debug=debug)
 
         if self._gui_open:
             self.gui.update()
@@ -2600,8 +2076,7 @@ class GEKKO(object):
 
 
     def open_folder(self):
-        """Opens the backend folder that holds the APM model and csv files that
-        Gekko writes.  Mainly used for debugging."""
+        """Opens the model folder holding any auxiliary data or sensitivity files."""
         if sys.platform == "win32":
             os.startfile(self._path)
         else:
@@ -2637,25 +2112,6 @@ class GEKKO(object):
         for f in d:
             if f.endswith('.t0') or f.endswith('.dxdt'):
                 os.remove(os.path.join(self._path,f))
-                
-    # check for +Inf / -Inf and replace with NaN
-    def _sanitize_results_json(self):
-        """Replace non-JSON Inf tokens with NaN in results.json so json.load succeeds."""
-        import os
-        path = os.path.join(self._path, 'results.json')
-        try:
-            with open(path, 'r', encoding='utf-8') as f:
-                s = f.read()
-            # Replace +Inf, -Inf, and Inf (without letters around them) with NaN
-            # so that json.load can parse and values become float('nan') in Python.
-            # the sign is part of the token: '-Inf' must not become '-NaN'
-            s2 = re.sub(r'(?<![A-Za-z0-9_])[+-]?Inf(?![A-Za-z0-9_])', 'NaN', s)
-            if s2 != s:
-                with open(path, 'w', encoding='utf-8') as f:
-                    f.write(s2)
-        except FileNotFoundError:
-            # If results.json isn't there, let upstream logic handle error reporting
-            pass
 
     # Functions
     #  abs(x) absolute value |x|

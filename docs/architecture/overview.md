@@ -15,7 +15,7 @@ lowers those AST operation lists and GEKKO semantics (variable classes, connecti
 IMODE) into a GEKKO-independent mathematical IR. The compiler turns the IR into a reusable
 evaluation and derivative plan. The numerical layers (linear algebra, NLP, transcription,
 integrators, control/estimation) only ever see the IR and compiled plans. Results flow back into
-GEKKO's public result fields. APMonitor is never involved.
+GEKKO's public result fields directly in-process.
 
 ## 2. Layers and dependency direction
 
@@ -63,8 +63,8 @@ for later phases may be empty-but-real until their phase.
 | `gekko-rs-solvers` | `nonlinear`; later `transcription`, `integrators`, `optimal-control`, `estimation`, `runtime` as modules | core, autodiff, linalg | no |
 | `gekko-rs-gekko` | `gekko-frontend`, `compatibility`, `python-bindings` | core, autodiff, solvers | yes (`pyo3` behind the `python` feature) |
 
-Rules: nothing depends on `gekko-rs-gekko`; the four numerical crates never mention GEKKO,
-APMonitor or Python; `pyo3` appears only in `gekko-rs-gekko` (CI: `cargo tree -i pyo3`,
+Rules: nothing depends on `gekko-rs-gekko`; the four numerical crates never mention GEKKO or
+Python; `pyo3` appears only in `gekko-rs-gekko` (CI: `cargo tree -i pyo3`,
 `cargo deny` bans). Likely first splits: `dynamics` and `runtime` out of `solvers` in
 Phases 5 to 6.
 
@@ -117,7 +117,7 @@ The Rust frontend has no string lexer or parser: `lower.rs` checks bounds and to
 iteratively and resolves `RawOp` slices straight into `gekko_rs_core::ModelBuilder`. Unknown
 functions return `UnsupportedFeature` (`fn.unknown`), missing or nested relations return
 `ParseError`, and malformed index graphs return `InvalidModel`. When a user passes a raw string
-expression (or runs against unpatched upstream GEKKO 1.3.3 or frozen JSON fixtures),
+expression (or runs against unpatched upstream GEKKO 1.3.3),
 `python/gekko_rust/_expr_compat.py` converts that string to the same AST dict on the Python side.
 
 ## 6. IR shape (summary — full draft in [model-schema.md](model-schema.md))

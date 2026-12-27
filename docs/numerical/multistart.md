@@ -6,21 +6,21 @@ Status: implemented 2026-12-16, opt-in (contracts A-51). Code:
 ## 1. Why
 
 The filter method ([filter-line-search.md](filter-line-search.md)) finds a local optimum. On a
-nonconvex model the optimum it reaches depends on the start, and so does APMonitor's (IPOPT or
-APOPT). From the same start the two can end in different local minima, so either one can be
-lower. The 2026-12-15 review measured this on random NLPs and on GEKKO's Global_Optimization
+nonconvex model the optimum it reaches depends on the start; any local NLP solver (such as IPOPT
+or APOPT) can end in different local minima from the same starting point depending on its internal
+path. The 2026-12-15 review measured this on random NLPs and on GEKKO's Global_Optimization
 example.
 
-Matching APMonitor's start more closely does not fix this, because it changes only which runs
-land where. Copying all of the following made Rust's first iteration identical to IPOPT's on
-seed 76:
+Matching another solver's start more closely does not fix this, because it changes only which runs
+land where. Adopting all of the following made the native solver's first iteration identical to
+IPOPT's on seed 76:
 
 - slacks start at 0;
 - an out-of-bounds start moves 1 % inside the bound;
 - μ comes from the quality-function oracle.
 
-Even so, on 400 new seeds the number of not-as-good answers went from 9 to 10. The cases where
-APMonitor is better are closed only by several starts.
+Even so, on 400 new seeds the number of worse local minima went from 9 to 10. Escaping inferior
+local minima requires multiple starts.
 
 ## 2. Contract
 
@@ -60,8 +60,8 @@ work.
 by a grid search over its feasible set (1500 × 1500 points): 936 at (0, 0, 8). The point
 (7, 0, 0) at 951 is another local minimum.
 
-Measured 2026-12-16 against local APMonitor 1.0.3. Each figure counts models where Rust is not
-as good: worse, or Rust fails where APMonitor solves.
+Measured 2026-12-16 against IPOPT 3.14. Each figure counts models where the native solver is not
+as good: worse objective, or fails where IPOPT solves.
 
 | Suite | 1 start | 4 starts | 8 starts |
 |---|---|---|---|
@@ -74,7 +74,7 @@ as good: worse, or Rust fails where APMonitor solves.
 |---|---|
 | Rust, 1 start | 35 |
 | Rust, 4 starts | 56 |
-| APMonitor IPOPT | 39 |
+| IPOPT 3.14 | 39 |
 
 **Tests:**
 

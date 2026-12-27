@@ -1,5 +1,4 @@
 # CI for GEKKO-RS.
-# APMonitor is never installed or run in CI (ADR-0011).
 name: CI
 
 on:

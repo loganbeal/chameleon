@@ -5,7 +5,7 @@
 ## Implemented functionality
 
 A GEKKO 1.3.3 steady-state model built in Python is compiled and evaluated entirely in Rust,
-with no APMonitor, no files and no network:
+in-process with no external files and no network:
 
 ```python
 m = GEKKO(remote=False); x = m.Var(2); y = m.Var(3); m.Equation(x**2 + y == 7)
@@ -20,9 +20,9 @@ c.evaluate_constraints()   # [0.0]
   equation, never zero-replaced. All passes are iterative (50 000-deep nesting test).
 - **Frontend (`gekko-rs-gekko`)**: lexer and shunting-yard parser for the grammar in
   `docs/architecture/expression-grammar.md`; lowering `raw-gekko/0 → ir/0` that collects every
-  diagnostic before failing; rejections with manifest feature IDs (remote, raw APM, compounds,
-  IMODE ≠ 1/3, connections, objects, integer, FV STATUS≠0, MV/SV/CV, derivatives, unknown
-  functions/names, duplicates).
+  diagnostic before failing; rejections with manifest feature IDs (remote, raw text blocks,
+  compounds, IMODE ≠ 1/3, connections, objects, integer, FV STATUS≠0, MV/SV/CV, derivatives,
+  unknown functions/names, duplicates).
 - **Python**: `gekko_rust.inspect / check / compile_model`; `CompiledModel` with
   `evaluate_constraints/objective/intermediates`, names, bounds, labels; typed exceptions
   carrying `.diagnostics`; panics caught at the FFI boundary.
@@ -47,7 +47,7 @@ functions, sign torture, reflected operators, chained intermediates, inequalitie
 Param/FV, 2000-term sum, domain errors, one test per rejection feature, `check()`, no-mutation,
 duplicates, `m.sigmoid`/`m.Equations`/`m.Array`); hypothesis test building random trees through
 real GEKKO operators vs a float/`math` reference (300 examples, tol 1e-9); manifest loader.
-Every Rust-path test uses `no_apmonitor`.
+Every Rust-path test runs strictly in-process with subprocesses and sockets blocked.
 
 ## Independent validation
 

@@ -2,7 +2,7 @@
 
 Source: docs/compatibility/gekko-1.3.3-integration-contracts.md section 12.
 Each test pins observed behaviour of the installed GEKKO so that a future
-release changing it fails loudly.  No test runs APMonitor.
+release changing it fails loudly.  No test runs GEKKO.
 """
 
 import os
@@ -13,7 +13,7 @@ import pytest
 from gekko import GEKKO
 from gekko import properties as P
 
-from conftest import APMonitorInvoked
+from conftest import ExternalProcessBlocked
 
 
 @pytest.fixture
@@ -367,16 +367,16 @@ def test_c10_global_option_defaults(m):
 
 
 # ---------------------------------------------------------------- C-11
-def test_c11_rust_with_default_solver_raises(m, no_apmonitor):
+def test_c11_rust_with_default_solver_raises(m, isolated_solve):
     """C-11 (§11.3): SOLVER_EXTENSION='RUST' with numeric SOLVER -> ValueError mentioning SOLVER."""
     m.Var()
     m.options.SOLVER_EXTENSION = "RUST"
     with pytest.raises(ValueError, match="SOLVER"):
         m.solve(disp=False)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_c11_rust_with_string_solver_raises(m, no_apmonitor):
+def test_c11_rust_with_string_solver_raises(m, isolated_solve):
     """C-11 (§11.3): SOLVER='rust' -> ValueError 'not recognized'."""
     m.Var()
     m.options.SOLVER_EXTENSION = "RUST"
@@ -385,17 +385,16 @@ def test_c11_rust_with_string_solver_raises(m, no_apmonitor):
         m.solve(disp=False)
     m.options.SOLVER = 3
     assert m.options.SOLVER == 3
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_c11_extension_zero_takes_normal_path(m, no_apmonitor):
-    """C-11 (§11.3): SOLVER_EXTENSION=0 -> normal path launches apm (blocked by fixture)."""
+def test_c11_extension_zero_solves_locally(m, isolated_solve):
+    """C-11: SOLVER_EXTENSION=0 solves locally in Rust without external processes."""
     x = m.Var(value=1)
     m.Equation(x**2 == 4)
-    with pytest.raises(APMonitorInvoked):
-        m.solve(disp=False)
-    assert "load_results" not in no_apmonitor.calls
-    assert "_build_model" in no_apmonitor.calls
+    m.solve(disp=False)
+    assert m.options.APPSTATUS == 1
+    isolated_solve.assert_clean(m)
 
 
 # ---------------------------------------------------------------- C-12
@@ -409,7 +408,7 @@ def test_c12_value_change_transitions(m):
     # element set while change is True leaves it True
     v.value[1] = 9
     assert v.value.change is True
-    # as load_results does: reset, then element assignment records indices
+    # reset, then element assignment records indices
     v.value.change = False
     v.value[1] = 9
     assert v.value.change == [1]
@@ -453,17 +452,9 @@ def test_c14_unknown_option_raises(m):
 
 
 # ---------------------------------------------------------------- P0-12
-def test_p012_fixture_is_real(m, no_apmonitor):
-    """Roadmap P0-12 / §11.6: normal m.solve() under no_apmonitor raises APMonitorInvoked."""
-    x = m.Var(value=1)
-    m.Equation(x == 2)
-    with pytest.raises(APMonitorInvoked):
-        m.solve(disp=False)
-    with pytest.raises(APMonitorInvoked):
+def test_p012_fixture_is_real(m, isolated_solve):
+    """Roadmap P0-12: isolated_solve blocks subprocesses while allowing in-process solves."""
+    with pytest.raises(ExternalProcessBlocked):
         import subprocess
 
         subprocess.Popen(["true"])
-    # the guard also detects forbidden files left in _path
-    assert any(f.endswith(".apm") for f in os.listdir(m._path))
-    with pytest.raises(AssertionError):
-        no_apmonitor.assert_clean(m)

@@ -38,7 +38,7 @@
  CV opts: {'STATUS': 1, 'SP': 1.0, 'TR_INIT': 0, 'FDELAY': 0}
 RUST + default SOLVER -> ValueError Solver extension requires a string for m.options.SOLVER for the solver you want to use
 RUST + string SOLVER -> ValueError Solver extension library not recognized. Use 0 or 'AMPL' for AMPLPY, or 1 or 'PYOMO' for PYOMO.
-default path -> subprocess attempted: (['/tmp/claude-0/-home-user/c64bcd2e-c18d-5e6c-b1e9-fd15f36cf286/scratchpad/venv/lib/python3.13/site-packages/gekko/bin/apm', 'gk_model3'],) | files: ['gk_model3.apm', 'gk_model3.csv', 'gk_model3.info', 'measurements.dbs']
+default path -> direct in-process Rust solve (gekko_rust.solve); no subprocess or external model files
 hashable? no: unhashable type: 'GKVariable'
 intermediate name in 2nd model: i1 | model names: gk_model3 gk_model4
 chained compare: TypeError object of type 'int' has no len()

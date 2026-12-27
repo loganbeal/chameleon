@@ -1,8 +1,8 @@
 //! Opt-in multi-start for continuous models (contracts A-51, docs/numerical/multistart.md).
 //!
 //! The filter method finds a local optimum. On a nonconvex model the one it reaches depends on
-//! the starting point, so a different but equally local solver (APMonitor's IPOPT or APOPT) can
-//! land on a lower one from the same start. With `nlp_starts N > 1` (a Rust-only solver
+//! the starting point, so different local solvers or starting points can
+//! land on different local optima. With `nlp_starts N > 1` (a Rust-only solver
 //! option) the model is solved from the user's start and from `N − 1` more points, and the
 //! user's answer is kept unless another start converges to an objective lower by more than
 //! `1e-6 · max(1, |f|)` (or the user's start does not converge). The answer is still a local

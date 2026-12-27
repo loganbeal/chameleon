@@ -2,7 +2,7 @@
 
 Each test pins one behaviour that no other test reaches: option conversion, invalid option
 values, native argument checks, solver status names, sequential-mode log lines. Every test runs
-under ``no_apmonitor`` (contracts 11.6).
+under ``isolated_solve`` (contracts 11.6).
 """
 
 import json
@@ -52,7 +52,7 @@ def _decay_model(imode=4, time=T5):
 # ---- AST and legacy expression diagnostics ----------------------------------------------------
 
 
-def test_objective_without_sense_is_a_parse_error(no_apmonitor):
+def test_objective_without_sense_is_a_parse_error(isolated_solve):
     m = _m()
     m.Var(1.0)
     m._objectives.append("v1")  # what m.Obj never produces
@@ -61,7 +61,7 @@ def test_objective_without_sense_is_a_parse_error(no_apmonitor):
     assert ei.value.diagnostics[0]["entity"] == "objective 1"
 
 
-def test_objective_parse_error_span_is_shifted_by_the_prefix(no_apmonitor):
+def test_objective_parse_error_span_is_shifted_by_the_prefix(isolated_solve):
     m = _m()
     x = m.Var(1.0)
     m.Equation(x**2 == 1)
@@ -74,7 +74,7 @@ def test_objective_parse_error_span_is_shifted_by_the_prefix(no_apmonitor):
         gekko_rust.compile_model(m)
 
 
-def test_unparsable_equation_string_raises_parse_error(no_apmonitor):
+def test_unparsable_equation_string_raises_parse_error(isolated_solve):
     m = _m()
     m.Var(1.0)
     m.Equation("x +")
@@ -84,7 +84,7 @@ def test_unparsable_equation_string_raises_parse_error(no_apmonitor):
     assert ei.value.diagnostics[0]["entity"] == "equation 1"
 
 
-def test_direct_ast_equation_missing_rel_and_bad_index(no_apmonitor):
+def test_direct_ast_equation_missing_rel_and_bad_index(isolated_solve):
     m = _m()
     m.Var(1.0)
     raw = gekko_rust.inspect(m)
@@ -99,7 +99,7 @@ def test_direct_ast_equation_missing_rel_and_bad_index(no_apmonitor):
 # ---- native raw-model entry points ------------------------------------------------------------
 
 
-def test_raw_to_json_round_trips_the_capture(no_apmonitor):
+def test_raw_to_json_round_trips_the_capture(isolated_solve):
     m = _m()
     x = m.Var(1.0)
     m.Equation(x**2 == 4)
@@ -110,7 +110,7 @@ def test_raw_to_json_round_trips_the_capture(no_apmonitor):
     assert d["equations"][0]["rel"] == "=" and "ops" in d["equations"][0]
 
 
-def test_unknown_entity_class_in_a_raw_model_is_a_value_error(no_apmonitor):
+def test_unknown_entity_class_in_a_raw_model_is_a_value_error(isolated_solve):
     m = _m()
     m.Var(1.0)
     raw = gekko_rust.inspect(m)
@@ -122,33 +122,14 @@ def test_unknown_entity_class_in_a_raw_model_is_a_value_error(no_apmonitor):
 
 
 @pytest.mark.parametrize("fn", ["compile_raw", "check_raw"])
-def test_native_purpose_must_be_evaluate_or_solve(no_apmonitor, fn):
+def test_native_purpose_must_be_evaluate_or_solve(isolated_solve, fn):
     m = _m()
     m.Var(1.0)
     with pytest.raises(ValueError, match="purpose must be 'evaluate' or 'solve'"):
         getattr(_native, fn)(gekko_rust.inspect(m), "bogus")
 
 
-def test_raw_cspline_key_accepts_apmonitor_and_natural(no_apmonitor):
-    m = _m()
-    x = m.Var(1.0)
-    m.Equation(x**2 == 4)
-    for kind in ("apmonitor", "natural"):
-        raw = gekko_rust.inspect(m)
-        raw["cspline"] = kind
-        assert isinstance(_native.compile_raw(raw, "evaluate"), gekko_rust.CompiledModel)
-
-
-def test_raw_cspline_key_rejects_other_values(no_apmonitor):
-    m = _m()
-    m.Var(1.0)
-    raw = gekko_rust.inspect(m)
-    raw["cspline"] = "bogus"
-    with pytest.raises(ValueError, match="cspline must be 'apmonitor' or 'natural', got 'bogus'"):
-        _native.compile_raw(raw, "evaluate")
-
-
-def test_raw_option_of_unexpected_type_is_stringified(no_apmonitor):
+def test_raw_option_of_unexpected_type_is_stringified(isolated_solve):
     m = _m()
     x = m.Var(1.0)
     m.Equation(x**2 == 4)
@@ -157,7 +138,7 @@ def test_raw_option_of_unexpected_type_is_stringified(no_apmonitor):
     assert isinstance(_native.compile_raw(raw, "evaluate"), gekko_rust.CompiledModel)
 
 
-def test_symbolic_initial_value_is_rejected_before_solving(no_apmonitor):
+def test_symbolic_initial_value_is_rejected_before_solving(isolated_solve):
     m = _m()
     x = m.Var(1.0)
     y = m.Var(0.0)
@@ -170,7 +151,7 @@ def test_symbolic_initial_value_is_rejected_before_solving(no_apmonitor):
         gekko_rust.compile_model(m)
 
 
-def test_index_list_change_state_is_captured(no_apmonitor):
+def test_index_list_change_state_is_captured(isolated_solve):
     m = _m()
     m.time = [0, 1, 2]
     x = m.Var(np.zeros(3))
@@ -184,7 +165,7 @@ def test_index_list_change_state_is_captured(no_apmonitor):
     assert gekko_rust.inspect(m)["variables"][0]["change"] is True
 
 
-def test_constant_defined_by_an_expression(no_apmonitor):
+def test_constant_defined_by_an_expression(isolated_solve):
     m = _m()
     a = m.Const(2)
     b = m.Const(1)
@@ -196,7 +177,7 @@ def test_constant_defined_by_an_expression(no_apmonitor):
     assert c.evaluate_constraints() == pytest.approx([1.0 - 4.0])
 
 
-def test_compiled_model_introspection(no_apmonitor):
+def test_compiled_model_introspection(isolated_solve):
     m = _m()
     x = m.Var(2.0, lb=0, ub=5, integer=True)
     y = m.Var(1.0)
@@ -213,7 +194,7 @@ def test_compiled_model_introspection(no_apmonitor):
     )
 
 
-def test_compiled_shooting_getter(no_apmonitor):
+def test_compiled_shooting_getter(isolated_solve):
     def compiled(imode):
         m, _ = _decay_model(imode, np.linspace(0, 1, 4))
         return _native.compile_raw(gekko_rust.inspect(m), "solve")
@@ -222,7 +203,7 @@ def test_compiled_shooting_getter(no_apmonitor):
     assert compiled(4).shooting is None
 
 
-def test_native_solve_argument_checks(no_apmonitor):
+def test_native_solve_argument_checks(isolated_solve):
     m = _m()
     x = m.Var(1.0)
     m.Equation(x**2 == 4)
@@ -239,17 +220,7 @@ def test_native_solve_argument_checks(no_apmonitor):
 # ---- model_adapter ----------------------------------------------------------------------------
 
 
-def test_set_cspline_validates_and_records(no_apmonitor):
-    m = _m()
-    with pytest.raises(ValueError, match="set_cspline"):
-        gekko_rust.set_cspline(m, "clamped")
-    gekko_rust.set_cspline(m, "natural")
-    assert gekko_rust.inspect(m)["cspline"] == "natural"
-    gekko_rust.set_cspline(m, "apmonitor")
-    assert "cspline" not in gekko_rust.inspect(m)
-
-
-def test_untested_gekko_version_is_refused_unless_allowed(no_apmonitor, monkeypatch):
+def test_untested_gekko_version_is_refused_unless_allowed(isolated_solve, monkeypatch):
     monkeypatch.setattr(gekko, "__version__", "9.9.9")
     monkeypatch.delenv("GEKKO_RUST_ALLOW_UNTESTED_GEKKO", raising=False)
     with pytest.raises(
@@ -261,7 +232,7 @@ def test_untested_gekko_version_is_refused_unless_allowed(no_apmonitor, monkeypa
         assert model_adapter.check_gekko_version() == "9.9.9"
 
 
-def test_adapter_number_conversions(no_apmonitor):
+def test_adapter_number_conversions(isolated_solve):
     for value, expect in ((True, 1.0), (np.array(2.5), 2.5)):
         m = _m()
         m.Var(value=value)
@@ -272,7 +243,7 @@ def test_adapter_number_conversions(no_apmonitor):
         gekko_rust.inspect(m)
 
 
-def test_array_valued_constant_is_rejected(no_apmonitor):
+def test_array_valued_constant_is_rejected(isolated_solve):
     m = _m()
     c = m.Const(2)
     c.value = np.array([1.0, 2.0])
@@ -280,7 +251,7 @@ def test_array_valued_constant_is_rejected(no_apmonitor):
         gekko_rust.inspect(m)
 
 
-def test_adapter_option_conversion(no_apmonitor):
+def test_adapter_option_conversion(isolated_solve):
     m = _m()
     f = m.FV(1.0)
     for value, expect in (
@@ -295,7 +266,7 @@ def test_adapter_option_conversion(no_apmonitor):
     assert gekko_rust.inspect(m)["parameters"][0]["options"]["FSTATUS"].startswith("<object object")
 
 
-def test_array_bounds_are_captured_as_nan(no_apmonitor):
+def test_array_bounds_are_captured_as_nan(isolated_solve):
     m = _m()
     x = m.Var(1.0)
     x.LOWER = [1, 2]
@@ -309,14 +280,14 @@ def test_array_bounds_are_captured_as_nan(no_apmonitor):
     assert features == {"entity.bound_not_scalar"} and len(ei.value.diagnostics) == 2
 
 
-def test_solver_options_dict_is_flattened(no_apmonitor):
+def test_solver_options_dict_is_flattened(isolated_solve):
     m = _m()
     m.Var(1.0)
     m.solver_options = {"max_iter": 10}
     assert gekko_rust.inspect(m)["solver_options"] == ["max_iter 10"]
 
 
-def test_object_files_ignores_paths_outside_the_model_folder(no_apmonitor, tmp_path):
+def test_object_files_ignores_paths_outside_the_model_folder(isolated_solve, tmp_path):
     m = _m()
     x = m.Var(1.0)
     y = m.Var()
@@ -335,7 +306,7 @@ def test_object_files_ignores_paths_outside_the_model_folder(no_apmonitor, tmp_p
     assert gekko_rust.inspect(m)["object_files"] == {}
 
 
-def test_object_data_files_over_the_limit_are_refused(no_apmonitor, monkeypatch):
+def test_object_data_files_over_the_limit_are_refused(isolated_solve, monkeypatch):
     m = _m()
     x = m.Var(1.0)
     y = m.Var()
@@ -359,13 +330,13 @@ def _fv_min(status=1, **opt):
     return f.value[0]
 
 
-def test_bool_option_values_read_numerically(no_apmonitor):
+def test_bool_option_values_read_numerically(isolated_solve):
     assert _fv_min() == pytest.approx(3.0, abs=1e-6)
     assert _fv_min(COLDSTART=True) == 1.0  # Bool arm: True == 1; COLDSTART >= 1 fixes STATUS-1 FVs
     assert _fv_min(status=True) == pytest.approx(3.0, abs=1e-6)
 
 
-def test_text_entity_option_is_rejected_before_solving(no_apmonitor):
+def test_text_entity_option_is_rejected_before_solving(isolated_solve):
     # Was read as "not set": STATUS = "on" silently left the FV fixed.
     with pytest.raises(gekko_rust.ModelError, match="option STATUS must be a number") as ei:
         _fv_min(status="on")
@@ -373,7 +344,7 @@ def test_text_entity_option_is_rejected_before_solving(no_apmonitor):
 
 
 @pytest.mark.parametrize("opt", ["COLDSTART", "SENSITIVITY", "IMODE", "NODES"])
-def test_text_global_option_is_rejected_before_solving(no_apmonitor, opt):
+def test_text_global_option_is_rejected_before_solving(isolated_solve, opt):
     # Was read as "not set" and replaced by the default (IMODE = "6" solved as IMODE 3), or, for
     # COLDSTART, failed with a TypeError after a successful solve.
     m = _m()
@@ -386,7 +357,7 @@ def test_text_global_option_is_rejected_before_solving(no_apmonitor, opt):
     assert x.value == 1.0  # nothing was solved or written back
 
 
-def test_python_int_beyond_i64_option_is_read_as_a_float(no_apmonitor):
+def test_python_int_beyond_i64_option_is_read_as_a_float(isolated_solve):
     m = _m()
     x = m.Var(1.0)
     m.Equation(x**2 == 4)
@@ -396,7 +367,7 @@ def test_python_int_beyond_i64_option_is_read_as_a_float(no_apmonitor):
     assert m.options.APPSTATUS == 1 and x.value[0] == pytest.approx(2.0, abs=1e-6)
 
 
-def test_array_valued_entity_option_reaches_rust(no_apmonitor):
+def test_array_valued_entity_option_reaches_rust(isolated_solve):
     m = _m()
     m.time = np.linspace(0, 1, 4)
     x = m.Var(1.0)
@@ -423,7 +394,7 @@ def test_array_valued_entity_option_reaches_rust(no_apmonitor):
         ("MAX_TIME", float("nan"), "MAX_TIME must be positive"),
     ],
 )
-def test_invalid_numeric_options_are_model_errors(no_apmonitor, opt, val, msg):
+def test_invalid_numeric_options_are_model_errors(isolated_solve, opt, val, msg):
     m = _m()
     x = m.Var(1.0)
     m.Equation(x**2 == 4)
@@ -432,7 +403,7 @@ def test_invalid_numeric_options_are_model_errors(no_apmonitor, opt, val, msg):
         gekko_rust.solver_options(m)
 
 
-def test_none_options_take_their_defaults(no_apmonitor):
+def test_none_options_take_their_defaults(isolated_solve):
     m = _m()
     m.options.RTOL = None
     m.options.MAX_TIME = None
@@ -442,7 +413,7 @@ def test_none_options_take_their_defaults(no_apmonitor):
 # ---- solve(): repr, solver_extension, status names --------------------------------------------
 
 
-def test_result_repr(no_apmonitor):
+def test_result_repr(isolated_solve):
     m = _m()
     x = m.Var(1.0)
     m.Equation(x**2 == 4)
@@ -450,7 +421,7 @@ def test_result_repr(no_apmonitor):
     assert repr(m._rust_result).startswith("RustSolveResult(status='converged', objective=")
 
 
-def test_solver_extension_entry_point_is_routed(no_apmonitor, ext):
+def test_solver_extension_entry_point_is_routed(isolated_solve, ext):
     m = _m()
     x = m.Var(1.0)
     m.Equation(x**2 == 4)
@@ -469,7 +440,7 @@ def test_solver_extension_entry_point_is_routed(no_apmonitor, ext):
         ("dense_limit", "linear_solver_failed"),
     ],
 )
-def test_solver_statuses_are_named(no_apmonitor, kind, status):
+def test_solver_statuses_are_named(isolated_solve, kind, status):
     m = _m()
     ls = "auto"
     if kind == "max_time":
@@ -489,7 +460,7 @@ def test_solver_statuses_are_named(no_apmonitor, kind, status):
         assert "dense limit 2000" in r.message
 
 
-def test_elastic_product_inequality_can_fail_complementarity(no_apmonitor, ext):
+def test_elastic_product_inequality_can_fail_complementarity(isolated_solve, ext):
     m = _m()
     m.time = np.linspace(0, 1, 3)
     x = m.Var(1.0)
@@ -511,7 +482,7 @@ def test_elastic_product_inequality_can_fail_complementarity(no_apmonitor, ext):
 # ---- IMODE 4 / 7 / 8 / 9 behaviour ------------------------------------------------------------
 
 
-def test_coldstart_line_in_the_log(no_apmonitor, ext, capsys):
+def test_coldstart_line_in_the_log(isolated_solve, ext, capsys):
     m, _ = _decay_model(4, np.linspace(0, 2, 6))
     m.options.COLDSTART = 2
     m.solve(disp=True)
@@ -532,7 +503,7 @@ def test_coldstart_line_in_the_log(no_apmonitor, ext, capsys):
     )
 
 
-def test_imode4_failed_retry_keeps_the_first_report(no_apmonitor, ext):
+def test_imode4_failed_retry_keeps_the_first_report(isolated_solve, ext):
     m = _m()
     m.time = np.linspace(0, 2, 21)
     x = m.Var(1.0)
@@ -550,7 +521,7 @@ def test_imode4_failed_retry_keeps_the_first_report(no_apmonitor, ext):
     assert (m.options.APPSTATUS, m.options.SOLVESTATUS) == (0, 0)
 
 
-def test_log_prints_transcription_notes(no_apmonitor, ext, capsys):
+def test_log_prints_transcription_notes(isolated_solve, ext, capsys):
     m = _m()
     m.time = np.linspace(0, 2, 5)
     x = m.Var(0.0)
@@ -573,7 +544,7 @@ def test_log_prints_transcription_notes(no_apmonitor, ext, capsys):
     "imode, text",
     [(7, "IMODE 7: integrated by single shooting"), (9, "IMODE 9: solved by multiple shooting")],
 )
-def test_shooting_modes_print_their_integrator(no_apmonitor, ext, capsys, imode, text):
+def test_shooting_modes_print_their_integrator(isolated_solve, ext, capsys, imode, text):
     m = _m()
     m.time = T5
     x = m.Var(1.0)
@@ -590,7 +561,7 @@ def test_shooting_modes_print_their_integrator(no_apmonitor, ext, capsys, imode,
     assert text in capsys.readouterr().out
 
 
-def test_imode8_prints_its_integrator(no_apmonitor, ext, capsys):
+def test_imode8_prints_its_integrator(isolated_solve, ext, capsys):
     m = _m()
     m.time = T5
     x = m.Var(1.0, lb=-2, ub=2)
@@ -602,7 +573,7 @@ def test_imode8_prints_its_integrator(no_apmonitor, ext, capsys):
     assert "IMODE 8: solved by" in capsys.readouterr().out
 
 
-def test_imode7_data_pin_is_not_a_boundary_value_problem(no_apmonitor, ext):
+def test_imode7_data_pin_is_not_a_boundary_value_problem(isolated_solve, ext):
     m, x = _decay_model(7)
     m.fix_initial(x, 0.7)
     m.solve(disp=False)
@@ -612,7 +583,7 @@ def test_imode7_data_pin_is_not_a_boundary_value_problem(no_apmonitor, ext):
 
 
 @pytest.mark.parametrize("kind", ["param", "fv"])
-def test_imode7_boundary_value_problem_with_an_input(no_apmonitor, ext, kind):
+def test_imode7_boundary_value_problem_with_an_input(isolated_solve, ext, kind):
     m = _m()
     m.time = T5
     x = m.Var(1.0)
@@ -630,7 +601,7 @@ def test_imode7_boundary_value_problem_with_an_input(no_apmonitor, ext, kind):
     assert m._rust_result.integrator["newton_iterations"] >= 1
 
 
-def test_imode7_blow_up_is_an_integration_failure(no_apmonitor, ext):
+def test_imode7_blow_up_is_an_integration_failure(isolated_solve, ext):
     m = _m()
     m.time = [0, 0.5, 1.0, 1.5, 2.0]
     x = m.Var(1.0)
@@ -645,7 +616,7 @@ def test_imode7_blow_up_is_an_integration_failure(no_apmonitor, ext):
     assert (m.options.APPSTATUS, m.options.SOLVESTATUS) == (0, 0)
 
 
-def test_imode7_failed_integration_reports_nan_constraints(no_apmonitor, ext):
+def test_imode7_failed_integration_reports_nan_constraints(isolated_solve, ext):
     m = _m()
     m.time = [0, 0.5, 1.0, 1.5, 2.0]
     x = m.Var(0.0)
@@ -668,7 +639,7 @@ def _imode7_with_inequality(rate, ineq):
     return m
 
 
-def test_imode7_inequality_is_checked_not_imposed(no_apmonitor, ext):
+def test_imode7_inequality_is_checked_not_imposed(isolated_solve, ext):
     m = _imode7_with_inequality(lambda x: -x, lambda x: x >= 0.01)  # satisfied
     m.solve(disp=False)
     assert m._rust_result.status == "converged"
@@ -684,7 +655,7 @@ def test_imode7_inequality_is_checked_not_imposed(no_apmonitor, ext):
     assert "bounds [-inf, 0]" in m._rust_result.message
 
 
-def test_imode7_integer_fv_is_an_input_not_a_checked_variable(no_apmonitor, ext):
+def test_imode7_integer_fv_is_an_input_not_a_checked_variable(isolated_solve, ext):
     m = _m()
     m.time = [0, 0.5, 1.0, 1.5, 2.0]
     x = m.Var(1.0)
@@ -700,7 +671,7 @@ def test_imode7_integer_fv_is_an_input_not_a_checked_variable(no_apmonitor, ext)
 # ---- integer log lines ------------------------------------------------------------------------
 
 
-def test_branch_and_bound_log_lines(no_apmonitor, ext, capsys):
+def test_branch_and_bound_log_lines(isolated_solve, ext, capsys):
     m = _m()
     k = m.Var(0, lb=0, ub=5, integer=True)
     m.Minimize((k - 1.7) ** 2)
@@ -711,7 +682,7 @@ def test_branch_and_bound_log_lines(no_apmonitor, ext, capsys):
     assert "incumbent 0.09" in out  # (2 - 1.7)^2
 
 
-def test_unresolved_nodes_are_reported(no_apmonitor, ext, capsys):
+def test_unresolved_nodes_are_reported(isolated_solve, ext, capsys):
     m = _m()
     x = [m.Var(v, lb=1, ub=5, integer=(i == 0)) for i, v in enumerate((1, 5, 5, 1))]
     m.Equation(x[0] * x[1] * x[2] * x[3] >= 25)
@@ -728,7 +699,7 @@ def test_unresolved_nodes_are_reported(no_apmonitor, ext, capsys):
 # ---- regressions for defects found by the coverage pass ---------------------------------------
 
 
-def test_sensitivity_with_a_cv_in_imode1(no_apmonitor):
+def test_sensitivity_with_a_cv_in_imode1(isolated_solve):
     # IMODE 1: a CV is a plain variable (A-45). The sensitivity model must not add the IMODE 3
     # set-point slacks, which the solved model does not have (was: RuntimeError "no solved value").
     m = _m()
@@ -750,11 +721,11 @@ def test_sensitivity_with_a_cv_in_imode1(no_apmonitor):
             return f.read()
 
     # x = 3 does not depend on p; c = x p gives dc/dp = x = 3, and the objective is c.
-    assert read("apm_sens_fv.txt") == "               2               1     3.0000E+00\n"
+    assert read("sens_fv.txt") == "               2               1     3.0000E+00\n"
     assert float(read("sensitivity.txt")) == pytest.approx(3.0, abs=1e-10)
 
 
-def test_imode7_objective_that_cannot_be_evaluated_is_nan(no_apmonitor, ext):
+def test_imode7_objective_that_cannot_be_evaluated_is_nan(isolated_solve, ext):
     # The objective is only reported in IMODE 7; log(x - 5) with x(t) = exp(-t) has no value.
     # It must be NaN, never a made-up 0 (was 0.0).
     m, x = _decay_model(7)

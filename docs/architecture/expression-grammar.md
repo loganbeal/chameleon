@@ -2,7 +2,7 @@
 
 **Status:** Superseded by direct AST interchange ([ADR-0018](../decisions/0018-direct-ast-from-gekko.md));
 kept as reference for legacy string compatibility (`python/gekko_rust/_expr_compat.py`) and lazy
-`.apm` formatting in `python/gekko/gk_operators.py`. · **ADRs:** 0003 (superseded), 0013 (superseded), 0018
+string formatting in `python/gekko/gk_operators.py`. · **ADRs:** 0003 (superseded), 0013 (superseded), 0018
 **Evidence:** GEKKO 1.3.3 source (`gk_operators.py`, `gekko.py`) and the probe output in
 `docs/compatibility/audit/gekko-1.3.3-probe-output.txt`.
 
@@ -10,8 +10,7 @@ kept as reference for legacy string compatibility (`python/gekko_rust/_expr_comp
 > strings. `python/gekko` builds flat AST operation lists directly (see
 > [model-schema.md](model-schema.md) and [ADR-0018](../decisions/0018-direct-ast-from-gekko.md)).
 > The grammar below documents the legacy GEKKO 1.3.3 text format handled on the Python side by
-> `python/gekko_rust/_expr_compat.py` for user-supplied string equations, unpatched GEKKO 1.3.3,
-> and frozen reference fixtures.
+> `python/gekko_rust/_expr_compat.py` for user-supplied string equations and unpatched GEKKO 1.3.3.
 
 ## 1. Lexical grammar
 
@@ -80,7 +79,7 @@ dynamic lookup. A name equal to a function name but not followed by `(` is an or
 
 - Connection strings (`a = obj.x[1]`, `p(1).n(1).x=calculated`): contracts §7, parsed in Phase 3+.
 - Object strings (`sum_1 = sum(3)`): contracts §8, ADR-0009.
-- Raw APM text (`m.Raw`): always rejected.
+- Raw text blocks (`m.Raw`): always rejected.
 - Python chained comparisons (`1 < x < 3`) raise inside GEKKO and never reach us.
 
 ## 5. Implementation notes

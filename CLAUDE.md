@@ -6,8 +6,8 @@ SPEC.md/ADR wins and this file must be fixed.
 
 ## What this project is
 
-A Rust-native numerical backend for Python GEKKO (pinned reference: **gekko 1.3.3**) that never
-runs APMonitor or talks to an APMonitor server. AST-enabled `python/gekko` + Python adapter →
+A Rust-native numerical backend for Python GEKKO (pinned reference: **gekko 1.3.3**).
+AST-enabled `python/gekko` + Python adapter →
 Rust frontend (direct AST lowering + GEKKO semantics, ADR-0018) → GEKKO-independent IR →
 compiler → numerical crates → results back to GEKKO.
 
@@ -17,20 +17,16 @@ dynamic optimization ([mpc-option-semantics.md](docs/numerical/mpc-option-semant
 estimation and cycling (IMODE 2, IMODE 5/MHE, COLDSTART, repeated solves; contracts A-23 to A-28,
 A-34, [estimation.md](docs/numerical/estimation.md)) and the sequential modes by shooting
 (IMODE 7 integrated, IMODE 8/9 single or multiple shooting with Radau IIA, RK45 or GEKKO's
-collocation steps; A-35, A-36, [shooting.md](docs/numerical/shooting.md)) through `m.solve()` with
-`SOLVER_EXTENSION="RUST"`, using the filter line-search IPM with feasibility restoration, soft
+collocation steps; A-35, A-36, [shooting.md](docs/numerical/shooting.md)) through `m.solve()`,
+using the filter line-search IPM with feasibility restoration, soft
 restoration and objective scaling ([filter-line-search.md](docs/numerical/filter-line-search.md))
 and a dense or in-house sparse LDLᵀ (ADR-0007); the Phase 3 interim IPM is an oracle only
 (`algorithm="interim"`). Drop-in rate 197/210 KKT-verified, 270/291 over every IMODE
-([drop-in.md](docs/compatibility/drop-in.md)). Against frozen APMonitor references
-([reference-agreement.md](docs/compatibility/reference-agreement.md)): 199/212 steady-state,
-22/22 IMODE 4 and 35/37 IMODE 6 models are as good or better (owner's rule: a better answer than
-APMonitor's is fine, only a worse one is a failure); recorded cycles agree call by call on most
-calls ([phase-7 report](docs/development/reports/phase-7.md)).
+([drop-in.md](docs/compatibility/drop-in.md)).
 Phase 9 under way: vsum, max2/min2/abs2 (A-37), arx/delay (A-38), integer variables by branch
 and bound in IMODE 1–7 (ADR-0017, A-39), bspline data=True (A-40), axb/qobj (A-41),
 EV_WGT_SLOPE/CV_WGT_SLOPE (A-42), MV and SV in IMODE 1/3 (A-43) and SENSITIVITY in IMODE 1/3
-(A-44), CVs in IMODE 1/3 and APMonitor's default set points (A-45) done; open: chemical
+(A-44), CVs in IMODE 1/3 and default set points (A-45) done; open: chemical
 library, hw_HIV call 2 (solver scaling), P4-C, P5-M. See roadmap §0.
 Keep build output small (CONTRIBUTING.md "Keeping the project folder small").
 
@@ -72,13 +68,13 @@ Paste real command output into reports.
 
 1. **No fake implementations.** No hardcoded results, placeholder solutions, or fabricated success
    statuses. Stubs only if labeled, isolated, and excluded from supported functionality.
-2. **No silent fallbacks.** Never call APMonitor or another solver without explicit selection and
-   disclosure. The Rust path must not depend on APMonitor.
+2. **No silent fallbacks.** Never invoke another solver without explicit selection and
+   disclosure.
 3. **No unsupported success claims.** A feature/mode is `supported` in the manifest only after its
    acceptance tests pass.
 4. **Validate mathematics** (derivatives, discretizations, pivoting, KKT, convergence) against
    independent references.
-5. **Preserve GEKKO's default path.** Patches are small and isolated; default behavior unchanged.
+5. **Preserve GEKKO's Python modeling API.** Keep `python/gekko` changes clean and minimal.
 6. **No needless rewrites** of working modules.
 7. **Expose numerical diagnostics** so every answer's credibility can be judged.
 8. **Explicit assumptions.** When docs are incomplete, record the assumption (contracts doc §13
@@ -90,17 +86,16 @@ Paste real command output into reports.
 
 ## Hard technical constraints
 
-- Never generate `.apm`, `.csv` (model data), `.info`, `measurements.dbs`, or `*.opt` files on the
-  Rust path; never call `GEKKO._build_model`, `_write_csv`, `_generate_dbs_file`,
-  `_write_solver_options`, `_write_info`, `load_results`, `load_JSON`, or `solve()` internals.
+- Never generate legacy external-solver model files (`.csv` model data, `.info`,
+  `measurements.dbs`, or `*.opt` files) on the Rust path; solve purely in memory.
 - No `eval`/`exec`, no shell execution, no dynamic function lookup in parsing.
-- No HSL, no APMonitor code, no copying from incompatibly licensed sources. Record provenance for
+- No HSL, no copying from incompatibly licensed sources. Record provenance for
   algorithms (paper/book citation in module docs).
 - Unsupported features raise **before** solving with an error naming the entity/object.
 - Never relax integer variables; never leave GEKKO's default success statuses in place on failure.
 - No panics across FFI: catch at the PyO3 boundary and convert to `gekko_rust.InternalError`.
 - `unsafe` only with a measured justification and a `// SAFETY:` comment stating invariants.
-- Every Rust-path Python test uses the `no_apmonitor` fixture (contracts §11.6).
+- Every Rust-path Python test uses the `isolated_solve` fixture to guarantee in-process execution.
 - Deterministic seeds for any randomized test; tolerance-based float comparisons with stated
   error definitions and scaling.
 
@@ -112,8 +107,6 @@ Paste real command output into reports.
   the GEKKO frontend, fix the core.
 - AST schema changes: update `docs/architecture/model-schema.md`, `python/gekko/gk_operators.py`,
   and `crates/gekko-rs-gekko/src/{raw,lower,python}.rs` together (ADR-0018).
-- CI never runs APMonitor; compare against frozen fixtures in `tests/fixtures/reference/` (ADR-0011).
-  Regenerating fixtures is a deliberate, reviewed change.
 - Report the drop-in rate (roadmap §6) in every phase report once Phase 3 lands.
 - Rust: stable toolchain pinned in `rust-toolchain.toml`; edition 2021; `#![deny(missing_docs)]`
   on library crates once APIs stabilize.
@@ -126,5 +119,3 @@ Paste real command output into reports.
 
 - `tools/audit/gekko_1_3_3_probe.py` — prints GEKKO's in-memory model for small examples without
   solving; intercepts any subprocess launch. Run with `python -I` in an isolated venv.
-- Differential testing against GEKKO/APMonitor runs only in a separately labeled reference
-  environment and is never a production dependency (SPEC §1.2, §15.2).

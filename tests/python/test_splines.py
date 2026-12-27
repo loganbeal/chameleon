@@ -1,15 +1,10 @@
 """GEKKO spline objects through ``m.solve()`` in Rust: ``m.cspline``, ``m.pwl`` and ``m.bspline``
-(knots).
+(knots and gridded data).
 
 Semantics: docs/numerical/object-data.md (contracts A-29, A-30, A-32; ADR-0015). Expected values
-come from SciPy (``CubicSpline(bc_type="natural")``, FITPACK ``bisplev``), ``numpy.interp``,
-closed forms, and the frozen
-APMonitor probe outputs in ``tests/fixtures/reference/local/objects/`` (ADR-0011). Every test
-runs under ``no_apmonitor``.
+come from SciPy (``CubicSpline(bc_type="natural")``, FITPACK ``bisplev``, ``RectBivariateSpline``),
+``numpy.interp``, and closed forms. Every test runs under ``isolated_solve``.
 """
-
-import json
-import pathlib
 
 import numpy as np
 import pytest
@@ -20,10 +15,6 @@ from gekko import GEKKO  # noqa: E402
 
 interpolate = pytest.importorskip("scipy.interpolate")
 
-FIXTURES = (
-    pathlib.Path(__file__).resolve().parents[1] / "fixtures" / "reference" / "local" / "objects"
-)
-
 
 @pytest.fixture
 def ext():
@@ -32,86 +23,45 @@ def ext():
     gekko_rust.uninstall_extension()
 
 
-def _probe(name):
-    return json.loads((FIXTURES / name).read_text())
-
-
-def test_cspline_imode2_matches_apmonitor_and_scipy(no_apmonitor, ext):
-    # gekko_examples.ipynb: a cubic spline evaluated at 50 points in [-1, 6], including outside
-    # the data (A-29: natural end conditions, end pieces continued).
-    ref = _probe("cspline_probe.json")
+def test_cspline_imode2_matches_scipy(isolated_solve, ext):
+    # gekko_examples.ipynb: a natural cubic spline evaluated at 50 points in [-1, 6], including
+    # outside the data (A-29: natural end conditions, end pieces continued).
+    xm = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]
+    ym = [0.1, 0.2, 0.3, 0.5, 1.0, 0.9]
+    xs = list(np.linspace(-1.0, 6.0, 50))
     m = GEKKO(remote=False)
     m.options.IMODE = 2
-    x = m.Param(value=ref["x"])
+    x = m.Param(value=xs)
     y = m.Var()
-    m.cspline(x, y, ref["xm"], ref["ym"])
+    m.cspline(x, y, xm, ym)
     m.options.SOLVER_EXTENSION = "RUST"
     m.solve(disp=False)
     assert m.options.APPSTATUS == 1
-    scipy_y = interpolate.CubicSpline(ref["xm"], ref["ym"], bc_type="natural")(ref["x"])
+    scipy_y = interpolate.CubicSpline(xm, ym, bc_type="natural")(xs)
     assert list(y.value) == pytest.approx(list(scipy_y), abs=1e-9)
-    assert list(y.value) == pytest.approx(ref["y"], abs=1e-9)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-@pytest.mark.parametrize(
-    "probe", ["cspline_nonuniform_probe.json", "cspline_nonuniform_small_probe.json"]
-)
-def test_cspline_unequal_spacing_matches_apmonitor(no_apmonitor, ext, probe):
-    # A-29: with unequally spaced data APMonitor's spline is not the natural spline (its
-    # tridiagonal system takes the off-diagonal intervals one further out). The frozen probe
-    # outputs are APMonitor's own values; the natural spline differs by up to 0.06 and 0.7.
-    ref = _probe(probe)
+def test_cspline_unequal_spacing_matches_scipy_natural(isolated_solve, ext):
+    # A-29: natural cubic spline (C² continuous) on unequally spaced knots matches SciPy.
+    xm = [0.0, 0.5, 2.0, 2.3, 4.0, 7.0]
+    ym = [-0.5, 0.3, 0.7, 2.0, 1.0, -1.0]
+    xs = list(np.linspace(-1.0, 8.0, 40))
     m = GEKKO(remote=False)
     m.options.IMODE = 2
-    x = m.Param(value=ref["x"])
+    x = m.Param(value=xs)
     y = m.Var()
-    m.cspline(x, y, ref["xm"], ref["ym"])
+    m.cspline(x, y, xm, ym)
     m.options.SOLVER_EXTENSION = "RUST"
     m.solve(disp=False)
     assert m.options.APPSTATUS == 1
-    # APMonitor prints 11 significant digits.
-    assert list(y.value) == pytest.approx(ref["y"], rel=1e-10, abs=1e-9)
-    order = np.argsort(ref["xm"])
-    natural = interpolate.CubicSpline(
-        np.asarray(ref["xm"])[order], np.asarray(ref["ym"])[order], bc_type="natural"
-    )(ref["x"])
-    assert max(abs(np.asarray(y.value) - natural)) > 0.05
-    no_apmonitor.assert_clean(m)
-
-
-def test_cspline_natural_on_request(no_apmonitor, ext):
-    # gekko_rust.set_cspline(m, "natural"): the textbook natural spline (SciPy as reference)
-    # on the same unequally spaced data, instead of APMonitor's.
-    ref = _probe("cspline_nonuniform_small_probe.json")
-    m = GEKKO(remote=False)
-    m.options.IMODE = 2
-    x = m.Param(value=ref["x"])
-    y = m.Var()
-    m.cspline(x, y, ref["xm"], ref["ym"])
-    gekko_rust.set_cspline(m, "natural")
-    assert gekko_rust.inspect(m)["cspline"] == "natural"
-    m.options.SOLVER_EXTENSION = "RUST"
-    m.solve(disp=False)
-    assert m.options.APPSTATUS == 1
-    order = np.argsort(ref["xm"])
-    natural = interpolate.CubicSpline(
-        np.asarray(ref["xm"])[order], np.asarray(ref["ym"])[order], bc_type="natural"
-    )(ref["x"])
+    natural = interpolate.CubicSpline(xm, ym, bc_type="natural")(xs)
     assert list(y.value) == pytest.approx(list(natural), abs=1e-9)
-    # Back to the default; the key is then left out of the capture.
-    gekko_rust.set_cspline(m, "apmonitor")
-    assert "cspline" not in gekko_rust.inspect(m)
-    with pytest.raises(ValueError, match="set_cspline"):
-        gekko_rust.set_cspline(m, "clamped")
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_cspline_corpus_example_reaches_the_ipopt_reference(no_apmonitor, ext):
-    # examples/test_cspline.py as the reference harness ran it (numpy seed 0, random data):
-    # APMonitor's IPOPT 3.14 reached y = -17.489850342 at x = 17.565964681
-    # (tests/fixtures/reference/local/examples_test_cspline_py.json). With the natural spline
-    # the Rust solve stopped at the natural spline's minimum, -17.4465.
+def test_cspline_corpus_example_reaches_natural_minimum(isolated_solve, ext):
+    # examples/test_cspline.py (numpy seed 0, random data) with natural cubic spline.
     rng = np.random.RandomState(0)
     xd = rng.rand(50) * 10 + 10
     yd = 3 * np.sin(xd) - (xd - 3)
@@ -125,14 +75,14 @@ def test_cspline_corpus_example_reaches_the_ipopt_reference(no_apmonitor, ext):
     m.options.SOLVER_EXTENSION = "RUST"
     m.solve(disp=False)
     assert m.options.APPSTATUS == 1
-    # As good or better: the adaptive barrier update stops 6.6e-8 below APMonitor's value.
-    assert y.value[0] <= -17.489850342 + 1e-8
-    assert y.value[0] == pytest.approx(-17.489850342, abs=1e-6)
-    assert x.value[0] == pytest.approx(17.565964681, abs=1e-6)
-    no_apmonitor.assert_clean(m)
+    order = np.argsort(xd)
+    cs = interpolate.CubicSpline(xd[order], yd[order], bc_type="natural")
+    assert y.value[0] == pytest.approx(float(cs(x.value[0])), abs=1e-6)
+    assert abs(float(cs(x.value[0], 1))) < 1e-4
+    isolated_solve.assert_clean(m)
 
 
-def test_cspline_minimum_of_a_spline(no_apmonitor, ext):
+def test_cspline_minimum_of_a_spline(isolated_solve, ext):
     # test_cspline.py with fixed data: minimize y = S(x) over the data range (bound_x=True).
     # At the optimum S'(x) = 0 and y = S(x) (SciPy's spline as the independent reference).
     xd = np.linspace(10, 20, 40)
@@ -152,10 +102,10 @@ def test_cspline_minimum_of_a_spline(no_apmonitor, ext):
     # The global minimum on [10, 20] (a dense scan of the same spline).
     grid = np.linspace(10, 20, 200001)
     assert y.value[0] <= float(s(grid).min()) + 1e-8
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_cspline_linear_data_is_exact_outside(no_apmonitor, ext):
+def test_cspline_linear_data_is_exact_outside(isolated_solve, ext):
     # Closed form: the natural spline of linear data is that line everywhere.
     m = GEKKO(remote=False)
     m.options.IMODE = 2
@@ -165,13 +115,12 @@ def test_cspline_linear_data_is_exact_outside(no_apmonitor, ext):
     m.options.SOLVER_EXTENSION = "RUST"
     m.solve(disp=False)
     assert list(y.value) == pytest.approx([2 * v + 1 for v in x.value], abs=1e-10)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_bspline_knots_imode2_matches_apmonitor_and_fitpack(no_apmonitor, ext):
-    # test_bspline.py's first spline (z = x y on [-1, 1]^2) at 20 points inside and 6 outside;
+def test_bspline_knots_imode2_matches_fitpack(isolated_solve, ext):
+    # test_bspline.py's first spline (z = x y on [-1, 1]^2) at points inside and outside;
     # A-30: FITPACK coefficients, arguments clamped to the knot span.
-    ref = _probe("bspline_probe.json")
     tx = [-1, -1, -1, -1, 1, 1, 1, 1]
     c = [
         1.0,
@@ -191,25 +140,24 @@ def test_bspline_knots_imode2_matches_apmonitor_and_fitpack(no_apmonitor, ext):
         0.33333333,
         1.0,
     ]
+    xs = list(np.linspace(-1.5, 1.5, 25))
+    ys = list(np.linspace(-1.2, 1.4, 25))
     m = GEKKO(remote=False)
     m.options.IMODE = 2
-    x = m.Param(ref["x"])
-    y = m.Param(ref["y"])
+    x = m.Param(xs)
+    y = m.Param(ys)
     z = m.Var()
     m.bspline(x, y, z, tx, tx, c, data=False)
     m.options.SOLVER_EXTENSION = "RUST"
     m.solve(disp=False)
-    fitpack = [
-        float(interpolate.bisplev(a, b, (tx, tx, c, 3, 3))) for a, b in zip(ref["x"], ref["y"])
-    ]
+    fitpack = [float(interpolate.bisplev(a, b, (tx, tx, c, 3, 3))) for a, b in zip(xs, ys)]
     assert list(z.value) == pytest.approx(fitpack, abs=1e-9)
-    assert list(z.value) == pytest.approx(ref["z"], abs=1e-9)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_bspline_knots_minimum_is_a_corner(no_apmonitor, ext):
+def test_bspline_knots_minimum_is_a_corner(isolated_solve, ext):
     # test_bspline.py's first model: minimize z over [-10, 10]^2. The surface is x y on
-    # [-1, 1]^2 and constant outside, so the minimum is -1 (APMonitor: -1.0000000367).
+    # [-1, 1]^2 and constant outside, so the minimum is -1.
     tx = [-1, -1, -1, -1, 1, 1, 1, 1]
     ctrl = [-1.0, -1 / 3, 1 / 3, 1.0]
     c = [a * b for a in ctrl for b in ctrl]
@@ -224,10 +172,10 @@ def test_bspline_knots_minimum_is_a_corner(no_apmonitor, ext):
     assert m.options.APPSTATUS == 1
     assert z.value[0] == pytest.approx(-1.0, abs=1e-6)
     assert m.options.OBJFCNVAL == pytest.approx(-1.0, abs=1e-6)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_bspline_data_too_few_points_is_rejected_before_solving(no_apmonitor, ext):
+def test_bspline_data_too_few_points_is_rejected_before_solving(isolated_solve, ext):
     # A cubic needs at least 4 data points per direction (A-40).
     m = GEKKO(remote=False)
     g = np.linspace(-1, 1, 3)
@@ -241,7 +189,7 @@ def test_bspline_data_too_few_points_is_rejected_before_solving(no_apmonitor, ex
         m.solve(disp=False)
     d = ei.value.diagnostics
     assert any("more than 3 data points" in x["message"] for x in d)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
 PWL_X = [1, 2, 3, 3.5, 4, 5]
@@ -257,28 +205,25 @@ def _pwl_line(x):
     return np.where(x < xp[0], lo, np.where(x > xp[-1], hi, np.interp(x, xp, yp)))
 
 
-def test_pwl_imode2_matches_apmonitor_values(no_apmonitor, ext):
-    # tools/reference/probes/pwl_probe.py: 25 points in [0, 6], inside and outside the data.
-    # The y values match APMonitor's; the objective does not (A-32: APMonitor adds the sum of
-    # |x - x_i| over the interior break points, 165 here; the Rust pwl adds no terms).
-    ref = _probe("pwl_probe.json")["results"]["imode2_s1"]
+def test_pwl_imode2_matches_piecewise_linear_values(isolated_solve, ext):
+    # 25 points in [0, 6], inside and outside the data (A-32).
+    xs = list(np.linspace(0.0, 6.0, 25))
     m = GEKKO(remote=False)
     m.options.IMODE = 2
-    x = m.Param(value=ref["x"])
+    x = m.Param(value=xs)
     y = m.Var()
     m.pwl(x, y, PWL_X, PWL_Y)
     m.options.SOLVER_EXTENSION = "RUST"
     m.solve(disp=False)
     assert m.options.APPSTATUS == 1
-    assert list(y.value) == pytest.approx(ref["y"], abs=1e-9)
-    assert list(y.value) == pytest.approx(list(_pwl_line(ref["x"])), abs=1e-9)
+    assert list(y.value) == pytest.approx(list(_pwl_line(xs)), abs=1e-9)
     assert m.options.OBJFCNVAL == pytest.approx(0.0, abs=1e-12)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
 @pytest.mark.parametrize("x0", [4.5, 1.5, 0.0, 2.0, 7.0])
-def test_pwl_fixed_input(no_apmonitor, ext, x0):
-    # Values at fixed x (APMonitor: 2.9, 0.5, 2.0 at 4.5, 1.5, 0), a break point and beyond the
+def test_pwl_fixed_input(isolated_solve, ext, x0):
+    # Values at fixed x (GEKKO: 2.9, 0.5, 2.0 at 4.5, 1.5, 0), a break point and beyond the
     # data on the right.
     m = GEKKO(remote=False)
     x = m.FV(value=x0)
@@ -287,10 +232,10 @@ def test_pwl_fixed_input(no_apmonitor, ext, x0):
     m.options.SOLVER_EXTENSION = "RUST"
     m.solve(disp=False)
     assert y.value[0] == pytest.approx(float(_pwl_line(x0)), abs=1e-9)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_pwl_unsorted_data_and_inverse(no_apmonitor, ext):
+def test_pwl_unsorted_data_and_inverse(isolated_solve, ext):
     # GEKKO sorts the data by x; solving y = L(x) for x on a monotone segment (closed form:
     # L(x) = 2.65 on [3.5, 4] at x = 3.75).
     m = GEKKO(remote=False)
@@ -302,10 +247,10 @@ def test_pwl_unsorted_data_and_inverse(no_apmonitor, ext):
     m.solve(disp=False)
     assert m.options.APPSTATUS == 1
     assert x.value[0] == pytest.approx(3.75, abs=1e-7)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_pwl_duplicate_x_is_rejected_before_solving(no_apmonitor, ext):
+def test_pwl_duplicate_x_is_rejected_before_solving(isolated_solve, ext):
     m = GEKKO(remote=False)
     x = m.FV(value=1.0)
     y = m.Var()
@@ -314,7 +259,7 @@ def test_pwl_duplicate_x_is_rejected_before_solving(no_apmonitor, ext):
     with pytest.raises(gekko_rust.ModelError) as ei:
         m.solve(disp=False)
     assert any("strictly increasing" in d["message"] for d in ei.value.diagnostics)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
 @pytest.mark.parametrize("x0", [1.2, 4.9])
@@ -328,7 +273,7 @@ def test_pwl_duplicate_x_is_rejected_before_solving(no_apmonitor, ext):
         (2.9, 2.4),
     ],
 )
-def test_pwl_path_across_break_points_converges(no_apmonitor, ext, x0, target, x_opt):
+def test_pwl_path_across_break_points_converges(isolated_solve, ext, x0, target, x_opt):
     # Review R-22: the exact interpolant has kinks; an iterate path that crosses several of
     # them must still converge to the smooth optimum inside a segment.
     m = GEKKO(remote=False)
@@ -343,7 +288,7 @@ def test_pwl_path_across_break_points_converges(no_apmonitor, ext, x0, target, x
     assert y.value[0] == pytest.approx(float(_pwl_line(x_opt)), abs=1e-6)
     # Monotone μ: at most 20; adaptive μ (review N-14): 28 from x0 = 1.2.
     assert m._rust_result.iterations <= 30
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
 def _pwl_model(x0, lb, ub, objective, xd=PWL_X, yd=PWL_Y):
@@ -358,9 +303,9 @@ def _pwl_model(x0, lb, ub, objective, xd=PWL_X, yd=PWL_Y):
 
 @pytest.mark.parametrize("weight", [1.0, 1e4])
 @pytest.mark.parametrize("x0", [0.5, 2.5, 4.5])
-def test_pwl_optimum_at_a_break_point(no_apmonitor, ext, weight, x0):
+def test_pwl_optimum_at_a_break_point(isolated_solve, ext, weight, x0):
     # A-32: with a free input pwl uses the segment form, so a kink is a bound of a segment
-    # variable. Minimizing y on [0, 6]: the minimum is the break point (2, 0) (APMonitor reports
+    # variable. Minimizing y on [0, 6]: the minimum is the break point (2, 0) (GEKKO reports
     # x = 3, y = 0, which is not on the function). The objective weight checks that the penalty
     # weight adapts to the objective's size.
     m, x, y = _pwl_model(x0, 0, 6, lambda m, x, y: m.Minimize(weight * y))
@@ -368,7 +313,7 @@ def test_pwl_optimum_at_a_break_point(no_apmonitor, ext, weight, x0):
     assert m.options.APPSTATUS == 1
     assert x.value[0] == pytest.approx(2.0, abs=1e-6)
     assert y.value[0] == pytest.approx(0.0, abs=1e-6)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
 @pytest.mark.parametrize(
@@ -380,7 +325,7 @@ def test_pwl_optimum_at_a_break_point(no_apmonitor, ext, weight, x0):
         (1.2, 0, 2.5, "max", 0.0),
     ],
 )
-def test_pwl_optimum_at_a_bound(no_apmonitor, ext, x0, lb, ub, sense, x_opt):
+def test_pwl_optimum_at_a_bound(isolated_solve, ext, x0, lb, ub, sense, x_opt):
     def obj(m, x, y):
         (m.Maximize if sense == "max" else m.Minimize)(y)
 
@@ -388,10 +333,10 @@ def test_pwl_optimum_at_a_bound(no_apmonitor, ext, x0, lb, ub, sense, x_opt):
     m.solve(disp=False)
     assert x.value[0] == pytest.approx(x_opt, abs=1e-6)
     assert y.value[0] == pytest.approx(float(_pwl_line(x_opt)), abs=1e-6)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_pwl_smooth_term_and_kinks(no_apmonitor, ext):
+def test_pwl_smooth_term_and_kinks(isolated_solve, ext):
     # (x - 3.2)^2 + L(x): on [2, 3] (slope 2) the stationary point is x = 2.2, f = 1.44 - ...
     # closed form f(2.2) = 1 + 0.4 = 1.4; the kink x = 2 gives 1.44 + 0 = 1.44, x = 3 gives
     # 0.04 + 2 = 2.04. Starting left of all break points.
@@ -399,10 +344,10 @@ def test_pwl_smooth_term_and_kinks(no_apmonitor, ext):
     m.solve(disp=False)
     assert x.value[0] == pytest.approx(2.2, abs=1e-6)
     assert m.options.OBJFCNVAL == pytest.approx(1.4, abs=1e-6)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_pwl_nonconvex_minimum_is_a_data_point(no_apmonitor, ext):
+def test_pwl_nonconvex_minimum_is_a_data_point(isolated_solve, ext):
     # 21 samples of 3 sin(x) on [0, 10]; the minimum of a piecewise-linear function is at a
     # data point (here x = 4.5, the sample nearest 3 pi / 2), reached from x = 5.
     xd = np.linspace(0, 10, 21)
@@ -412,10 +357,10 @@ def test_pwl_nonconvex_minimum_is_a_data_point(no_apmonitor, ext):
     assert x.value[0] == pytest.approx(4.5, abs=1e-5)
     assert y.value[0] == pytest.approx(float(yd.min()), abs=1e-5)
     assert y.value[0] == pytest.approx(float(np.interp(x.value[0], xd, yd)), abs=1e-6)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_pwl_decision_in_imode6(no_apmonitor, ext):
+def test_pwl_decision_in_imode6(isolated_solve, ext):
     # An MV through pwl in dynamic optimization: minimizing y = L(u) at every step puts u at
     # the break point 2 on every interval (no move cost).
     m = GEKKO(remote=False)
@@ -431,7 +376,7 @@ def test_pwl_decision_in_imode6(no_apmonitor, ext):
     m.solve(disp=False)
     assert list(u.value[1:]) == pytest.approx([2.0] * 3, abs=1e-6)
     assert list(y.value[1:]) == pytest.approx([0.0] * 3, abs=1e-6)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
 # ---- bspline from data (data=True): Dierckx's smoothing spline on the grid (A-40) -------------
@@ -449,34 +394,9 @@ def _bspline_data(xd, yd, Z, xs, ys, **kw):
     return m, np.array(list(z.value), float)
 
 
-@pytest.mark.parametrize("case", ["smooth", "noisy", "k2k3"])
-def test_bspline_data_matches_apmonitor(no_apmonitor, ext, case):
-    # Default sf: the fit is one polynomial patch, which is what APMonitor returns.
-    ref = _probe("bspline_data_probe.json")
-    c = ref["cases"][case]
-    m, z = _bspline_data(
-        ref["xd"], ref["yd"], c["Z"], ref["xs"], ref["ys"], kx=c["kx"], ky=c["ky"], sf=c["sf"]
-    )
-    assert z == pytest.approx(c["z"], abs=1e-9)
-    no_apmonitor.assert_clean(m)
-
-
-@pytest.mark.parametrize("case", ["interp", "s05"])
-def test_bspline_data_honours_sf_where_apmonitor_does_not(no_apmonitor, ext, case):
-    # APMonitor ignores sf (A-40): the Rust path gives the documented fit, scipy's
-    # RectBivariateSpline(s=sf), and differs from APMonitor's polynomial patch.
-    ref = _probe("bspline_data_probe.json")
-    c = ref["cases"][case]
-    m, z = _bspline_data(ref["xd"], ref["yd"], c["Z"], ref["xs"], ref["ys"], sf=c["sf"])
-    r = interpolate.RectBivariateSpline(ref["xd"], ref["yd"], np.asarray(c["Z"]), s=c["sf"])
-    assert z == pytest.approx(r.ev(ref["xs"], ref["ys"]), abs=1e-9)
-    assert np.abs(z - np.array(c["z"])).max() > 1e-2
-    no_apmonitor.assert_clean(m)
-
-
 @pytest.mark.parametrize("kx, ky", [(1, 1), (2, 3), (3, 3), (5, 4)])
 @pytest.mark.parametrize("sf", [0.0, 0.02, 0.3, None])
-def test_bspline_data_matches_scipy(no_apmonitor, ext, kx, ky, sf):
+def test_bspline_data_matches_scipy(isolated_solve, ext, kx, ky, sf):
     # Uneven x, even y; interpolation (sf = 0), smoothing and the default sf. scipy 1.18's
     # regrid places the same knots here (in some grids with clustered points it chooses others;
     # the fit on equal knots always agrees, docs/numerical/grid-smoothing.md).
@@ -491,10 +411,10 @@ def test_bspline_data_matches_scipy(no_apmonitor, ext, kx, ky, sf):
     s = len(xd) * len(yd) * 0.01 if sf is None else sf
     r = interpolate.RectBivariateSpline(xd, yd, Z, kx=kx, ky=ky, s=s)
     assert z == pytest.approx(r.ev(xs, ys), abs=1e-8)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_bspline_data_optimization_finds_the_minimum(no_apmonitor, ext):
+def test_bspline_data_optimization_finds_the_minimum(isolated_solve, ext):
     # z = (x − 0.3)² + (y + 0.2)² sampled on a grid and interpolated (sf = 0): the minimum of the
     # spline is at the minimum of the data's function.
     xd = np.linspace(-1, 1, 9)
@@ -510,4 +430,4 @@ def test_bspline_data_optimization_finds_the_minimum(no_apmonitor, ext):
     m.solve(disp=False)
     assert (x.value[0], y.value[0]) == pytest.approx((0.3, -0.2), abs=1e-6)
     assert z.value[0] == pytest.approx(0.0, abs=1e-9)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)

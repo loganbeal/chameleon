@@ -15,13 +15,12 @@ import gekko_rust
 | [`inspect(m)`](#inspect) | function | The model as GEKKO-RS reads it, as a plain dictionary |
 | [`compile_model(m)`](#compile_model) | function | Compile to a [`CompiledModel`](#compiledmodel) for evaluation and derivatives |
 | [`solver_options(m)`](#solver_options) | function | The solver settings derived from `m.options` |
-| [`set_cspline(m, kind)`](#set_cspline) | function | Choose which cubic spline `m.cspline` builds |
 | [`RustSolveResult`](#rustsolveresult) | class | Diagnostics of one solve, stored as `m._rust_result` |
 | [`CompiledModel`](#compiledmodel) | class | A compiled model: evaluation, exact derivatives |
 | [Exceptions](#exceptions) | classes | `GekkoRustError` and its subclasses, `SolveError`, `UnsupportedGekkoVersion` |
 | `__version__` | str | Package version |
 
-None of these functions runs APMonitor, contacts a server, or writes model files. The only files
+None of these functions launches external processes, contacts a server, or writes model files. The only files
 GEKKO-RS ever writes are the sensitivity files that `m.options.SENSITIVITY = 1` asks for
 (IMODE 1 and 3), in `m.path`.
 
@@ -34,13 +33,8 @@ gekko_rust.uninstall_extension() -> None
 
 `install_extension()` wraps `GEKKO.solve` and `GEKKO.solver_extension` so that a model with
 `m.options.SOLVER_EXTENSION = "RUST"` (any case) is solved by [`solve`](#solve), with GEKKO's
-`disp` and `debug` arguments passed through. Models without that option go through GEKKO's
-original methods unchanged. Calling it twice has no further effect. `uninstall_extension()`
-restores the original methods.
-
-It is the run-time equivalent of
-[`patches/gekko-1.3.3-rust-extension.patch`](../../patches/gekko-1.3.3-rust-extension.patch)
-([Installation](installation.md#turn-on-the-rust-path)).
+`disp` and `debug` arguments passed through. Calling it twice has no further effect. `uninstall_extension()`
+restores the original methods. ([Installation](installation.md#turn-on-the-rust-path)).
 
 ## `solve`
 
@@ -198,22 +192,6 @@ The solver settings that a solve of `m` would use, derived from `m.options`:
 | `max_time` | `MAX_TIME` (seconds) | `1e20` |
 
 Invalid values raise `ModelError` (for example `RTOL and OTOL must be positive`).
-
-## `set_cspline`
-
-```python
-gekko_rust.set_cspline(m, kind: str) -> None
-```
-
-Chooses the cubic spline that `m.cspline` objects of model `m` build on the Rust path:
-
-- `"apmonitor"` (default): the spline APMonitor 1.0.3 builds, so results match GEKKO's default
-  backend. With unequally spaced data its first derivative jumps at the data points.
-- `"natural"`: the textbook natural cubic spline (continuous first and second derivatives, zero
-  second derivative at both ends), as GEKKO's docstring describes.
-
-The two are identical for equally spaced data. Any other `kind` raises `ValueError`.
-Background: [object-data.md](../numerical/object-data.md).
 
 ## `RustSolveResult`
 

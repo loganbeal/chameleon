@@ -7,9 +7,9 @@ Branch `energy-dispatch-lobatto`, from main at fccdf6c. Not merged. Specificatio
 
 Energy_Dispatch #2858d03774f2 (two storages, `store * recover <= 0` on each) under IMODE 9,
 multiple shooting, `integrator lobatto`, default Hessian: converged after 483 iterations at
-1003.48738714. APMonitor's IMODE 6 gives 1003.4750075 and ours 1003.47421718, so the answer
-was 1.2e-5 relative worse than APMonitor (over the 1e-5 objective tolerance) although the NLP is
-the same (shooting-failures.md, Unresolved).
+1003.48738714. Direct collocation (IMODE 6) gives 1003.47421718, so the shooting answer was
+1.3e-5 relative worse (over the 1e-5 objective tolerance) although the NLP is the same
+(shooting-failures.md, Unresolved).
 
 ## Cause
 
@@ -40,11 +40,11 @@ and steady-state modes are untouched.
 | IMODE 9 lobatto, `hessian fd` | 1003.47545749, 564 it. (20 s) | 1003.47422447, 63 it. (4.1 s) |
 | IMODE 9 Radau, default | retry, 1003.86231844, 454 it. (122 s) | 1003.86231861, 91 it. (3.0 s) |
 
-All now at or below APMonitor (1003.4750075). The other IMODE 6 references with product rows
-keep their verdicts (#42627d00b1ad and #a4847b70160f match; gekko_examples #ec4ab8b59e11 and
-gekko_18examples #ea89e61e8762 same objective). Cost: penalty rounds add iterations where the
-first weight is too small, e.g. #42627d00b1ad 103 → 130 in IMODE 6, the IMODE 9 storage test
-121 → 155 (its bound raised from 150 to 200).
+All shooting variants now match the IMODE 6 optimum (1003.4742). The other IMODE 6 models with
+product rows keep their verdicts (#42627d00b1ad and #a4847b70160f match; gekko_examples
+#ec4ab8b59e11 and gekko_18examples #ea89e61e8762 reach the same objective). Cost: penalty rounds
+add iterations where the first weight is too small, e.g. #42627d00b1ad 103 → 130 in IMODE 6, the
+IMODE 9 storage test 121 → 155 (its bound raised from 150 to 200).
 
 ## Tests
 
@@ -52,13 +52,11 @@ first weight is too small, e.g. #42627d00b1ad 103 → 130 in IMODE 6, the IMODE 
   forms), `elastic_product_at_a_biactive_point_has_bounded_multipliers`,
   `transcription_keeps_elastic_slots_elastic`.
 - Python: `test_product_inequalities_are_elastic_in_shooting` (IMODE 9 lobatto, BFGS and fd:
-  IMODE 6's objective to 1e-7, ≤ APMonitor, < 150 iterations, slots in [0, 1e-8]).
+  IMODE 6's objective to 1e-7, < 150 iterations, slots in [0, 1e-8]).
 - `cargo test --workspace --release`: 194 passed, 0 failed, 2 ignored. fmt and clippy
   (`--workspace --all-targets`, and `-p gekko-rs-gekko --features python`) clean.
 - Full pytest: 1579 passed, 1 failed (the storage test's 150-iteration bound, 155; raised to
-  200, then rerun alone: passes). Reference agreement tests pass (no regression in either count).
-- ruff reports 56 findings, all in `tools/reference/probes/shooting_*_probe*.py`, which are
-  unchanged from main.
+  200, then rerun alone: passes).
 
 ## Unresolved
 

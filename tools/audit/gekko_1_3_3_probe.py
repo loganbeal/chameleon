@@ -3,7 +3,7 @@
 Builds small GEKKO models WITHOUT solving and prints the in-memory model
 representation (entity lists, expression strings, connections, objects),
 then probes the SOLVER_EXTENSION dispatch. Any attempt to spawn a process
-(i.e. run the APMonitor executable) is intercepted and reported.
+is intercepted and reported.
 
 Usage (in an isolated venv):
     pip install gekko==1.3.3 numpy

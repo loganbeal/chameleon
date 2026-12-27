@@ -24,7 +24,7 @@
 //! [`gekko_rs_core::ErrorKind::DomainEvaluationError`]; nothing is clamped or zeroed. The only
 //! convention is `abs'(0) = 0` (assumption A-9).
 //!
-//! This crate must never depend on GEKKO, APMonitor, or Python.
+//! This crate must never depend on GEKKO or Python.
 
 #![allow(clippy::result_large_err)] // ModelError is the cold error path, as in gekko-rs-gekko.
 

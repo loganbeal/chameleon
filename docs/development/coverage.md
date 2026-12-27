@@ -52,7 +52,7 @@ calculations or independent evaluations), not just execution. Defects found on t
   pass): parser `missing operand`/`malformed expression` (fuzzed with 571k inputs); lowering's
   `expand_sums` fallbacks (a name clash is already a duplicate-name error), a spline port
   `unreachable!`, a symbolic CV value already rejected earlier; builder constant folding of
-  non-finite results; `apmonitor_cubic` row swap; the sparse 2x2 partner rule and a discarded
+  non-finite results; the sparse 2x2 partner rule and a discarded
   `NonFinite`; dense LDLᵀ near-tolerance arms; several shooting `None`/empty-interval arms whose
   preconditions only a model without variables could meet; Powell-damping else arms.
 * **Dead code**: none left. `EntityClass::from_gekko`, `lower_dynamic`, `Dae::intermediates_at`

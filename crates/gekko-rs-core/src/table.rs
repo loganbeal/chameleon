@@ -5,21 +5,19 @@
 //! evaluator and the derivative passes ask the table for its value and its first and second
 //! partial derivatives at a point.
 //!
-//! * [`Table::NaturalCubic`] — a cubic interpolating spline with second derivative zero at both
-//!   end points: the natural spline ([`Table::natural_cubic`]) or APMonitor's variant of it
-//!   ([`Table::apmonitor_cubic`], what GEKKO's `m.cspline` gets by default). Outside the data range the first and last cubic pieces are continued
-//!   (contracts A-29). Reference: de Boor, *A Practical Guide to Splines* (2001), ch. IV; the
-//!   tridiagonal system is solved by the Thomas algorithm (Golub & Van Loan, *Matrix
-//!   Computations*, §4.3.6), which is stable here because the matrix is strictly diagonally
-//!   dominant.
+//! * [`Table::NaturalCubic`] — a natural cubic interpolating spline with second derivative zero at
+//!   both end points ([`Table::natural_cubic`], used for GEKKO's `m.cspline`). Outside the data
+//!   range the first and last cubic pieces are continued (contracts A-29). Reference: de Boor,
+//!   *A Practical Guide to Splines* (2001), ch. IV; the tridiagonal system is solved by the Thomas
+//!   algorithm (Golub & Van Loan, *Matrix Computations*, §4.3.6), which is stable here because the
+//!   matrix is strictly diagonally dominant.
 //! * [`Table::BSpline2`] — a tensor-product B-spline given by knots and coefficients, in the
 //!   convention of FITPACK's `bispev` (Dierckx, *Curve and Surface Fitting with Splines*, 1993):
 //!   coefficient `c[i * (ny - ky - 1) + j]` multiplies `B_i,kx(x) B_j,ky(y)`, and arguments are
 //!   clamped to `[t[k], t[n - k - 1]]`, so the surface is constant outside (contracts A-30).
-//!   As in APMonitor, the partial derivatives outside are those at the clamped point, not zero:
-//!   a convention that keeps the search moving toward the bounds the way APMonitor's does. The
-//!   basis functions and their derivatives use the Cox–de Boor recursion as in Piegl & Tiller,
-//!   *The NURBS Book* (1997), algorithm A2.3.
+//!   The partial derivatives outside are those at the clamped point, not zero, keeping the search
+//!   moving toward the bounds. The basis functions and their derivatives use the Cox–de Boor
+//!   recursion as in Piegl & Tiller, *The NURBS Book* (1997), algorithm A2.3.
 
 use crate::diag::{Diagnostic, ErrorKind, ModelError};
 
@@ -39,11 +37,9 @@ impl TableId {
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Table {
-    /// Cubic spline through `(x[i], y[i])`, `x` strictly increasing; `m` holds the second
-    /// derivatives at the data points (`m[0] = m[n-1] = 0`), and each piece is the cubic with
-    /// those end values and end second derivatives. Built by [`Table::natural_cubic`] (the
-    /// natural spline, C²) or [`Table::apmonitor_cubic`] (APMonitor's spline, whose first
-    /// derivative jumps at the points when they are unequally spaced).
+    /// Natural cubic spline through `(x[i], y[i])`, `x` strictly increasing; `m` holds the second
+    /// derivatives at the data points (`m[0] = m[n-1] = 0`), and each piece is the C² cubic with
+    /// those end values and end second derivatives. Built by [`Table::natural_cubic`].
     NaturalCubic {
         /// Abscissae, strictly increasing, at least 2.
         x: Vec<f64>,
@@ -121,84 +117,6 @@ impl Table {
             m[k] = rhs[k - 1] / diag[k - 1];
             for r in (0..k - 1).rev() {
                 m[r + 1] = (rhs[r] - h[r + 1] * m[r + 2]) / diag[r];
-            }
-        }
-        Ok(Table::NaturalCubic { x, y, m })
-    }
-
-    /// The cubic spline APMonitor 1.0.3 builds for GEKKO's `m.cspline` (contracts A-29).
-    ///
-    /// Same representation as [`Self::natural_cubic`] (cubic pieces through the points, second
-    /// derivatives `m` at the points, `m[0] = m[n-1] = 0`), but `m` solves APMonitor's system,
-    /// whose off-diagonal coefficients are taken one interval further out than the natural
-    /// spline's:
-    ///
-    /// ```text
-    /// h[i-2] m[i-1] + 2 (h[i-1] + h[i]) m[i] + h[i+1] m[i+1] = 6 (s[i] - s[i-1]),  i = 1..n-2
-    /// ```
-    ///
-    /// (`h[i-2]` and `h[i+1]` where the natural spline has `h[i-1]` and `h[i]`; the terms that
-    /// would need `h[-1]` or `h[n-1]` multiply `m[0] = 0` or `m[n-1] = 0`). For equally spaced
-    /// points the two systems are the same. Otherwise the spline still interpolates the points
-    /// and has a continuous second derivative, but its first derivative jumps at interior
-    /// points. Found by probing APMonitor (`tools/reference/probes/cspline_nonuniform_probe.py`,
-    /// docs/numerical/object-data.md): this reproduces its values to 5e-10 on two data sets with
-    /// unequal spacing, where the natural spline differs by up to 0.06.
-    ///
-    /// The matrix is tridiagonal but not symmetric and need not be diagonally dominant, so it is
-    /// solved by Gaussian elimination with partial pivoting (as LAPACK `dgtsv`; Golub & Van
-    /// Loan, *Matrix Computations*, §4.3.3). An exactly singular system is an error.
-    pub fn apmonitor_cubic(x: Vec<f64>, y: Vec<f64>) -> Result<Table, ModelError> {
-        check_points(&x, &y, "a cubic spline")?;
-        let n = x.len();
-        let mut m = vec![0.0; n];
-        if n > 2 {
-            let h: Vec<f64> = x.windows(2).map(|w| w[1] - w[0]).collect();
-            let s: Vec<f64> = (0..n - 1).map(|i| (y[i + 1] - y[i]) / h[i]).collect();
-            // Unknowns m[1..=n-2] as u[0..k]; row r is equation i = r + 1.
-            let k = n - 2;
-            let mut sub: Vec<f64> = (0..k)
-                .map(|r| if r >= 1 { h[r - 1] } else { 0.0 })
-                .collect();
-            let mut dia: Vec<f64> = (0..k).map(|r| 2.0 * (h[r] + h[r + 1])).collect();
-            let mut sup: Vec<f64> = (0..k)
-                .map(|r| if r + 1 < k { h[r + 2] } else { 0.0 })
-                .collect();
-            let mut sup2 = vec![0.0; k];
-            let mut rhs: Vec<f64> = (0..k).map(|r| 6.0 * (s[r + 1] - s[r])).collect();
-            for r in 0..k {
-                if r + 1 < k && sub[r + 1].abs() > dia[r].abs() {
-                    // Swap rows r and r + 1 (row r + 1 has entries in columns r, r+1, r+2).
-                    let (a, b, c) = (sub[r + 1], dia[r + 1], sup[r + 1]);
-                    sub[r + 1] = dia[r];
-                    dia[r + 1] = sup[r];
-                    sup[r + 1] = sup2[r];
-                    dia[r] = a;
-                    sup[r] = b;
-                    sup2[r] = c;
-                    rhs.swap(r, r + 1);
-                }
-                if dia[r] == 0.0 {
-                    return Err(invalid(
-                        "the cubic spline system is singular for these data points".into(),
-                    ));
-                }
-                if r + 1 < k {
-                    let w = sub[r + 1] / dia[r];
-                    dia[r + 1] -= w * sup[r];
-                    sup[r + 1] -= w * sup2[r];
-                    rhs[r + 1] -= w * rhs[r];
-                }
-            }
-            for r in (0..k).rev() {
-                let mut v = rhs[r];
-                if r + 1 < k {
-                    v -= sup[r] * m[r + 2];
-                }
-                if r + 2 < k {
-                    v -= sup2[r] * m[r + 3];
-                }
-                m[r + 1] = v / dia[r];
             }
         }
         Ok(Table::NaturalCubic { x, y, m })
@@ -465,8 +383,7 @@ mod tests {
     }
 
     /// Independent reference: `scipy.interpolate.CubicSpline(xm, ym, bc_type="natural")` on the
-    /// `gekko_examples.ipynb` cspline data (scipy 1.18.1), which also equals APMonitor's output for
-    /// that example to 5e-11 (docs/numerical/object-data.md).
+    /// `gekko_examples.ipynb` cspline data (scipy 1.18.1, docs/numerical/object-data.md).
     #[test]
     fn natural_cubic_matches_scipy_inside_and_outside() {
         let t = Table::natural_cubic(
@@ -502,10 +419,9 @@ mod tests {
         assert!(t.eval1(-1.0).2.abs() < 1e-14 && t.eval1(3.0).2.abs() < 1e-13);
     }
 
-    /// APMonitor's pwl values (tools/reference/probes/pwl_probe.py, IMODE 2, x = 0..6 step
-    /// 0.25) are the interpolant continued linearly; checked here at the probe's points.
+    /// Piecewise-linear interpolation with linear continuation outside the data range.
     #[test]
-    fn piecewise_linear_matches_the_apmonitor_probe() {
+    fn piecewise_linear_interpolates_and_continues_linearly() {
         let t = Table::piecewise_linear(
             vec![1.0, 2.0, 3.0, 3.5, 4.0, 5.0],
             vec![1.0, 0.0, 2.0, 2.5, 2.8, 3.0],
@@ -521,7 +437,7 @@ mod tests {
             (6.0, 3.2),
         ] {
             let (v, _, d2) = t.eval1(u);
-            assert!((v - want).abs() < 1e-14, "pwl({u}) = {v}, APMonitor {want}");
+            assert!((v - want).abs() < 1e-14, "pwl({u}) = {v}, expected {want}");
             assert_eq!(d2, 0.0);
         }
         // Slope of the segment to the right at a break point, of the end segments outside.
@@ -529,60 +445,6 @@ mod tests {
         assert_eq!(t.eval1(-3.0).1, -1.0);
         assert!((t.eval1(9.0).1 - 0.2).abs() < 1e-15);
         assert!(Table::piecewise_linear(vec![1.0, 1.0], vec![0.0, 1.0]).is_err());
-    }
-
-    /// Independent reference: APMonitor 1.0.3's own values for m.cspline on unequally spaced
-    /// data (tools/reference/probes/cspline_nonuniform_probe.py "small", frozen in
-    /// tests/fixtures/reference/local/objects/cspline_nonuniform_small_probe.json, printed by
-    /// APMonitor to 11 significant digits), inside and outside the data range.
-    #[test]
-    fn apmonitor_cubic_matches_the_apmonitor_probe() {
-        let x = vec![0.0, 0.5, 2.0, 2.3, 4.0, 7.0];
-        let y = vec![-0.5, 0.3, 0.7, 2.0, 1.0, -1.0];
-        let t = Table::apmonitor_cubic(x.clone(), y.clone()).unwrap();
-        for (u, want) in [
-            (-2.0, 3.761_384_469_5),
-            (0.25, -0.053_366_347_066),
-            (1.0, -0.610_743_511_4),
-            (3.0, 3.859_267_439_3),
-            (5.5, -0.197_469_584_19),
-            (9.0, -2.138_301_645_2),
-        ] {
-            let v = t.eval1(u).0;
-            assert!((v - want).abs() < 1e-9, "S({u}) = {v}, APMonitor {want}");
-        }
-        for (&a, &b) in x.iter().zip(&y) {
-            assert!((t.eval1(a).0 - b).abs() < 1e-14);
-        }
-        // Not the natural spline: at 1.0 SciPy's natural spline is 0.1275, 0.74 away.
-        let natural = Table::natural_cubic(x, y).unwrap();
-        assert!((natural.eval1(1.0).0 - t.eval1(1.0).0).abs() > 0.1);
-        // Continuous second derivative, jumping first derivative at an interior point.
-        let (l, r) = (t.eval1(2.0 - 1e-9), t.eval1(2.0));
-        assert!((l.2 - r.2).abs() < 1e-6);
-        assert!((l.1 - r.1).abs() > 0.1);
-    }
-
-    /// Equally spaced points: APMonitor's system is the natural spline's.
-    #[test]
-    fn apmonitor_cubic_is_natural_for_equal_spacing() {
-        let x: Vec<f64> = (0..9).map(|i| 1.5 + 0.5 * i as f64).collect();
-        let y: Vec<f64> = x
-            .iter()
-            .map(|v: &f64| (v * 1.3).sin() + 0.1 * v * v)
-            .collect();
-        let a = Table::apmonitor_cubic(x.clone(), y.clone()).unwrap();
-        let b = Table::natural_cubic(x, y).unwrap();
-        for u in [0.0, 1.7, 2.6, 3.33, 4.9, 6.0] {
-            assert!((a.eval1(u).0 - b.eval1(u).0).abs() < 1e-12);
-        }
-        assert!(Table::apmonitor_cubic(vec![0.0, 0.0], vec![1.0, 2.0]).is_err());
-        // Two and three points (no and one interior equation).
-        let two = Table::apmonitor_cubic(vec![0.0, 2.0], vec![1.0, 5.0]).unwrap();
-        assert!((two.eval1(1.0).0 - 3.0).abs() < 1e-15);
-        let three = Table::apmonitor_cubic(vec![0.0, 1.0, 3.0], vec![0.0, 1.0, 0.0]).unwrap();
-        let nat3 = Table::natural_cubic(vec![0.0, 1.0, 3.0], vec![0.0, 1.0, 0.0]).unwrap();
-        assert!((three.eval1(2.0).0 - nat3.eval1(2.0).0).abs() < 1e-14);
     }
 
     #[test]
@@ -595,7 +457,7 @@ mod tests {
 
     /// `test_bspline.py`'s knots and coefficients represent z = x y on [-1, 1]²: a bicubic
     /// B-spline with Bézier knots reproduces the bilinear function exactly inside, and is clamped
-    /// outside (APMonitor and FITPACK `bisplev` agree, docs/numerical/object-data.md).
+    /// outside (matching FITPACK `bisplev`, docs/numerical/object-data.md).
     #[test]
     fn bspline_reproduces_xy_and_clamps() {
         let k = vec![-1.0, -1.0, -1.0, -1.0, 1.0, 1.0, 1.0, 1.0];
@@ -702,13 +564,9 @@ mod tests {
     /// derivatives zero), so value 2x, slope 2 and curvature 0 at x = 0.5 (value 1).
     #[test]
     fn two_point_cubic_tables_are_straight_lines() {
-        for t in [
-            Table::natural_cubic(vec![0.0, 1.0], vec![0.0, 2.0]).unwrap(),
-            Table::apmonitor_cubic(vec![0.0, 1.0], vec![0.0, 2.0]).unwrap(),
-        ] {
-            let (v, d1, d2) = t.eval1(0.5);
-            assert!((v - 1.0).abs() < 1e-14 && (d1 - 2.0).abs() < 1e-14 && d2.abs() < 1e-14);
-        }
+        let t = Table::natural_cubic(vec![0.0, 1.0], vec![0.0, 2.0]).unwrap();
+        let (v, d1, d2) = t.eval1(0.5);
+        assert!((v - 1.0).abs() < 1e-14 && (d1 - 2.0).abs() < 1e-14 && d2.abs() < 1e-14);
     }
 
     #[test]

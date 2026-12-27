@@ -13,7 +13,7 @@ published wheels yet, so you build it from source. The build takes a few minutes
 | NumPy | 1.20 or newer | Installed as a dependency. |
 | C compiler / linker | any | Needed by Rust for the final link (MSVC Build Tools on Windows, Xcode Command Line Tools on macOS). |
 
-Nothing else is needed at run time: no APMonitor executable, no network access, no HSL or other
+Nothing else is needed at run time: no external solver executable, no network access, no HSL or other
 third-party solver libraries.
 
 ## Install from source
@@ -27,7 +27,7 @@ pip install .
 ```
 
 `pip install .` downloads [maturin](https://www.maturin.rs) into an isolated build environment,
-compiles the Rust crates in release mode and installs `gekko-rust` together with `gekko==1.3.3`
+compiles the Rust crates in release mode and installs `gekko-rust` together with `gekko`
 and NumPy. To build a wheel you can copy to other machines with the same OS and architecture:
 
 ```bash
@@ -43,9 +43,8 @@ python -c "import gekko_rust; print(gekko_rust.__version__)"
 
 ## Turn on the Rust path
 
-GEKKO 1.3.3 does not know about GEKKO-RS, so `m.solve()` has to be routed to it. There are two
-ways; both affect only models that set `m.options.SOLVER_EXTENSION = "RUST"`. Every other model
-goes through GEKKO's normal code, and a model that asks for Rust never falls back to APMonitor.
+The bundled `gekko` package routes `m.solve()` directly to `gekko_rust.solve()`. If you are using
+an external GEKKO installation, you can also enable the Rust path in two ways:
 
 ### Option 1: `install_extension()` (recommended)
 
@@ -56,24 +55,11 @@ import gekko_rust
 gekko_rust.install_extension()
 ```
 
-It wraps `GEKKO.solve` and `GEKKO.solver_extension` at run time. It is idempotent, and
+It wraps `GEKKO.solve` and `GEKKO.solver_extension` at run time for models with
+`m.options.SOLVER_EXTENSION = "RUST"`. It is idempotent, and
 `gekko_rust.uninstall_extension()` restores GEKKO's original methods.
 
-### Option 2: patch GEKKO
-
-[`patches/gekko-1.3.3-rust-extension.patch`](../../patches/gekko-1.3.3-rust-extension.patch)
-adds a `"RUST"` branch to GEKKO's solver-extension dispatch, so no import is needed in your
-scripts. Apply it to the installed package:
-
-```bash
-cd "$(python -c 'import gekko, os; print(os.path.dirname(os.path.dirname(gekko.__file__)))')"
-patch -p1 < /path/to/gekko-rs/patches/gekko-1.3.3-rust-extension.patch
-```
-
-With the patch, `SOLVER_EXTENSION = "RUST"` without `gekko-rust` installed raises an
-`ImportError` instead of falling back to APMonitor.
-
-### Option 3: call the solver directly
+### Option 2: call the solver directly
 
 You can also skip `m.solve()` and call `gekko_rust.solve(m)`, which has the same effect plus a
 few extra arguments. See the [Python API](python-api.md#solve).
@@ -92,9 +78,8 @@ It then warns instead of raising.
 
 ## Use `remote=False`
 
-Create models with `GEKKO(remote=False)` (GEKKO 1.3.3's default). With `remote=True`, GEKKO's own
-constructor contacts the APMonitor server before GEKKO-RS is involved, and the Rust path rejects
-such a model.
+Create models with `GEKKO(remote=False)` (the default). The Rust solver runs completely in-process
+and rejects models created with `remote=True`.
 
 ## Development install
 

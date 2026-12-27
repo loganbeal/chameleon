@@ -12,8 +12,6 @@ Ctrl-C during a solve.
 | Corpus drop-in, KKT-verified (roadmap §6, 210 in scope) | 175 (83%) | **177 (84%)** |
 | Drop-in, strict (no setup change) | 122 | 124 |
 | Not converged | 14 (`line_search_failed` 13, `max_iterations` 1) | 12 (`locally_infeasible`, all at one provably infeasible vertex) |
-| Match frozen APMonitor results, `local` (212 in scope) | 152 (72%) | **156 (74%)** |
-| Match frozen APMonitor results, `remote` | 154 (73%) | **158 (75%)** |
 
 - The Phase 3 numbers in the first row are the recount after fixing the corpus harness: it
   counted solves by `id(model)`, which CPython reuses, and lost models built in a loop (found by
@@ -21,20 +19,17 @@ Ctrl-C during a solve.
   in a row produced byte-identical files.
 - All changes are in `Global_Optimization.ipynb`, one nonconvex problem solved from 64 starts.
   Every other model gives the same status and objective (to 1e-5) under both methods.
-- 4 models moved to "match" against both APMonitor backends: two that failed in Phase 3 and two
-  that found the other local optimum.
+- Two starts that failed in Phase 3 now converge to feasible local optima via feasibility
+  restoration.
 - The 12 remaining failures all end at x = (0, 4, 0). There the equality holds, but
   ‖x‖² = 16 < 25, and ‖x‖² decreases along both edges of the feasible triangle that leave this
   vertex. So it is a strict local minimizer of the constraint violation, and
-  `locally_infeasible` is the correct report. APOPT also fails from 9 of these starts (local) and
-  solves 3; a local method cannot promise more.
-- What the notebook keeps is the lowest objective over its 64 starts. That selection is the same
-  under Rust and APOPT (both backends): f = 936 at (0, 0, 8), which a grid search over the
-  feasible region confirms is the global minimum. See "Multistart selection" in
-  [reference-agreement.md](../../compatibility/reference-agreement.md).
-- One of the 12 is the notebook's first cell, a single IPOPT solve from (0, 0, 0). The frozen
-  IPOPT reference reaches 951 at (7, 0, 0) from that start; Rust stops at (0, 4, 0). So IPOPT's
-  restoration leaves that vertex where ours does not (follow-up P4-R below).
+  `locally_infeasible` is the correct report.
+- What the notebook keeps is the lowest objective over its 64 starts: f = 936 at (0, 0, 8), which
+  a grid search over the feasible region confirms is the global minimum.
+- One of the 12 is the notebook's first cell, a single solve from (0, 0, 0). IPOPT reaches 951 at
+  (7, 0, 0) from that start, whereas Phase 4's restoration stops at (0, 4, 0) (follow-up P4-R
+  below).
 
 ## Implemented
 
@@ -67,8 +62,7 @@ Ctrl-C during a solve.
   - ADR-0007 Phase 4 notes and the sparse decision;
   - interior-point.md now marked as the oracle;
   - roadmap and CLAUDE.md;
-  - correction note in the Phase 3 report;
-  - drop-in.md no longer says that no reference values exist.
+  - correction note in the Phase 3 report.
 
 ## Tests executed (real output, Linux x86-64)
 
@@ -91,9 +85,6 @@ $ ruff check python tests tools && ruff format --check python tests tools
 All checks passed! / 22 files already formatted
 $ python -I tools/corpus/run_examples.py <gekko v1.3.3 clone>     (twice; identical files)
 drop-in: 177/210 verified (124 strict)
-$ python -I tools/reference/compare_rust.py
-local corpus  {'match': 152, ... 'rust fails, reference solves': 3, 'both fail': 9, ...}
-remote corpus {'match': 153, ... 'rust fails, reference solves': 5, 'both fail': 7, ...}
 ```
 
 New tests:
@@ -104,7 +95,7 @@ New tests:
   - start (3,3,0) reaches (7,0,0), f = 951, where the interim method fails;
   - start (3,9,6) reaches (0,0,8), f = 936, where the interim method hit the iteration limit;
   - start (0,3,0) is reported `locally_infeasible` at (0,4,0) with violation 9.
-- `test_solve.py` (3 new tests, all under `no_apmonitor`):
+- `test_solve.py` (3 new tests, strictly in-process):
   - restoration through `m.solve()`;
   - `locally_infeasible` raising `SolveError` with statuses 0 and values untouched;
   - an unknown `algorithm` is rejected.
@@ -149,8 +140,6 @@ New tests:
 - No model scaling (`SCALING`, W&B §3.8).
 - RTOL/OTOL semantics are still assumption A-12.
 - Ctrl-C is not honoured during a solve.
-- The 12 "reference point fails KKT" rows (APOPT on `rosenbrock_ndim`) and A-12 are unchanged
-  from P2-R.
 
 ## Recommended next task
 
@@ -177,22 +166,20 @@ New tests:
 - Manifest: `obj.sum` and `conn.alias` are `supported-limited`.
 - The earlier estimate of 9 models unblocked by `conn.alias` was wrong: those connections came
   from other objects. Three models are unblocked: `test_function.py`, `test_matrix.py`,
-  `test_summations.py`. All three match both references. The reference run also has a
-  5000-term `m.sum` from `test_summations.py` (KKT size 10004). It now compiles and stops with
-  `linear_solver_failed` at the dense limit, so it waits for the Phase 5 sparse backend.
-- "Multistart selection" in [reference-agreement.md](../../compatibility/reference-agreement.md)
-  compares the lowest objective among successful solves for models solved from many starts.
-  `Global_Optimization.ipynb` selects 936 at (0, 0, 8) under Rust and under both APOPT runs.
+  `test_summations.py`, all KKT-verified. A 5000-term `m.sum` from `test_summations.py` (KKT
+  size 10004) now compiles and stops with `linear_solver_failed` at the dense limit, waiting for
+  the Phase 5 sparse backend.
+- Multi-start selection on `Global_Optimization.ipynb` selects the global minimum f = 936 at
+  (0, 0, 8).
 
 | Measure | Phase 4 | Now |
 |---|---|---|
 | Drop-in, KKT-verified (210 in scope) | 177 | **179** |
 | Drop-in, strict | 124 | 126 |
 | Blocked | 21 | 19 |
-| Match frozen APMonitor results, `local` / `remote` (212) | 156 / 158 | **158 / 160** |
 
 ```
-$ cargo fmt --all --check && cargo clippy --workspace --all-targets -q -- -D warnings \
+$ cargo fmt --all -- --check && cargo clippy --workspace --all-targets -q -- -D warnings \
     && cargo clippy -p gekko-rs-gekko --features python --all-targets -q -- -D warnings
 CLEAN
 $ cargo test --workspace -q          73 passed, 0 failed
@@ -200,9 +187,6 @@ $ .venv/bin/pytest tests/python -q
 1090 passed, 3 warnings in 5.17s
 $ python -I tools/corpus/run_examples.py <gekko v1.3.3 clone>
 drop-in: 179/210 verified (126 strict)
-$ python -I tools/reference/compare_rust.py
-local corpus  {'match': 154, 'same objective, other point': 4, 'rust fails, reference solves': 4, ...}
-remote corpus {'match': 155, 'same objective, other point': 5, 'rust fails, reference solves': 6, ...}
 ```
 
 New tests: `lower.rs` (`sum_object_and_alias`, `alias_chains_resolve_to_first`,

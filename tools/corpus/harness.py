@@ -2,11 +2,9 @@
 
 Run only through ``tools/corpus/run_examples.py``, which starts it as
 ``python -I harness.py <script> <out.json>`` in a throw-away directory with CPU and memory
-limits. Before the script runs, every route to APMonitor or the outside world is blocked:
+limits. Before the script runs, every route to external processes or the network is blocked:
 
 * sockets (connect, DNS), ``urllib``, subprocesses, ``os.system``/``popen``/``exec*``/``spawn*``;
-* GEKKO's APMonitor entry points (``apm.cmd``, ``get_file``) and its file-writing/result-loading
-  methods raise;
 * ``GEKKO.solve`` is replaced: it records ``gekko_rust.inspect(m)`` and ``gekko_rust.check(m)``
   and returns without solving; ``GEKKO(remote=True)`` (the default) is constructed with
   ``remote=False`` and marked so ``check`` still reports ``model.remote_true``;
@@ -154,25 +152,10 @@ def _rust_solve(raw):
 
 def _patch_gekko():
     import gekko  # noqa: F401
-    import gekko.apm  # noqa: F401
     import gekko_rust
 
-    gekko_mod, apm_mod = sys.modules["gekko.gekko"], sys.modules["gekko.apm"]
+    gekko_mod = sys.modules["gekko.gekko"]
     gk = gekko_mod.GEKKO
-    for mod in (gekko_mod, apm_mod):
-        for name in ("cmd", "get_file"):
-            if hasattr(mod, name):
-                setattr(mod, name, _raiser(f"{mod.__name__}.{name}"))
-    for name in (
-        "_build_model",
-        "_write_csv",
-        "_generate_dbs_file",
-        "_write_solver_options",
-        "_write_info",
-        "load_results",
-        "load_JSON",
-    ):
-        setattr(gk, name, _raiser(f"GEKKO.{name}"))
 
     orig_init = gk.__init__
     default_remote = inspect.signature(orig_init).parameters["remote"].default

@@ -5,10 +5,9 @@ This is the only Python module that knows GEKKO's private in-memory layout (see
 
 * reads ``m._constants``, ``m._parameters``, ``m._variables``, ``m._intermediates`` /
   ``m._inter_equations``, ``m._equations``, ``m._objectives``, ``m._connections``,
-  ``m._objects``, ``m._raw``, ``m._compounds``, ``m.time``, ``m.options``, entity options;
+  ``m._objects``, ``m._compounds``, ``m.time``, ``m.options``, entity options;
 * converts them to plain Python data (str, float, list, dict) with no interpretation;
-* never mutates the model and never calls ``_build_model``, ``_write_csv``, ``solve`` or any
-  other part of GEKKO's APMonitor execution path;
+* never mutates the model;
 * reads from ``m._path`` only the data files that GEKKO's own object methods wrote there and
   listed in ``m._extra_files`` (``state_space`` matrices, ADR-0009), by plain file name.
 
@@ -33,31 +32,13 @@ class UnsupportedGekkoVersion(RuntimeError):
 
 
 #: Attribute of a GEKKO model where the Rust path keeps IMODE 5 measurement windows between
-#: solves (APMonitor keeps the same state on its side; A-26).
+#: solves (A-26).
 MEAS_WINDOWS_ATTR = "_gekko_rust_meas"
 #: Attribute where it keeps, for each CV with TR_INIT = 1, where its reference trajectories
 #: start on the next solve (A-28).
 REF_STARTS_ATTR = "_gekko_rust_tr"
 #: Attribute where it keeps each CV's default set point, frozen on the first solve (A-45).
 CV_SET_POINTS_ATTR = "_gekko_rust_sp"
-#: Attribute where :func:`set_cspline` records which cubic spline ``m.cspline`` builds (A-29).
-CSPLINE_ATTR = "_gekko_rust_cspline"
-#: Choices for :func:`set_cspline`.
-CSPLINE_KINDS = ("apmonitor", "natural")
-
-
-def set_cspline(m: Any, kind: str) -> None:
-    """Choose the cubic spline that ``m.cspline`` objects of model ``m`` build on the Rust path.
-
-    ``"apmonitor"`` (the default) is the spline APMonitor 1.0.3 builds, so that results match
-    GEKKO's default backend. With unequally spaced data its first derivative jumps at the data
-    points. ``"natural"`` is the textbook natural cubic spline (continuous first and second
-    derivatives, second derivative zero at both ends), as GEKKO's docstring describes. The two
-    are the same for equally spaced data. See docs/numerical/object-data.md (contracts A-29).
-    """
-    if kind not in CSPLINE_KINDS:
-        raise ValueError(f"set_cspline: kind must be one of {CSPLINE_KINDS}, got {kind!r}")
-    m.__dict__[CSPLINE_ATTR] = kind
 
 
 def check_gekko_version() -> str:
@@ -314,7 +295,6 @@ def extract(m: Any, errors: list[dict] | None = None) -> dict:
         "connections": [str(c) for c in m._connections],
         "objects": [str(o) for o in m._objects],
         "time": None if time is None else [_number(t) for t in list(time)],
-        "raw_apm": [str(r) for r in m._raw],
         "compounds": [str(c) for c in m._compounds],
         "global_options": global_options,
         "solver_options": [str(s) for s in (solver_options or [])],
@@ -322,14 +302,7 @@ def extract(m: Any, errors: list[dict] | None = None) -> dict:
         **_measurement_windows(m),
         **_reference_starts(m),
         **_cv_set_points(m),
-        **_cspline(m),
     }
-
-
-def _cspline(m: Any) -> dict:
-    # Left out unless set_cspline chose the natural spline, so default captures are unchanged.
-    kind = m.__dict__.get(CSPLINE_ATTR)
-    return {"cspline": kind} if kind == "natural" else {}
 
 
 def _measurement_windows(m: Any) -> dict:
@@ -348,9 +321,8 @@ def _reference_starts(m: Any) -> dict:
 
 
 def _cv_set_points(m: Any) -> dict:
-    # APMonitor's default SP/SPHI/SPLO of a CV is the value its model file declares, which GEKKO
-    # writes only for a scalar VALUE (else APMonitor's own default 1), and it keeps the value
-    # from the first solve (A-45). Read-only here; solve() stores it after a successful solve.
+    # Default SP/SPHI/SPLO of a CV is its initial scalar VALUE (or 1 for an array), frozen on
+    # the first solve (A-45). Read-only here; solve() stores it after a successful solve.
     kept = m.__dict__.get(CV_SET_POINTS_ATTR) or {}
     out = {}
     for v in m._variables:

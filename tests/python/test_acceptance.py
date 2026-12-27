@@ -5,7 +5,7 @@ from gekko import GEKKO
 from gekko_rust import compile_model
 
 
-def test_acceptance_model_residual_zero(no_apmonitor):
+def test_acceptance_model_residual_zero(isolated_solve):
     m = GEKKO(remote=False)
     x = m.Var(value=2.0)
     y = m.Var(value=3.0)
@@ -13,10 +13,10 @@ def test_acceptance_model_residual_zero(no_apmonitor):
     compiled = compile_model(m)
     residuals = compiled.evaluate_constraints()
     assert abs(residuals[0]) < 1e-10
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_acceptance_model_other_point(no_apmonitor):
+def test_acceptance_model_other_point(isolated_solve):
     m = GEKKO(remote=False)
     x = m.Var(value=2.0)
     y = m.Var(value=3.0)
@@ -25,4 +25,4 @@ def test_acceptance_model_other_point(no_apmonitor):
     # 1**2 + 1 - 7 = -5 exactly
     residuals = compiled.evaluate_constraints(x=[1.0, 1.0])
     assert abs(residuals[0] - (-5.0)) <= 1e-12 * 5.0
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)

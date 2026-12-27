@@ -31,7 +31,7 @@ different dependencies, or measurably slows incremental builds. Likely first spl
 `gekko-rs-dynamics` and `gekko-rs-runtime` out of `solvers` in Phases 5 to 6.
 
 Hard rules: `pyo3` only in `gekko-rs-gekko` (behind `python`); nothing depends on
-`gekko-rs-gekko`; the four numerical crates never mention GEKKO, APMonitor or Python.
+`gekko-rs-gekko`; the four numerical crates never mention GEKKO or Python.
 
 ## Validation
 CI job: `cargo tree -i pyo3` lists only `gekko-rs-gekko`; `cargo deny` bans `pyo3` elsewhere;

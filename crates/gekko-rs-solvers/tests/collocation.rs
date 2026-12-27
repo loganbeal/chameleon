@@ -257,8 +257,7 @@ fn stiff_cstr_simulation() {
     //   100 Ca' = 100 (1 − Ca) − 100 rA
     //   1000·0.239·100 T' = 100·1000·0.239 (350 − T) + 100·5e4 rA + 5e4 (300 − T)
     // Before the roundoff-stall rule (filter-line-search.md deviation 4) the method stopped with
-    // line_search_failed at complementarity 1.5e-4. Expected values: the frozen IPOPT reference
-    // tests/fixtures/reference/local/imode4/examples_test_cstr_sim_py.json. Tolerance 1e-6 as in
+    // line_search_failed at complementarity 1.5e-4. Tolerance 1e-6 as in
     // GEKKO (RTOL/OTOL): the energy balance has coefficients of 2.4e4, so the residuals cannot go
     // below about 2e-9.
     use gekko_rs_core::expr::Func;

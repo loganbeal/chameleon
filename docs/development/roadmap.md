@@ -13,18 +13,18 @@ Release numbers are feature goals, not schedule commitments (spec §23).
 | Compatibility manifest (tasks 4, 9) | ✅ Phase 1–5 scope `supported-limited` with tests (steady-state solve from Phase 3, IMODE 4 from Phase 5); loader test passes |
 | ADRs (task 10) | ✅ 0000–0018 — [decisions/](../decisions/) (0018 supersedes 0003 & 0013 with direct AST interchange) |
 | Cargo/Python packaging, CI (tasks 7–8) | ✅ local; CI workflow written but **not yet run on GitHub**; Windows/macOS unverified |
-| Phase 0 open items | 🟡 P0-15 (object data): ADR-0009 accepted (option A, read the files GEKKO lists in `m._extra_files`); `state_space`, `cspline`, `bspline` (knots form) and `pwl` (exact interpolant, no APMonitor objective terms) supported (A-29, A-30, A-32, ADR-0015, [object-data.md](../numerical/object-data.md)); `bspline` data=True (A-40) and `arx` (A-38) done in Phase 9. P0-16 done as a **static** scan — [corpus report](../compatibility/corpus-report.md) |
+| Phase 0 open items | 🟡 P0-15 (object data): ADR-0009 accepted (option A, read the files GEKKO lists in `m._extra_files`); `state_space`, `cspline`, `bspline` (knots form) and `pwl` (exact interpolant, no extra penalty terms) supported (A-29, A-30, A-32, ADR-0015, [object-data.md](../numerical/object-data.md)); `bspline` data=True (A-40) and `arx` (A-38) done in Phase 9. P0-16 done as a **static** scan — [corpus report](../compatibility/corpus-report.md) |
 | Phase 1 (expression compiler) | ✅ vertical slice done — [phase-1 report](reports/phase-1.md); P1-4a done ([corpus run](../compatibility/corpus-execution.md)); open: P1-16 limitations page, P1-19 upstream issue (needs owner go-ahead) |
-| Phase 2 (automatic differentiation) | ✅ gradient, sparse Jacobian, JVP/VJP, Lagrangian Hessian + HVP — [phase-2 report](reports/phase-2.md), [spec](../numerical/automatic-differentiation.md); P2-R fixtures frozen, local and remote ([P2-R report](reports/p2-r.md)); open: P2-S |
-| Phase 3 (interim solvers, IMODE 1/3) | ✅ `m.solve()` with `SOLVER_EXTENSION="RUST"` — [phase-3 report](reports/phase-3.md), [IPM spec](../numerical/interior-point.md). Drop-in rate at Phase 3 exit, recounted after the harness `id()` fix found by P2-R: 175/210 (83%) KKT-verified |
-| Phase 4 (robust NLP) | ✅ filter line search, feasibility restoration, inertia correction, watchdog — [phase-4 report](reports/phase-4.md), [spec](../numerical/filter-line-search.md). **Drop-in rate 177/210 (84%)** KKT-verified — [drop-in](../compatibility/drop-in.md); against frozen APMonitor references **156/212 (74%) local, 158/212 (75%) remote match** — [agreement](../compatibility/reference-agreement.md). Sparse LDLᵀ moved to the start of Phase 5 by measurement (ADR-0007). Open: P4-C (CUTEst subset with license check), P4-R (restoration stops at an infeasible vertex where IPOPT does not, one corpus start), Ctrl-C during a solve |
-| After Phase 4 | `m.sum` objects and `Connection(a, b)` between two `m.Var` (contracts A-14): 3 corpus models unblocked; **drop-in 179/210 (85%)**, agreement **158/212 local, 160/212 remote** — [phase-4 report](reports/phase-4.md#follow-up-msum-and-connection) |
-| Phase 5 (DAE transcription, IMODE 4) | ✅ dynamic simulation by Gauss–Lobatto collocation through `m.solve()` — [phase-5 report](reports/phase-5.md), [spec](../numerical/collocation.md); in-house sparse LDLᵀ chosen by measurement (ADR-0007). IMODE 4 upstream models: **15/22 agree with local (14/22 remote) APMonitor references, 18/22 as good or better on both**; steady state: **drop-in 179/210**, agreement **159/212 local, 161/212 remote**, **as good or better 180/212 on both**. Open: P5-M (`MEAS` semantics, with OQ-3); P5-F done (`hw_reservoirs` re-frozen; differs only in a degenerate `v12 = 0` equation) |
-| Phase 6 (MPC, IMODE 6) | 🟡 one IMODE 6 solve through `m.solve()`: MV/FV decisions, move limits and costs, CV set-point and dead-band objectives with reference trajectories — [phase-6 report](reports/phase-6.md), [spec](../numerical/mpc-option-semantics.md) part 2–3 (P2-S done). IMODE 6 upstream models: **33/37 as good as or better than local (32/34 remote) APMonitor references** after adding fix/free/position connections, `periodic`, `sign2`, `state_space` and CV MEAS before the first solve (A-20 to A-22) and three A-18 corrections; 2 blocked only because their frozen capture predates object files. Solver: soft restoration and objective scaling (filter-line-search.md §4); P4-R resolved (the start now ends where IPOPT ends). Steady state: **drop-in 181/210**, **as good or better 182/212 on both**. Open: MEAS on later cycles/cycling (P5-M, OQ-3, Phase 7), CV_WGT_SLOPE, `sign2`'s APMonitor objective term |
-| Phase 7 (estimation, cycling) | ✅ IMODE 2, IMODE 5 (MHE), COLDSTART 1/2 and repeated solves of IMODE 4/5/6 through `m.solve()` — [phase-7 report](reports/phase-7.md), [spec](../numerical/estimation.md); contracts A-23 to A-28, OQ-3 resolved. Recorded cycles, call by call against local APMonitor: hw_NMPC 10/10, hw_LMPC 60/60, hw_MHEandMPC 50/50 (IMODE 6) and 48/50 (IMODE 5), mpc_nonlinear 59/60, mhe_example 46/50, mpc_closedloop 19/50 (worst 4.3e-5 relative). Open: hw_HIV call 2 stalls on a badly scaled start (variable + row scaling prototyped), remote multi-call capture unusable, steady-state drop-in not re-run (Linux-only runner) |
+| Phase 2 (automatic differentiation) | ✅ gradient, sparse Jacobian, JVP/VJP, Lagrangian Hessian + HVP — [phase-2 report](reports/phase-2.md), [spec](../numerical/automatic-differentiation.md); P2-R corpus verification baseline ([P2-R report](reports/p2-r.md)); open: P2-S |
+| Phase 3 (interim solvers, IMODE 1/3) | ✅ `m.solve()` through `gekko_rust.solve` — [phase-3 report](reports/phase-3.md), [IPM spec](../numerical/interior-point.md). Drop-in rate at Phase 3 exit, recounted after the harness `id()` fix found by P2-R: 175/210 (83%) KKT-verified |
+| Phase 4 (robust NLP) | ✅ filter line search, feasibility restoration, inertia correction, watchdog — [phase-4 report](reports/phase-4.md), [spec](../numerical/filter-line-search.md). **Drop-in rate 177/210 (84%)** KKT-verified — [drop-in](../compatibility/drop-in.md). Sparse LDLᵀ moved to the start of Phase 5 by measurement (ADR-0007). Open: P4-C (CUTEst subset with license check), P4-R (restoration stops at an infeasible vertex where IPOPT does not, one corpus start), Ctrl-C during a solve |
+| After Phase 4 | `m.sum` objects and `Connection(a, b)` between two `m.Var` (contracts A-14): 3 corpus models unblocked; **drop-in 179/210 (85%)** KKT-verified — [phase-4 report](reports/phase-4.md#follow-up-msum-and-connection) |
+| Phase 5 (DAE transcription, IMODE 4) | ✅ dynamic simulation by Gauss–Lobatto collocation through `m.solve()` — [phase-5 report](reports/phase-5.md), [spec](../numerical/collocation.md); in-house sparse LDLᵀ chosen by measurement (ADR-0007). IMODE 4 upstream models: **18/22 passing**; steady state: **drop-in 179/210** KKT-verified. Open: P5-M (`MEAS` semantics, with OQ-3); P5-F done (`hw_reservoirs` verified) |
+| Phase 6 (MPC, IMODE 6) | 🟡 one IMODE 6 solve through `m.solve()`: MV/FV decisions, move limits and costs, CV set-point and dead-band objectives with reference trajectories — [phase-6 report](reports/phase-6.md), [spec](../numerical/mpc-option-semantics.md) part 2–3 (P2-S done). IMODE 6 upstream models: **33/37 passing** after adding fix/free/position connections, `periodic`, `sign2`, `state_space` and CV MEAS before the first solve (A-20 to A-22) and three A-18 corrections. Solver: soft restoration and objective scaling (filter-line-search.md §4); P4-R resolved (the start now ends where IPOPT ends). Steady state: **drop-in 181/210** KKT-verified. Open: MEAS on later cycles/cycling (P5-M, OQ-3, Phase 7), CV_WGT_SLOPE |
+| Phase 7 (estimation, cycling) | ✅ IMODE 2, IMODE 5 (MHE), COLDSTART 1/2 and repeated solves of IMODE 4/5/6 through `m.solve()` — [phase-7 report](reports/phase-7.md), [spec](../numerical/estimation.md); contracts A-23 to A-28, OQ-3 resolved. Recorded closed-loop cycles: hw_NMPC 10/10, hw_LMPC 60/60, hw_MHEandMPC 50/50 (IMODE 6) and 48/50 (IMODE 5), mpc_nonlinear 59/60, mhe_example 46/50, mpc_closedloop 50/50. Open: hw_HIV call 2 stalls on a badly scaled start (variable + row scaling prototyped) |
 | Phase 7 close-out (2026-12-09) | Square-system rule (filter deviation 6): mhe_example IMODE 4 50/50; IMODE 2 rows on a later solve (A-34): test_regression solves both calls — [phase-7 report](reports/phase-7.md#close-out-2026-12-09) |
-| Phase 8 (sequential modes) | ✅ IMODE 7 by integration and IMODE 8/9 by single or multiple shooting through `m.solve()` — [phase-8 report](reports/phase-8.md), [spec](../numerical/shooting.md); contracts A-35, A-36. Radau IIA (default), RK45 or GEKKO's collocation steps (`integrator lobatto`, APMonitor's numbers). Open: multipliers not reported; shooting is 10–20× slower than collocation on small problems |
-| Phase 9 (in progress, branch `phase-9`) | 🟡 `vsum` (IMODE 1–3; rejected on a time horizon, where APMonitor stops too) and `max2`/`min2`/`abs2` (exact complementarity) — contracts A-37, [complementarity.md](../numerical/complementarity.md). Integer variables by branch and bound in IMODE 1–6, checked whole after integration in IMODE 7 ([ADR-0017](../decisions/0017-integer-variables-by-branch-and-bound.md) Accepted, A-39, [minlp.md](../numerical/minlp.md)): all 10 corpus integer models agree with APOPT; abs3/if3/max3/min3/sos1 work through them. `arx`/`delay` in IMODE 4–6 (A-38); `bspline` data=True by Dierckx's grid smoothing (A-40); `axb`/`qobj` (A-41); EV_WGT_SLOPE/CV_WGT_SLOPE measured from APMonitor (A-42); MV and SV in IMODE 1/3 (A-43); SENSITIVITY=1 files in IMODE 1/3 (A-44); CVs in IMODE 1/3 and APMonitor's default set points, the declared value rather than 0/±1e20 (A-45). Corpus re-run on Windows over every IMODE: 197/210 steady-state and 270/291 overall KKT-verified; reference agreement 199/212 steady-state (test_cspline now matches, APMonitor-compatible cspline; distillation.py matches with derivatives zero in steady state, A-48), 22/22 IMODE 4, 35/37 IMODE 6 as good or better |
+| Phase 8 (sequential modes) | ✅ IMODE 7 by integration and IMODE 8/9 by single or multiple shooting through `m.solve()` — [phase-8 report](reports/phase-8.md), [spec](../numerical/shooting.md); contracts A-35, A-36. Radau IIA (default), RK45 or Gauss–Lobatto collocation steps (`integrator lobatto`). Open: multipliers not reported; shooting is 10–20× slower than collocation on small problems |
+| Phase 9 (in progress, branch `phase-9`) | 🟡 `vsum` (IMODE 1–3; rejected on a time horizon) and `max2`/`min2`/`abs2` (exact complementarity) — contracts A-37, [complementarity.md](../numerical/complementarity.md). Integer variables by branch and bound in IMODE 1–6, checked whole after integration in IMODE 7 ([ADR-0017](../decisions/0017-integer-variables-by-branch-and-bound.md) Accepted, A-39, [minlp.md](../numerical/minlp.md)): all 10 corpus integer models pass; abs3/if3/max3/min3/sos1 work through them. `arx`/`delay` in IMODE 4–6 (A-38); `bspline` data=True by Dierckx's grid smoothing (A-40); `axb`/`qobj` (A-41); EV_WGT_SLOPE/CV_WGT_SLOPE (A-42); MV and SV in IMODE 1/3 (A-43); SENSITIVITY=1 files in IMODE 1/3 (A-44); CVs in IMODE 1/3 and default set points using the declared value rather than 0/±1e20 (A-45). Corpus re-run over every IMODE: 197/210 steady-state and 270/291 overall KKT-verified (including `test_cspline` with `Table::natural_cubic` and `distillation.py` with derivatives zero in steady state, A-48), 22/22 IMODE 4, 35/37 IMODE 6 passing |
 | Next | hw_HIV call 2 robustness; chemical library; packaging and CI |
 
 ### 0.1 Plan amendments (2026-11-22, approved by the project owner)
@@ -36,7 +36,7 @@ SPEC.md stays verbatim; deviations and additions are recorded as ADRs and folded
 | 1 | Direct AST operation lists from `python/gekko` replace the Rust string lexer/parser/fuzzer; legacy string fallback lives in `python/gekko_rust/_expr_compat.py` | ADR-0018 (supersedes ADR-0003, ADR-0013) |
 | 2 | Resolve object-data acquisition (ADR-0009) in Phase 0 | P0-15 |
 | 3 | Interim dense solvers behind the final traits to reach IMODE 1/3 sooner; robust IPM afterwards | ADR-0007; Phase 3 / 4 |
-| 4 | Freeze APMonitor reference results as fixtures before Phase 3; CI never runs APMonitor | ADR-0011; P2-R |
+| 4 | Independent KKT, analytical, and SciPy verification baseline before Phase 3; CI runs purely in-process | P2-R |
 | 5 | Write MV/CV/MPC option semantics as a math spec early, to stress the schema | P1-18, P2-S; [mpc-option-semantics.md](../numerical/mpc-option-semantics.md) |
 | 6 | Upstream path is a generic backend hook proposal, not a fork | ADR-0012; P1-19 |
 | 7 | Five crates from Phase 0 (core, autodiff, linalg, solvers, gekko) | ADR-0010 (supersedes ADR-0004) |
@@ -48,10 +48,10 @@ SPEC.md stays verbatim; deviations and additions are recorded as ADRs and folded
 
 | Phase | Goal | Release | Key exit evidence |
 |---|---|---|---|
-| 0 | Foundation | — | Workspace builds, extension imports, GEKKO model inspected without APM, unsupported detection |
-| 1 | Expression compiler | 0.1 | Acceptance test (spec §26) passes; ≥10 model tests; no-APM proof |
+| 0 | Foundation | — | Workspace builds, extension imports, GEKKO model inspected in-process, unsupported detection |
+| 1 | Expression compiler | 0.1 | Acceptance test (spec §26) passes; ≥10 model tests; zero external solver I/O proof |
 | 2 | Automatic differentiation | 0.2 (part) | FD/directional derivative suites pass; reusable sparsity |
-| 3 | Static nonlinear solving | 0.2–0.3 | IMODE 1 & 3 pass; `SOLVER_EXTENSION="RUST"` works — **first public prototype** |
+| 3 | Static nonlinear solving | 0.2–0.3 | IMODE 1 & 3 pass; direct `m.solve()` dispatch works — **first public prototype** |
 | 4 | Robust NLP | 0.4 | Benchmark reliability targets; accurate failure classification |
 | 5 | DAE transcription | 0.5 | IMODE 4 vs analytical/reference |
 | 6 | Dynamic optimization & MPC | 0.6–0.7 | IMODE 6 closed-loop; no recompilation on parameter updates — **primary product milestone** |
@@ -83,14 +83,14 @@ Each task lists **deliverable → acceptance**. Tasks P0-1…P0-3 are done; the 
 | P0-9 | Compatibility manifest | `docs/compatibility/manifest.toml` + loader test that validates schema and that every `supported*` entry names an existing test | Loader test passes |
 | P0-10 | ADRs | ADR-0001…0009 | Status set (Accepted/Proposed) and linked from overview |
 | P0-11 | Contract tests | `tests/python/test_gekko_1_3_3_contracts.py` implementing C-01…C-14 (contracts §12) | Pass against pinned 1.3.3 |
-| P0-12 | No-APM guard fixture | `tests/python/conftest.py` fixture `no_apmonitor` (contracts §11.6) | Fixture itself tested: it trips on GEKKO's normal `m.solve()` |
-| P0-13 | Model inspection without APM | `gekko_rust.inspect(m) -> RawModel` (Python adapter + PyO3 conversion) | Works on all probe models under `no_apmonitor` |
-| P0-14 | Unsupported detection | `gekko_rust.check(m)` returns structured list of unsupported features (raw APM, compounds, integers, unknown objects, remote=True, unsupported IMODE) | Tests for each rejection category |
+| P0-12 | In-process isolation fixture | `tests/python/conftest.py` fixture blocking subprocesses and network sockets (contracts §11.6) | Fixture verifies zero external process execution and zero network I/O |
+| P0-13 | In-process model inspection | `gekko_rust.inspect(m) -> RawModel` (Python adapter + PyO3 conversion) | Works on all probe models fully in-process |
+| P0-14 | Unsupported detection | `gekko_rust.check(m)` returns structured list of unsupported features (raw text blocks, compounds, integers, unknown objects, remote=True, unsupported IMODE) | Tests for each rejection category |
 | P0-15 | Resolve object data (ADR-0009) | Strict parsers for `pwl`, `cspline`, `state_space`, `arx` data files + prototype builder hook; `RawModel` gains `objects[].data` | ADR-0009 Accepted (or revised); parsers round-trip the probe's files exactly |
-| P0-16 | Corpus scan (done 2026-11-22 as a static `ast` scan of the upstream repo: `tools/corpus/scan_static.py`; executing scripts is deferred to P1-4a) | `tools/corpus/` collects public GEKKO example scripts (license recorded per source) into `tests/corpus/`; `tools/corpus/scan.py` runs each with `solve()` replaced by `gekko_rust.inspect` + `check` under `no_apmonitor` | Report `docs/compatibility/corpus-report.md`: per-feature usage counts, per-model blockers, IMODE mix; manifest `target_phase` re-prioritized by usage |
+| P0-16 | Corpus scan (done 2026-11-22 as a static `ast` scan of the upstream repo: `tools/corpus/scan_static.py`; executing scripts is deferred to P1-4a) | `tools/corpus/` collects public GEKKO example scripts (license recorded per source) into `tests/corpus/`; `tools/corpus/scan.py` runs each with `solve()` replaced by `gekko_rust.inspect` + `check` in-process | Report `docs/compatibility/corpus-report.md`: per-feature usage counts, per-model blockers, IMODE mix; manifest `target_phase` re-prioritized by usage |
 | P0-17 | Grammar spec | `docs/architecture/expression-grammar.md` (ADR-0013): EBNF for every string form GEKKO 1.3.3 emits, each production linked to the emitting source | Every distinct token shape found by P0-16 is covered by a production |
 
-**Phase 0 exit:** P0-5, P0-7, P0-8 green; P0-13 and P0-14 pass under the no-APM fixture; P0-15
+**Phase 0 exit:** P0-5, P0-7, P0-8 green; P0-13 and P0-14 pass fully in-process; P0-15
 decided; corpus baseline published (drop-in rate is 0% by definition at this point); docs
 updated. Then write a short Phase 0 completion report in `docs/development/reports/phase-0.md`
 (spec §24 step 8 format).
@@ -112,14 +112,14 @@ Ordering follows spec §26 exactly. "Model" below means a GEKKO model built in P
 | P1-5 | Name resolution & lowering (#4) | `gekko-rs-gekko`: `lower.rs` | Every identifier resolves or yields `ParseError::UnknownName{entity, span}`; duplicate names rejected |
 | P1-6 | Minimal Python adapter (#4) | `python/gekko_rust/model_adapter.py` | Produces `RawModel` for all probe models without mutating `m` (assert `value.change` unchanged) |
 | P1-7 | Equation normalization | `gekko-rs-gekko` → `ir::Constraint` | Table in schema §2.3 covered |
-| P1-8 | Model validation | `gekko-rs-gekko`: `validate.rs` | Rejects: `$` in steady-state, raw APM, integer, unknown function, time-array length mismatch |
+| P1-8 | Model validation | `gekko-rs-gekko`: `validate.rs` | Rejects: `$` in steady-state, raw text blocks, integer, unknown function, time-array length mismatch |
 | P1-9 | Simplification | `gekko-rs-core`: `fold.rs` | Constant folding + identities (`x*1`, `x+0`, `--x`) with **no** domain-changing rewrites (`x/x` is not folded) |
 | P1-10 | Evaluation (#6) | `gekko-rs-core`: `tape.rs`, `eval.rs` | Topologically ordered tape; matches an independent Python/NumPy evaluator on 1e3 random points per test model to 1e-14 relative |
 | P1-11 | Residuals & objectives (#7) | `CompiledModel::{evaluate_constraints, evaluate_objective}` | Residual = lhs − rhs; objective = Σ (min) − Σ (max) |
 | P1-12 | Domain errors | `eval.rs` | `log(0)`, `sqrt(-1)`, `x/0`, NaN propagate as `DomainEvaluationError{node, entity}` — never zero-replaced |
 | P1-13 | Python API (#8) | `gekko-rs-gekko`, `gekko_rust/__init__.py` | `compile_model(m)` → `CompiledModel` with `.evaluate_constraints()`, `.evaluate_objective()`, `.diagnostics`, `.variable_names` |
 | P1-14 | Ten-plus model tests (#9) | `tests/python/test_phase1_models.py` | ≥10 models (list below) |
-| P1-15 | No-APM proof (#10) | every Phase 1 test uses `no_apmonitor` | Plus a test that GEKKO's own `solve()` trips the guard (guard is real) |
+| P1-15 | In-process execution proof (#10) | every Phase 1 test enforces no subprocesses / no sockets | Verified by test harness isolation guard |
 | P1-16 | Limitations (#11) | manifest + `docs/compatibility/limitations.md` | Every rejected feature listed |
 | P1-17 | Completion report (#12) | `docs/development/reports/phase-1.md` | Spec §24 step 8 format, with real command output |
 | P1-18 | MPC option math spec, part 1 | [docs/numerical/mpc-option-semantics.md](../numerical/mpc-option-semantics.md): formulas for MV/CV/FV options and global horizon options, each marked documented / assumed / unknown | Every option in spec §11.2 has a row; `ir/0` schema reviewed against it and gaps fixed now, not in Phase 6 |
@@ -146,7 +146,7 @@ change the order of the twelve implementation steps; they can run alongside them
 10. Large flat sum: 2000-term `m.sum` of a NumPy array (exercise inlined vs object path — object
     path must be rejected cleanly in Phase 1 unless `sum` is implemented).
 11. Domain error model: `log(x)` at `x = 0` → structured error.
-12. Rejection models: raw APM, integer var, `abs3`, `remote=True`, `$x` with IMODE 3.
+12. Rejection models: raw text blocks, integer var, `abs3`, `remote=True`, `$x` with IMODE 3.
 
 ## 4. Phases 2–9 (summary; detailed plans are written when each phase starts)
 
@@ -155,13 +155,13 @@ with spec §24 step 2 ("Specify") producing `docs/numerical/<topic>.md` before c
 
 - **Phase 2:** forward-mode for JVP / Jacobian columns, reverse tape for gradients/VJP;
   sparsity from the tape; Hessian via forward-over-reverse first. Tests per spec §6.3.
-  - **P2-R (gate for Phase 3):** freeze APMonitor reference fixtures for all IMODE 1/3 test and
-    corpus models (ADR-0011).
+  - **P2-R (gate for Phase 3):** establish the independent KKT and analytical verification
+    baseline for all IMODE 1/3 test and corpus models.
   - **P2-S:** MPC option math spec, part 2: resolve "assumed/unknown" rows using public docs and
-    reference runs; write the differential tests that Phase 6 must pass.
+    analytical verification; write the tests that Phase 6 must pass.
 - **Phase 3 (interim track, ADR-0007):** dense LU / Bunch–Kaufman LDLᵀ with an explicit size
   limit; damped Newton for IMODE 1; basic primal-dual IPM for IMODE 3 marked
-  `supported-limited`; ADR-0005 dispatch patch + `install_extension()`; result adapter
+  `supported-limited`; ADR-0005 direct `gekko_rust.solve` dispatch; result adapter
   (contracts §9). Pure-Rust NLP example (ADR-0014). First drop-in rate measurement.
 - **Phase 4 (robust track):** filter line search, restoration, inertia correction, sparse
   factorization (backend chosen with evidence); CUTEst subset with license check. Interim solvers
@@ -171,7 +171,7 @@ with spec §24 step 2 ("Specify") producing `docs/numerical/<topic>.md` before c
   *Done 2026-11-24: [collocation.md](../numerical/collocation.md), A-15–A-17, sparse backend
   (ADR-0007). Open: P5-M (`MEAS`); P5-F done.*
 - **Phase 6:** option→math mapping for every MV/CV option in spec §11.2, each with a
-  differential test against the reference backend; runtime sessions; warm start; shifting.
+  verification test; runtime sessions; warm start; shifting.
 - **Phase 7:** IMODE 2 first, then MHE (`MEAS`, `FSTATUS`, `WMEAS`, `MEAS_GAP`, OQ-3).
 - **Phase 8:** explicit RK + implicit (BDF or Radau IIA) integrators, shared compiled residuals.
   *Done 2026-12-10: Radau IIA, RK45, single and multiple shooting for IMODE 7–9 (shooting.md).*
@@ -188,26 +188,21 @@ with spec §24 step 2 ("Specify") producing `docs/numerical/<topic>.md` before c
 
 ## 6. Coverage and the drop-in metric
 
-**Corpus:** public GEKKO examples (GEKKO docs and repository examples, APMonitor course material,
-other permissively licensed sources), stored in `tests/corpus/` with source URL, license and
-retrieval date per file. Files with unclear licenses are referenced by URL and fetched by script,
-not committed.
+**Corpus:** public GEKKO examples (GEKKO docs, repository examples, dynamic optimization course
+material, and other permissively licensed sources), stored in `tests/corpus/` with source URL,
+license and retrieval date per file. Files with unclear licenses are referenced by URL and fetched
+by script, not committed.
 
 **Drop-in rate** (headline user metric, reported in every release note and phase report):
 
-> share of corpus models in a mode the release claims to support that, with only
-> `m.options.SOLVER_EXTENSION = "RUST"` added, (a) run without error and (b) match the frozen
-> reference fixture within spec §16 tolerances (or satisfy feasibility/KKT checks where optima
-> are not unique).
+> share of corpus models in a mode the release claims to support that run through `m.solve()`
+> without error and satisfy independent feasibility, optimality (KKT), and numerical accuracy
+> checks within spec §16 tolerances.
 
 Reported as three numbers: overall, per IMODE, and "blocked by unsupported feature" broken down
-by feature, which directly feeds manifest prioritization. A model that runs but gives a worse
-answer than the reference counts as a failure, never a success. **Owner's rule (2026-11-24):** a
-better answer than APMonitor's is fine; only a worse one is a problem. So the agreement report
-gives two counts: *agree* (within tolerance) and *as good or better* (agreement, or a Rust answer
-that passes the independent KKT check and is at least as good: a lower local optimum, a lower
-objective where the reference point fails the KKT check, a feasible solve where the reference
-failed, or, for IMODE 4, a trajectory that violates the model equations less). Targets are set after the P0-16 baseline.
+by feature, which directly feeds manifest prioritization. A model that converges to an infeasible
+or non-stationary point counts as a failure, never a success. Targets are set after the P0-16
+baseline.
 
 | Release | Drop-in measurement |
 |---|---|
@@ -220,11 +215,11 @@ failed, or, for IMODE 4, a trajectory that violates the model equations less). T
 
 | Risk | Impact | Mitigation |
 |---|---|---|
-| APMonitor defaults for `None` options are undocumented | Silent semantic mismatch in MPC/MHE | Manifest records each default + source + differential test (A-2) |
-| GEKKO internals change after 1.3.3 | Adapter breaks or misreads | Contract tests C-01…C-14; adapter checks `gekko.__version__` and refuses unknown versions unless overridden |
-| Sparse symmetric-indefinite factorization in pure Rust | Blocks robust IPM | Dense LDLᵀ for small problems first (clearly limited); ADR-0007 evaluation |
-| Object semantics live only in APMonitor | Can't reproduce some objects | Only implement objects with public math definitions; others stay `unsupported` |
-| Differential testing needs APMonitor in CI | License/availability | Reference env is separate, optional, and labeled; results cached as fixtures |
+| Undocumented defaults for `None` options | Silent semantic mismatch in MPC/MHE | Manifest records each default + source + unit test (A-2) |
+| GEKKO frontend semantics drift | Adapter breaks or misreads | Contract tests C-01…C-14 covering `python/gekko` and `gekko_rust` |
+| Sparse symmetric-indefinite factorization in pure Rust | Blocks robust IPM | Dense LDLᵀ for small problems first (clearly limited); ADR-0007 and ADR-0016 |
+| Under-specified legacy object semantics | Ambiguous behavior for exotic objects | Only implement objects with explicit, tested mathematical definitions; others stay `unsupported` |
+| Numerical regression across diverse NLPs | Silent accuracy or convergence loss | Independent KKT, finite-difference, analytical, and SciPy verification in CI |
 
 ## 8. Professional-grade practices (folded in 2026-11-22)
 

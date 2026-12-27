@@ -23,7 +23,7 @@ without any additional terms or conditions.
 
 ## Forbidden code
 
-APMonitor and HSL code (source, translated source, or derived data) must never be added to this
+Proprietary or incompatibly licensed solver code (such as HSL source, translated source, or derived data) must never be added to this
 repository, and neither may be installed or run in CI. See the ADRs in `docs/decisions/`.
 
 ## Keeping the project folder small

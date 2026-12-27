@@ -82,7 +82,7 @@ Output:
 y(10) = 1.6695  (exact 1.6694)
 ```
 
-The small difference from the exact solution is the collocation error on this grid; more points or more `NODES` reduce it. GEKKO-RS uses the same collocation scheme as APMonitor, so on the same grid it gives the same values to solver tolerance ([Modes](modes.md)).
+The small difference from the exact solution is the collocation error on this grid; more points or more `NODES` reduce it ([Modes](modes.md)).
 
 ## Model predictive control (IMODE 6)
 
@@ -125,7 +125,7 @@ Output:
 first move u = 81.995, y at the horizon = 39.995
 ```
 
-The MV and CV tuning options (`STATUS`, `DCOST`, `SP`, `TR_INIT`, `TAU`, …) behave as in GEKKO. Their support on the Rust path is listed in [Options](options.md). To run the controller in a loop, update the measurements and call `m.solve()` again: the cycle state that APMonitor keeps between calls is kept by GEKKO-RS too ([Modes](modes.md)).
+The MV and CV tuning options (`STATUS`, `DCOST`, `SP`, `TR_INIT`, `TAU`, …) behave as in GEKKO. Their support on the Rust path is listed in [Options](options.md). To run the controller in a loop, update the measurements and call `m.solve()` again: GEKKO-RS preserves cycle state between calls ([Modes](modes.md)).
 
 ## Parameter estimation (IMODE 2)
 
@@ -202,7 +202,7 @@ search: {'nodes': 5, 'nlp_solves': 7, 'unresolved': 0, 'incumbent': -25.0, 'best
 
 ## Sequential simulation (IMODE 7) and integrators
 
-IMODE 7 integrates the model step by step. The default integrator is adaptive Radau IIA, which gives the ODE solution to its tolerance. `integrator lobatto` reproduces APMonitor's own IMODE 7 numbers instead, which here (NODES = 2, the default) carry the discretization error of a first-order method.
+IMODE 7 integrates the model step by step. The default integrator is adaptive Radau IIA, which gives the ODE solution to its tolerance. `integrator lobatto` uses fixed-step Lobatto collocation (matching simultaneous collocation on the same grid), which here (NODES = 2, the default) carries the discretization error of a first-order method.
 
 ```python
 import numpy as np
@@ -285,4 +285,4 @@ More in [Diagnostics](diagnostics.md).
 - [Modes](modes.md): what each IMODE does on the Rust path.
 - [Options](options.md): which GEKKO options are honoured.
 - [Supported features](supported-features.md): check that your model's features are covered.
-- [Differences from APMonitor](apmonitor-differences.md): when results can differ, and why.
+- [Diagnostics](diagnostics.md): troubleshooting and solver diagnostics.

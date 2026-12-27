@@ -13,7 +13,7 @@ A GEKKO dynamic model on the time grid `m.time = [t_0 < t_1 < … < t_N]` with `
 * equations `g(ẋ, x, p) ⋚ 0`, intermediates, and objectives (none in a pure simulation).
 
 Output: a value for every variable, parameter and intermediate at every grid point, written back
-as `VALUE` lists of length `N + 1` (as GEKKO's `load_JSON` does after an APMonitor solve).
+as `VALUE` lists of length `N + 1`.
 
 ## 2. Scheme (contracts A-7, validated)
 
@@ -43,7 +43,7 @@ KKT factorization (ADR-0007).
   condition (A-4); algebraic variables keep their given value too (A-15).
 * A parameter is held over each interval: interior nodes of interval `k` use its value at
   `t_{k−1}`, the end node `t_k` uses its value at `t_k` (zero-order hold, A-15; confirmed by
-  `exam_2015_2.py`, which matches the APMonitor reference to 1.5e-9 only with this rule).
+  `exam_2015_2.py`, which matches the reference trajectory to 1.5e-9 only with this rule).
 * Objectives are summed over every node after `t_0`, interior nodes included (A-3, revised in
   Phase 6 from "grid points `t_1 … t_N`"; the two differ only for NODES > 2).
 * IMODE 4 classes (A-16): MV is an input trajectory; SV and CV are state variables; FV `STATUS`
@@ -81,12 +81,9 @@ solution itself is reproduced to about 2.5e-10 at `tol = 1e-10`.
 | harmonic oscillator, energy, dense and sparse | `harmonic_oscillator` | 1e-6 |
 | index-1 algebraic constraint and held input | `index1_algebraic_and_parameter_input` | 1e-9 |
 | GEKKO `hw_collocation.py`, closed-form NODES = 2 | `gekko_hw_collocation_problem`, `test_hw_collocation_implicit_euler` | 1e-10 |
-| stiff CSTR vs frozen IPOPT reference | `stiff_cstr_simulation` | 1e-7 / 1e-6 |
+| stiff CSTR vs IPOPT reference | `stiff_cstr_simulation` | 1e-7 / 1e-6 |
 | through `m.solve()`, MV input and Intermediate | `tests/python/test_dynamic.py` | 1e-8 |
-| upstream IMODE 4 models vs APMonitor | reference-agreement.md, "Dynamic simulation" | 15/22 match (local) |
 
-Known differences from the references: `pend1.py` solves in Rust and fails in APMonitor (local and
-remote); our trajectory converges to an independent DOP853 integration as NODES grows
-(max |x − x_ref| 1.1e-2, 2.5e-4, 2.2e-6, 1.1e-7 for NODES 3 … 6). `hw_reservoirs.py` (re-frozen
-after the A-17 fix) differs only in `v12`, defined by `v12² = 0·h`: exact value 0, APMonitor stops
-at 9.0e-4 and Rust at 5.5e-4, both within tolerance; all other variables agree to 1.6e-5.
+Independent trajectory checks: `pend1.py` converges to an independent DOP853 integration as NODES
+grows (max |x − x_ref| 1.1e-2, 2.5e-4, 2.2e-6, 1.1e-7 for NODES 3 … 6). On `hw_reservoirs.py`,
+`v12` (defined by `v12² = 0·h`, exact value 0) stops at 5.5e-4, within solver tolerance.

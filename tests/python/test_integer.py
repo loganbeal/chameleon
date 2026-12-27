@@ -1,8 +1,8 @@
 """Phase 9: integer variables by branch and bound (ADR-0017, contracts A-39).
 
-Every Rust-path test runs under ``no_apmonitor`` (contracts §11.6) and checks ``assert_clean``.
+Every Rust-path test runs under ``isolated_solve`` (contracts §11.6) and checks ``assert_clean``.
 Expected values are found by enumerating the whole numbers; the APOPT answers noted in comments
-come from local APMonitor 1.0.3 (reference environment, 2026-12-11) and agree with them.
+come from local GEKKO (reference environment, 2026-12-11) and agree with them.
 """
 
 import numpy as np
@@ -30,8 +30,8 @@ def _rust(m):
 
 
 @pytest.mark.parametrize("solver", [1, 3])
-def test_imode3_nearest_whole_number(no_apmonitor, ext, solver):
-    # min (k − 1.7)², k ∈ {0..5}: k = 2, objective 0.09 (APOPT the same). With SOLVER = 3 APMonitor
+def test_imode3_nearest_whole_number(isolated_solve, ext, solver):
+    # min (k − 1.7)², k ∈ {0..5}: k = 2, objective 0.09 (APOPT the same). With SOLVER = 3 GEKKO
     # relaxes (k = 1.7); the Rust path never does (SPEC §13.4).
     m = GEKKO(remote=False)
     k = m.Var(0, lb=0, ub=5, integer=True)
@@ -42,10 +42,10 @@ def test_imode3_nearest_whole_number(no_apmonitor, ext, solver):
     assert m.options.OBJFCNVAL == pytest.approx(0.09, abs=1e-8)
     assert m.options.APPSTATUS == 1
     assert _rust(m).minlp["stop"] == "finished"
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_imode3_mixed_integer_quadratic(no_apmonitor, ext):
+def test_imode3_mixed_integer_quadratic(isolated_solve, ext):
     # min (x − 1.6)² + (k − x)², k ∈ {0..4}: per k the best x is (1.6 + k)/2 and the objective
     # (k − 1.6)²/2, so k = 2, x = 1.8, objective 0.08.
     m = GEKKO(remote=False)
@@ -56,10 +56,10 @@ def test_imode3_mixed_integer_quadratic(no_apmonitor, ext):
     assert k.value[0] == 2.0
     assert x.value[0] == pytest.approx(1.8, abs=1e-6)
     assert m.options.OBJFCNVAL == pytest.approx(0.08, abs=1e-8)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_knapsack_matches_enumeration(no_apmonitor, ext):
+def test_knapsack_matches_enumeration(isolated_solve, ext):
     v = [10, 13, 7, 8, 4, 9]
     w = [3, 4, 2, 3, 1, 4]
     cap = 9
@@ -75,20 +75,20 @@ def test_knapsack_matches_enumeration(no_apmonitor, ext):
     _solve(m)
     assert -m.options.OBJFCNVAL == pytest.approx(best, abs=1e-6)
     assert all(zi.value[0] in (0.0, 1.0) for zi in z)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_imode1_integer_fixed_by_an_equation(no_apmonitor, ext):
+def test_imode1_integer_fixed_by_an_equation(isolated_solve, ext):
     m = GEKKO(remote=False)
     k = m.Var(0, lb=0, ub=5, integer=True)
     m.Equation(k == 2)
     m.options.IMODE = 1
     _solve(m)
     assert k.value[0] == 2.0
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_no_integer_solution_fails(no_apmonitor, ext):
+def test_no_integer_solution_fails(isolated_solve, ext):
     # 2 k = 3 has no whole solution: a failure, never the relaxation k = 1.5.
     m = GEKKO(remote=False)
     k = m.Var(0, lb=0, ub=5, integer=True)
@@ -100,10 +100,10 @@ def test_no_integer_solution_fails(no_apmonitor, ext):
     assert "no integer solution" in res.message
     with pytest.raises(gekko_rust.SolveError):
         _solve(m, debug=1)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_imode2_integer_per_row(no_apmonitor, ext):
+def test_imode2_integer_per_row(isolated_solve, ext):
     # Rows x = 0.2, 1.7, 2.6: k = 0, 2, 3, objective 0.04 + 0.09 + 0.16 = 0.29 (APOPT the same).
     m = GEKKO(remote=False)
     x = m.Param(value=[0.2, 1.7, 2.6])
@@ -113,10 +113,10 @@ def test_imode2_integer_per_row(no_apmonitor, ext):
     _solve(m)
     assert list(k.value) == [0.0, 2.0, 3.0]
     assert m.options.OBJFCNVAL == pytest.approx(0.29, abs=1e-8)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_imode4_integer_variable(no_apmonitor, ext):
+def test_imode4_integer_variable(isolated_solve, ext):
     m = GEKKO(remote=False)
     m.time = np.linspace(0, 3, 4)
     k = m.Var(0, lb=0, ub=5, integer=True)
@@ -124,11 +124,11 @@ def test_imode4_integer_variable(no_apmonitor, ext):
     m.options.IMODE = 4
     _solve(m)
     assert list(k.value)[1:] == [2.0, 2.0, 2.0]
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
 @pytest.mark.parametrize("imode", [5, 6])
-def test_integer_mv(no_apmonitor, ext, imode):
+def test_integer_mv(isolated_solve, ext, imode):
     # min Σ (k − 1.7)² over three intervals with an integer MV and no move cost: k = 2 on each,
     # objective 3 × 0.09 = 0.27 (APOPT the same).
     m = GEKKO(remote=False)
@@ -141,10 +141,10 @@ def test_integer_mv(no_apmonitor, ext, imode):
     _solve(m)
     assert list(k.value)[1:] == [2.0, 2.0, 2.0]
     assert m.options.OBJFCNVAL == pytest.approx(0.27, abs=1e-8)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_integer_mv_tracks_a_setpoint(no_apmonitor, ext):
+def test_integer_mv_tracks_a_setpoint(isolated_solve, ext):
     # x' = u with u ∈ {−2..2} whole, x(0) = 0, CV set point 3.5 at t = 1, 2, 3, 4 (squared error):
     # enumeration over the 5⁴ move sequences gives the best integer trajectory.
     import itertools
@@ -166,12 +166,12 @@ def test_integer_mv_tracks_a_setpoint(no_apmonitor, ext):
     _solve(m)
     assert m.options.OBJFCNVAL == pytest.approx(best, abs=1e-6)
     assert all(v == round(v) for v in u.value[1:])
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
 @pytest.mark.parametrize("imode", [8, 9])
-def test_imode8_9_reject_integers(no_apmonitor, ext, imode):
-    # GEKKO 1.3.3 itself stops with APMonitor in IMODE 8/9 with integer variables (A-39).
+def test_imode8_9_reject_integers(isolated_solve, ext, imode):
+    # GEKKO 1.3.3 itself stops with GEKKO in IMODE 8/9 with integer variables (A-39).
     m = GEKKO(remote=False)
     m.time = np.linspace(0, 3, 4)
     k = m.MV(0, lb=0, ub=5, integer=True)
@@ -182,10 +182,10 @@ def test_imode8_9_reject_integers(no_apmonitor, ext, imode):
     with pytest.raises(gekko_rust.ModelError) as ei:
         m.solve(disp=False)
     assert "entity.integer" in [d["feature"] for d in ei.value.diagnostics]
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_imode7_integer_set_by_the_equations(no_apmonitor, ext):
+def test_imode7_integer_set_by_the_equations(isolated_solve, ext):
     # APOPT (2026-12-11): x' = k, k = 2 gives k = 2 and x = 0, 2, 4, 6, 8.
     m = GEKKO(remote=False)
     m.time = np.linspace(0, 4, 5)
@@ -197,11 +197,11 @@ def test_imode7_integer_set_by_the_equations(no_apmonitor, ext):
     _solve(m)
     assert list(k.value)[1:] == [2.0, 2.0, 2.0, 2.0]
     assert list(x.value) == pytest.approx([0, 2, 4, 6, 8], abs=1e-6)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
 @pytest.mark.parametrize("solver", [1, 3])
-def test_imode7_fractional_integer_fails(no_apmonitor, ext, solver):
+def test_imode7_fractional_integer_fails(isolated_solve, ext, solver):
     # APOPT: x' = −x, k = x fails ("Solution Not Found"); IPOPT (SOLVER 3) relaxes k, which the
     # Rust path never does.
     m = GEKKO(remote=False)
@@ -215,13 +215,13 @@ def test_imode7_fractional_integer_fails(no_apmonitor, ext, solver):
     _solve(m, debug=0)
     assert m.options.APPSTATUS == 0
     assert "not a whole number" in _rust(m).message
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
 # ---- APOPT options (A-39) ----------------------------------------------------------------------
 
 
-def test_minlp_as_nlp_relaxes_only_when_asked(no_apmonitor, ext):
+def test_minlp_as_nlp_relaxes_only_when_asked(isolated_solve, ext):
     m = GEKKO(remote=False)
     k = m.Var(0, lb=0, ub=5, integer=True)
     m.Minimize((k - 1.7) ** 2)
@@ -229,10 +229,10 @@ def test_minlp_as_nlp_relaxes_only_when_asked(no_apmonitor, ext):
     _solve(m)
     assert k.value[0] == pytest.approx(1.7, abs=1e-6)
     assert "relaxed by request" in _rust(m).message
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_minlp_options_from_the_corpus_are_read(no_apmonitor, ext):
+def test_minlp_options_from_the_corpus_are_read(isolated_solve, ext):
     # The option block of gekko_examples.ipynb / gekko_18examples.ipynb.
     m = GEKKO(remote=False)
     k = m.Var(0, lb=0, ub=5, integer=True)
@@ -248,11 +248,11 @@ def test_minlp_options_from_the_corpus_are_read(no_apmonitor, ext):
     ]
     _solve(m)
     assert k.value[0] == 2.0
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
 @pytest.mark.parametrize("method", ["1", "2", "3", "4"])
-def test_branch_methods_reach_the_enumerated_optimum(no_apmonitor, ext, method):
+def test_branch_methods_reach_the_enumerated_optimum(isolated_solve, ext, method):
     m = GEKKO(remote=False)
     a = m.Var(0, lb=-5, ub=5, integer=True)
     b = m.Var(0, lb=-5, ub=5, integer=True)
@@ -267,7 +267,7 @@ def test_branch_methods_reach_the_enumerated_optimum(no_apmonitor, ext, method):
         if aa * aa + bb * bb <= 10
     )
     assert (a.value[0], b.value[0]) == (best[1], best[2])
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
 # Review MINLP fuzz seed 249 (2026-12-16): a nonconvex pure-integer model where APOPT finds the
@@ -310,7 +310,7 @@ def _g249(v1, v2, v3, v4, v5):
 
 
 @pytest.mark.parametrize("node_starts, expected", [(2, -34.400779122), (1, -33.741569217)])
-def test_node_starts_reach_the_enumerated_optimum(no_apmonitor, ext, node_starts, expected):
+def test_node_starts_reach_the_enumerated_optimum(isolated_solve, ext, node_starts, expected):
     m = GEKKO(remote=False)
     start = [
         6.6299198051483295,
@@ -348,10 +348,10 @@ def test_node_starts_reach_the_enumerated_optimum(no_apmonitor, ext, node_starts
     assert m.options.OBJFCNVAL == pytest.approx(expected, abs=1e-6)
     if node_starts == 2:
         assert tuple(x.value[0] for x in v) == best[1]
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_unknown_solver_option_is_rejected(no_apmonitor, ext):
+def test_unknown_solver_option_is_rejected(isolated_solve, ext):
     m = GEKKO(remote=False)
     k = m.Var(0, lb=0, ub=5, integer=True)
     m.Minimize((k - 1.7) ** 2)
@@ -360,10 +360,10 @@ def test_unknown_solver_option_is_rejected(no_apmonitor, ext):
     with pytest.raises(gekko_rust.ModelError) as ei:
         m.solve(disp=False)
     assert "model.solver_options" in [d["feature"] for d in ei.value.diagnostics]
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_node_limit_without_a_solution_fails(no_apmonitor, ext):
+def test_node_limit_without_a_solution_fails(isolated_solve, ext):
     m = GEKKO(remote=False)
     k = m.Var(0, lb=0, ub=5, integer=True)
     m.Minimize((k - 1.7) ** 2)
@@ -371,13 +371,13 @@ def test_node_limit_without_a_solution_fails(no_apmonitor, ext):
     _solve(m, debug=0)
     assert m.options.APPSTATUS == 0
     assert _rust(m).minlp["stop"] == "node_limit"
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
 # ---- GEKKO objects built on integer variables ------------------------------------------------
 
 
-def test_max3_min3_per_data_row(no_apmonitor, ext):
+def test_max3_min3_per_data_row(isolated_solve, ext):
     # examples/max_function.py: max(p, 16) by a binary switch, min(p, 15) by MPCC, rows
     # p = 10 … 20.
     m = GEKKO(remote=False)
@@ -391,20 +391,20 @@ def test_max3_min3_per_data_row(no_apmonitor, ext):
     y2v = np.array(y2.value)
     exact = np.minimum(pv, 15)
     assert np.all(np.abs(y2v - exact)[pv != 15] < 1e-6)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
 @pytest.mark.parametrize("x0, expect", [(-2.5, 2.5), (3.0, 3.0)])
-def test_abs3(no_apmonitor, ext, x0, expect):
+def test_abs3(isolated_solve, ext, x0, expect):
     m = GEKKO(remote=False)
     x = m.Param(x0)
     y = m.abs3(x)
     _solve(m)
     assert y.value[0] == pytest.approx(expect, abs=1e-6)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_sos1_picks_one_value(no_apmonitor, ext):
+def test_sos1_picks_one_value(isolated_solve, ext):
     # examples/test_sos1.py shape: y takes one of the listed values; minimizing y picks the
     # smallest.
     m = GEKKO(remote=False)
@@ -412,4 +412,4 @@ def test_sos1_picks_one_value(no_apmonitor, ext):
     m.Minimize(y)
     _solve(m)
     assert y.value[0] == pytest.approx(19.05, abs=1e-6)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)

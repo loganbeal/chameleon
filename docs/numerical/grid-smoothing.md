@@ -44,7 +44,6 @@ rank-deficient fit) raise `InvalidModel` naming the object before solving.
 | A cubic polynomial is one patch with fp = 0 | unit test |
 | fp = s within 0.1 % for s = 0.5, 2, 10 on a tanh surface | unit test |
 | 180 random cases (3 functions, 3 grid shapes with clustered random x, 4 degree pairs, 5 values of s) against scipy 1.18 `RectBivariateSpline` | 155 agree to 1e-8; the other 25 are smoothing cases where scipy places different knots (all 25 with knot sets that differ; whenever the knots are equal the fits agree to 1e-8). scipy's regrid does not keep the knots of earlier rounds in those cases (for one data set its knots for s = 0.3, 0.1, 0.02 are [0.5], [0.25, 0.375], [0.25]), which the published method does |
-| APMonitor probe (`bspline_data_probe.py`): default sf, polynomial-patch cases | 1e-9 (`test_bspline_data_matches_apmonitor`) |
 | Uneven x grid, degrees and s as above, against scipy | 1e-8 (`test_bspline_data_matches_scipy`) |
 
 References: P. Dierckx, SIAM J. Numer. Anal. 19 (1982) 1286–1304; *Curve and Surface Fitting with

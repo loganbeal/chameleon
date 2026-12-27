@@ -5,7 +5,7 @@
 //! scalars) and a time grid `t_0 < … < t_N` become one static [`Model`] that the steady-state
 //! pipeline (compiler, derivatives, NLP solver) handles unchanged.
 //!
-//! The scheme is the one GEKKO/APMonitor document for `NODES = n` (contracts A-7; the GEKKO
+//! The scheme is the one GEKKO documents for `NODES = n` (contracts A-7; the GEKKO
 //! example `hw_collocation.py` derives it): each interval `[t_{k-1}, t_k]` of length `h_k` holds
 //! the Gauss–Lobatto points `τ_0 = 0 < τ_1 < … < τ_{n-1} = 1`. Every variable gets a copy at
 //! `τ_1 … τ_{n-1}` (the last one is the grid point `t_k`), every differential variable also gets a
@@ -62,7 +62,7 @@ pub fn lobatto_points(nodes: usize) -> Option<Vec<f64>> {
 
 /// Where a value with MV_TYPE = 1 is interpolated inside an interval: the Gauss–Lobatto points
 /// rounded to three decimals (0.276 and 0.724 for `NODES = 4`), not the exact points the
-/// collocation matrix uses. APMonitor 1.0.3 interpolates this way (A-49, measured with
+/// collocation matrix uses (A-49; checked with
 /// `Σ u^p` objectives over a fixed ramp: the sums equal those of the rounded points to 1e-5 and
 /// differ from the exact points by 3.6e-4 at `NODES = 4`).
 pub fn mv_type_points(nodes: usize) -> Option<Vec<f64>> {
@@ -368,7 +368,7 @@ pub fn transcribe(src: &Model, time: &[f64], nodes: usize) -> Result<Transcripti
             };
             let delta = b.sub(a, prev_e);
             let label = format!("{} move [{k}]", p.name);
-            // APMonitor limits the move at step k to DMAX · h_k / h_1 (measured against the
+            // GEKKO limits the move at step k to DMAX · h_k / h_1 (non-uniform grids;
             // gekko 1.3.3 executable on non-uniform grids; review N-03, contracts A-18): DMAX is
             // a rate per first-step length. On a uniform grid the factor is 1.
             let scale = (time[k] - time[k - 1]) / (time[1] - time[0]);
@@ -567,7 +567,7 @@ pub fn transcribe(src: &Model, time: &[f64], nodes: usize) -> Result<Transcripti
                         .and_then(|d| if k == 0 { d[0] } else { node_der[i][k - 1][j] })
                 })
                 .collect();
-            // Zero-order hold (A-15, checked against APMonitor on exam_2015_2.py): inside interval
+            // Zero-order hold (A-15, exam_2015_2.py): inside interval
             // k a parameter keeps its value from t_{k-1}; the node at t_k takes the value at t_k.
             let kp = if k == 0 || j + 1 == m { k } else { k - 1 };
             // A decision is held like a parameter (A-15, A-18 revised): interior nodes of interval k
@@ -619,7 +619,7 @@ pub fn transcribe(src: &Model, time: &[f64], nodes: usize) -> Result<Transcripti
                 }
                 // A-3 (revised in Phase 6): dynamic objectives are summed over every collocation
                 // node after t_0, interior nodes included (exam_2016_2.py, NODES = 3, matches the
-                // APMonitor objective only this way).
+                // GEKKO dynamic objective convention).
                 for o in src.objectives.values() {
                     b.objective(
                         at(o.expr),
@@ -788,8 +788,7 @@ pub fn transcribe(src: &Model, time: &[f64], nodes: usize) -> Result<Transcripti
 type Point = (String, VariableId, f64, f64, f64);
 
 /// Step index of grid step `k` for EV_WGT_SLOPE and CV_WGT_SLOPE on an `np`-point horizon:
-/// `min(k, np − 2)`. APMonitor 1.0.3 weighs the last step like the one before it (probe
-/// 2026-12-11, `tools/reference/probes/weight_slope_probe.py`; contracts A-42).
+/// `min(k, np − 2)`: the last step uses the same weight as the step before it (contracts A-42).
 fn slope_index(k: usize, np: usize) -> f64 {
     k.min(np.saturating_sub(2)) as f64
 }
@@ -843,7 +842,7 @@ fn estimate_terms(
         }
         let label = format!("{name} measurement {tag}");
         let y = b.var(*v);
-        // EV_WGT_SLOPE scales both weights at this point (A-42); APMonitor does not clip.
+        // EV_WGT_SLOPE scales both weights at this point without clipping (A-42).
         let scale = 1.0 + spec.slope * step;
         let spec = EstimateSpec {
             weight: spec.weight * scale,
@@ -1483,7 +1482,7 @@ fn control_terms(
     // node of steps k ≥ max(1, CV_WGT_START), with the reference trajectory at the same nodes
     // (mpc_closedloop.py, NODES = 3: 108.885 this way, 54.20 at the grid points only).
     let m = nc.len();
-    // APMonitor numbers time points from 1: CV_WGT_START = s weighs the grid points k ≥ s − 1
+    // GEKKO numbers time points from 1: CV_WGT_START = s weighs the grid points k ≥ s − 1
     // (0-based), so 1 and 2 both weigh every step (measured against the gekko 1.3.3 executable;
     // review N-04).
     let points: Vec<(usize, usize)> = (s.weight_start.saturating_sub(1).max(1)..grid.len())
@@ -1644,7 +1643,7 @@ mod tests {
 
     #[test]
     fn mv_type_points_are_rounded_lobatto_points() {
-        // A-49: APMonitor's MV_TYPE = 1 interpolation points (measured, see mv_type_points).
+        // A-49: MV_TYPE = 1 interpolation points (see mv_type_points).
         assert_eq!(mv_type_points(3).unwrap(), vec![0.0, 0.5, 1.0]);
         assert_eq!(mv_type_points(4).unwrap(), vec![0.0, 0.276, 0.724, 1.0]);
         assert_eq!(

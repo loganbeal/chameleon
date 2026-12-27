@@ -33,7 +33,7 @@ pub struct SolveOptions {
     pub algorithm: Algorithm,
     /// KKT factorization of the filter method (default: dense up to n + m = 50, else sparse).
     pub linear_solver: LinearSolver,
-    /// Barrier parameter update of the filter method (default: adaptive, as APMonitor's IPOPT).
+    /// Barrier parameter update of the filter method (default: adaptive).
     pub mu_strategy: MuStrategy,
     /// Lagrangian Hessian approximation of the filter method (default: exact second derivatives).
     pub hessian_approximation: HessianApproximation,
@@ -45,7 +45,7 @@ pub struct SolveOptions {
 pub enum MuStrategy {
     /// IPOPT's adaptive strategy (Nocedal, Wächter & Waltz 2009) with Mehrotra's probing oracle:
     /// μ from the affine step each iteration, with the objective/constraint filter switching to
-    /// the monotone rule when progress stalls. APMonitor runs IPOPT adaptively (review N-14).
+    /// the monotone rule when progress stalls (review N-14).
     #[default]
     Adaptive,
     /// The same strategy with IPOPT's default oracle, the quality function.

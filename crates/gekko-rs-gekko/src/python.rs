@@ -424,7 +424,6 @@ fn raw_from_py(d: &Bound<'_, PyDict>) -> PyResult<RawModel> {
         } else {
             Some(time.extract()?)
         },
-        raw_apm: str_list(&item(d, "raw_apm")?)?,
         compounds: str_list(&item(d, "compounds")?)?,
         global_options: options(&item(d, "global_options")?)?,
         solver_options: str_list(&item(d, "solver_options")?)?,
@@ -443,21 +442,6 @@ fn raw_from_py(d: &Bound<'_, PyDict>) -> PyResult<RawModel> {
         cv_set_points: match d.get_item("cv_set_points")? {
             Some(f) if !f.is_none() => f.extract()?,
             _ => BTreeMap::new(),
-        },
-        natural_cspline: match d.get_item("cspline")? {
-            Some(f) if !f.is_none() => {
-                let v: String = f.extract()?;
-                match v.as_str() {
-                    "apmonitor" => false,
-                    "natural" => true,
-                    _ => {
-                        return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                            "cspline must be 'apmonitor' or 'natural', got '{v}'"
-                        )))
-                    }
-                }
-            }
-            _ => false,
         },
     })
 }

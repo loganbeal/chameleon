@@ -16,7 +16,7 @@
 //! | [`shooting`], [`shooting_ocp`] | Single and multiple shooting: simulation (IMODE 7), boundary-value problems, estimation and control (IMODE 8, 9) | `docs/numerical/shooting.md`, `shooting-pins.md` |
 //! | [`sequential`] | Interval-by-interval start of a dynamic model (COLDSTART = 2) | `docs/numerical/estimation.md` |
 //!
-//! This crate must never depend on GEKKO, APMonitor, or Python.
+//! This crate must never depend on GEKKO or Python.
 
 #![allow(clippy::result_large_err)] // ModelError is the cold error path.
 

@@ -1,7 +1,6 @@
-"""Solve a GEKKO 1.3.3 model with the Rust backend and write the results back into it.
+"""Solve a GEKKO model with the Rust backend and write the results back into it.
 
-The result write-back mirrors GEKKO's own ``load_results`` + ``load_JSON`` (integration
-contracts §9) without touching any file or any part of GEKKO's APMonitor path:
+The result write-back updates GEKKO entities in memory (integration contracts §9):
 
 * every parameter, variable and intermediate gets ``VALUE`` as a Python list (length 1 in the
   steady-state modes, one value per ``m.time`` point in IMODE 4) and ``value.change = False``;
@@ -238,7 +237,7 @@ def _print_log(res: RustSolveResult, compiled: Any) -> None:
 
 
 def _set_output(m: Any, name: str, value: Any) -> None:
-    # GEKKO's load_JSON writes outputs straight into m.options.__dict__ (contracts §9).
+    # Write solver outputs straight into m.options.__dict__ (contracts §9).
     m.options.__dict__[name] = value
 
 
@@ -264,7 +263,7 @@ def _write_back(m: Any, res: RustSolveResult) -> None:
 
 
 def _write_back_dynamic(m: Any, res: RustSolveResult) -> None:
-    # As load_JSON after a dynamic APMonitor solve: VALUE holds one value per time point.
+    # Dynamic solve write-back: VALUE holds one value per time point.
     traj = dict(res.trajectories)
     traj.update({alias: traj[target] for alias, target in res.aliases if target in traj})
     for e in list(m._parameters) + list(m._variables):
@@ -280,8 +279,7 @@ def _write_back_dynamic(m: Any, res: RustSolveResult) -> None:
 
 
 def _clear_dropped_meas(m: Any) -> None:
-    # GEKKO's _write_csv clears MEAS on an entity whose values the user set, before
-    # measurements.dbs is written, so APMonitor never sees that measurement (A-26).
+    # Clear MEAS on an entity whose values the user explicitly set so user values win (A-26).
     for v in list(m._parameters) + list(m._variables):
         if (
             v.__dict__.get("MEAS") is not None
@@ -291,10 +289,9 @@ def _clear_dropped_meas(m: Any) -> None:
 
 
 def _write_cycle_state(m: Any, compiled: Any, res: RustSolveResult) -> None:
-    # Cycling (A-26): BIAS is an inout CV option that GEKKO's load_JSON refreshes after every
-    # solve, and the IMODE 5 estimation windows (measurements, priors and the solution at every
-    # collocation node, A-27) and the IMODE 6 reference trajectory starts (TR_INIT = 1, A-28) are
-    # the state APMonitor keeps for the next one.
+    # Cycling (A-26): refresh CV BIAS, IMODE 5 estimation windows (measurements, priors and the
+    # solution at every collocation node, A-27), and IMODE 6 reference trajectory starts
+    # (TR_INIT = 1, A-28) for the next cycle.
     biases = dict(compiled.cv_biases)
     for v in m._variables:
         name = v.__dict__["NAME"]
@@ -330,10 +327,9 @@ def solve(
 ) -> RustSolveResult:
     """Solve the GEKKO model ``m`` in Rust (IMODE 1 to 9) and write the results back.
 
-    Equivalent in effect to ``m.solve(disp, debug)`` with ``m.options.SOLVER_EXTENSION =
-    "RUST"`` once :func:`install_extension` (or the GEKKO patch) is in place. Never runs
-    APMonitor and never contacts a server; the only files it writes are the sensitivity files
-    that ``SENSITIVITY=1`` asks for (IMODE 1 and 3, A-44), in ``m.path``.
+    Equivalent in effect to ``m.solve(disp, debug)``. Never contacts a server; the only files
+    it writes are the sensitivity files that ``SENSITIVITY=1`` asks for (IMODE 1 and 3, A-44),
+    in ``m.path``.
 
     Raises :class:`ModelError` (or a subclass) before solving when the model uses anything
     unsupported, and :class:`SolveError` when the solver does not converge and ``debug >= 1``.
@@ -421,8 +417,8 @@ def solve(
         if raw.get("cv_set_points"):
             m.__dict__[CV_SET_POINTS_ATTR] = dict(raw["cv_set_points"])
         if _global(raw, "SENSITIVITY", 0) != 0 and res.time is None:
-            # APMonitor's sensitivity files in m.path (A-44); IMODE 1 and 3 only (the lowering
-            # rejects the other modes before solving).
+            # Sensitivity files in m.path (A-44); IMODE 1 and 3 only (the lowering rejects the
+            # other modes before solving).
             from . import sensitivity
 
             values = dict(zip(res.variable_names, res.x))
@@ -432,7 +428,7 @@ def solve(
         _set_output(m, "APPSTATUS", 1)
         _set_output(m, "SOLVESTATUS", 1)
         _set_output(m, "CYCLECOUNT", int(m.options.__dict__.get("CYCLECOUNT") or 0) + 1)
-        # APMonitor resets COLDSTART to 0 after a successful cold start (global.rst; A-25).
+        # Reset COLDSTART to 0 after a successful cold start (global.rst; A-25).
         if (m.options.__dict__.get("COLDSTART") or 0) >= 1:
             _set_output(m, "COLDSTART", 0)
         if disp:
@@ -538,9 +534,7 @@ def _is_rust(m: Any) -> bool:
 def install_extension() -> None:
     """Route ``m.solve()`` to the Rust backend when ``m.options.SOLVER_EXTENSION = "RUST"``.
 
-    A runtime equivalent of ``patches/gekko-1.3.3-rust-extension.patch`` for users who cannot
-    patch GEKKO. Idempotent. Models without ``SOLVER_EXTENSION = "RUST"`` go through GEKKO's
-    unchanged code; there is never a fallback from the Rust path to APMonitor.
+    Idempotent.
     """
     from gekko import GEKKO
 

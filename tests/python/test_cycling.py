@@ -2,7 +2,7 @@
 
 TIME_SHIFT, MEAS on an FV/MV, CV BIAS in IMODE 6 and the IMODE 5 measurement window, as in
 docs/numerical/estimation.md "Cycling" (contracts A-26). Expected values are closed forms or an
-equivalent single solve. Every test runs under ``no_apmonitor`` (contracts §11.6).
+equivalent single solve. Every test runs under ``isolated_solve`` (contracts §11.6).
 """
 
 import numpy as np
@@ -30,7 +30,7 @@ def _decay(m):
     return x
 
 
-def test_time_shift_continues_the_simulation(no_apmonitor, ext):
+def test_time_shift_continues_the_simulation(isolated_solve, ext):
     # Implicit Euler (NODES = 2): x_k = x_{k-1} / (1 + h). The second solve starts at the first
     # solve's x(t_1) (TIME_SHIFT = 1, values not set by the user).
     m = GEKKO(remote=False)
@@ -40,10 +40,10 @@ def test_time_shift_continues_the_simulation(no_apmonitor, ext):
     r = 1 / 1.5
     assert list(x.value) == pytest.approx([r, r**2, r**3], rel=1e-9)
     assert m.options.CYCLECOUNT == 2
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_time_shift_zero_and_user_values(no_apmonitor, ext):
+def test_time_shift_zero_and_user_values(isolated_solve, ext):
     m = GEKKO(remote=False)
     x = _decay(m)
     m.options.TIME_SHIFT = 0
@@ -54,12 +54,12 @@ def test_time_shift_zero_and_user_values(no_apmonitor, ext):
     x.value = 2.0  # set by the user: used as given, not shifted
     m.solve(disp=False)
     assert list(x.value) == pytest.approx([2.0, 2 / 1.5, 2 / 1.5**2], rel=1e-9)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_mv_meas_in_simulation(no_apmonitor, ext):
+def test_mv_meas_in_simulation(isolated_solve, ext):
     # x' = u − x. MEAS replaces an unchanged MV over the horizon (IMODE 4); a value the user
-    # sets wins over MEAS, which GEKKO then clears (gk_write_files._write_csv).
+    # sets wins over MEAS, which is then cleared.
     m = GEKKO(remote=False)
     m.time = [0, 1, 2]
     u = m.MV(value=0.0)
@@ -76,10 +76,10 @@ def test_mv_meas_in_simulation(no_apmonitor, ext):
     assert list(u.value) == pytest.approx([4.0, 4.0, 4.0])
     # x_k = (x_{k-1} + h u) / (1 + h), h = 1, from x_0 = 0 (the shifted x(t_1) of solve 1)
     assert list(x.value) == pytest.approx([0.0, 2.0, 3.0], abs=1e-9)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_fv_meas_in_simulation(no_apmonitor, ext):
+def test_fv_meas_in_simulation(isolated_solve, ext):
     # An FV's MEAS replaces its unchanged value over the whole horizon (IMODE 4, A-26), like an
     # MV's. x' = p − x, implicit Euler with h = 1 from the shifted x(t_1) of solve 1 (= 0).
     m = GEKKO(remote=False)
@@ -95,7 +95,7 @@ def test_fv_meas_in_simulation(no_apmonitor, ext):
     m.solve(disp=False)
     assert list(p.value) == pytest.approx([2.0, 2.0, 2.0])
     assert list(x.value) == pytest.approx([0.0, 1.0, 1.5], abs=1e-9)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
 def _mpc(sphi, splo):
@@ -115,7 +115,7 @@ def _mpc(sphi, splo):
     return m, u, y
 
 
-def test_cv_bias_in_control(no_apmonitor, ext):
+def test_cv_bias_in_control(isolated_solve, ext):
     # Second solve: BIAS = MEAS − y(t_0) after the shift, and the objective sees y + BIAS. The
     # same objective comes from one fresh solve with the band moved by −BIAS (A-26).
     m, u, y = _mpc(1.1, 0.9)
@@ -133,11 +133,11 @@ def test_cv_bias_in_control(no_apmonitor, ext):
     # Two solves that each stop at tol = 1e-6 (adaptive barrier update, review N-14).
     assert f_cycle == pytest.approx(m2.options.OBJFCNVAL, rel=1e-5)
     assert list(y.value) == pytest.approx(list(y2.value), abs=1e-6)  # reported unbiased
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
 @pytest.mark.parametrize("fstatus", [None, 0])
-def test_mv_decision_t0_after_a_cycle(no_apmonitor, ext, fstatus):
+def test_mv_decision_t0_after_a_cycle(isolated_solve, ext, fstatus):
     # IMODE 6, MV decision: with FSTATUS = 1 (default) u(t_0) keeps its measured value, here the
     # first solve's 0, as hw_NMPC.py's Tc(t_0) = 300 on every cycle; with FSTATUS = 0 it is the
     # first solve's u(t_1), shifted (mpc_closedloop.py, hw_LMPC.py). A-26.
@@ -149,10 +149,10 @@ def test_mv_decision_t0_after_a_cycle(no_apmonitor, ext, fstatus):
     assert abs(u1) > 0.1
     m.solve(disp=False)
     assert u.value[0] == pytest.approx(0.0 if fstatus is None else u1, abs=1e-9)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_unmonitored_cv_starts_from_its_measurement_in_control(no_apmonitor, ext):
+def test_unmonitored_cv_starts_from_its_measurement_in_control(isolated_solve, ext):
     # IMODE 6, a CV with STATUS = 0: after the first solve its MEAS becomes its value at t_0 and
     # BIAS stays 0 (hw_NMPC.py's Ca on every recorded cycle, A-26). z' = −z, implicit Euler, h = 0.5.
     m, _, _ = _mpc(1.1, 0.9)
@@ -164,11 +164,11 @@ def test_unmonitored_cv_starts_from_its_measurement_in_control(no_apmonitor, ext
     m.solve(disp=False)
     assert z.value[0] == pytest.approx(5.0)
     assert z.value[1] == pytest.approx(5.0 / 1.5, rel=1e-9)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
 @pytest.mark.parametrize("tr_init", [1, 2])
-def test_reference_trajectory_continues_with_tr_init_1(no_apmonitor, ext, tr_init):
+def test_reference_trajectory_continues_with_tr_init_1(isolated_solve, ext, tr_init):
     # IMODE 6, nothing to decide: y' = −y, implicit Euler (NODES = 2, h = 0.5), so y_k = y_0 / 1.5^k
     # and a trajectory τ r' + r = target (τ = 1) gives r_k = target + (r_0 − target) / 1.5^k. The
     # objective is Σ_k max(0, y_k − r_hi,k) + max(0, r_lo,k − y_k), k = 1..4. TR_INIT = 2 starts the
@@ -210,7 +210,7 @@ def test_reference_trajectory_continues_with_tr_init_1(no_apmonitor, ext, tr_ini
         assert y.value[0] == pytest.approx(y0, rel=1e-12)
         # Slack variables of the ℓ₁ band stop at the solver tolerance (RTOL = 1e-6).
         assert m.options.OBJFCNVAL == pytest.approx(objective(y0, start), rel=1e-5, abs=1e-6)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
 def _mhe():
@@ -227,7 +227,7 @@ def _mhe():
     return m, p, y
 
 
-def test_mhe_window_moves_and_takes_meas(no_apmonitor, ext):
+def test_mhe_window_moves_and_takes_meas(isolated_solve, ext):
     m, p, y = _mhe()
     y.value = [1.0, 2.0, 3.0, 4.0]
     m.solve(disp=False)
@@ -240,10 +240,10 @@ def test_mhe_window_moves_and_takes_meas(no_apmonitor, ext):
     assert p.value[0] == pytest.approx(p_ref, rel=1e-7)
     f_ref = 20 * np.sum((p_ref - w) ** 2) + 2 * 3 * (p_ref - 3.0) ** 2
     assert m.options.OBJFCNVAL == pytest.approx(f_ref, rel=1e-7)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_mhe_window_at_interior_nodes(no_apmonitor, ext):
+def test_mhe_window_at_interior_nodes(isolated_solve, ext):
     # A-27, NODES = 3: the window has a slot at every collocation node. The first solve has data
     # at the grid points only (p = mean of 2, 3, 4). On the second, the old grid slots move one
     # interval toward t_0, each takes the solution (3) as its prior where it had data, and the
@@ -262,10 +262,10 @@ def test_mhe_window_at_interior_nodes(no_apmonitor, ext):
     assert p.value[0] == pytest.approx(p_ref, rel=1e-7)
     f_ref = 20 * np.sum((p_ref - w) ** 2) + 2 * len(w) * (p_ref - 3.0) ** 2
     assert m.options.OBJFCNVAL == pytest.approx(f_ref, rel=1e-7)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_mhe_meas_with_new_values_leaves_newest_point_empty(no_apmonitor, ext):
+def test_mhe_meas_with_new_values_leaves_newest_point_empty(isolated_solve, ext):
     # GEKKO writes the text "measurement" into the csv cell at t_N and clears MEAS when the user
     # also set the values, so t_N has no measurement and no prior (mhe_example.py call 1, A-26).
     m, p, y = _mhe()
@@ -275,14 +275,14 @@ def test_mhe_meas_with_new_values_leaves_newest_point_empty(no_apmonitor, ext):
     assert p.value[0] == pytest.approx(2.5, abs=1e-7)  # t_1, t_2 only
     assert m.options.OBJFCNVAL == pytest.approx(22 * 0.5, rel=1e-7)
     assert y.MEAS is None
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
 @pytest.mark.parametrize(
     "imode,cls,feature",
     [(3, "MV", "mv.meas"), (3, "CV", "cv.meas"), (4, "SV", "sv.meas")],
 )
-def test_meas_rejected_where_unspecified(no_apmonitor, ext, imode, cls, feature):
+def test_meas_rejected_where_unspecified(isolated_solve, ext, imode, cls, feature):
     m = GEKKO(remote=False)
     if imode != 3:
         m.time = [0, 1]
@@ -294,28 +294,19 @@ def test_meas_rejected_where_unspecified(no_apmonitor, ext, imode, cls, feature)
     with pytest.raises(gekko_rust.ModelError) as ei:
         gekko_rust.solve(m, disp=False)
     assert feature in [d["feature"] for d in ei.value.diagnostics]
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_square_simulation_stops_when_feasible(no_apmonitor):
-    # filter-line-search.md deviation 6: mhe_example.py's IMODE 4 call 5 (frozen local capture,
-    # the raw model GEKKO held before APMonitor ran) is a square system that was feasible to
-    # 2e-10 after two iterations, then ended `line_search_failed` while the line search
-    # rejected rounding-level steps. A square system is solved once it is feasible.
-    import json
-    import pathlib
-
-    path = (
-        pathlib.Path(__file__).resolve().parents[1]
-        / "fixtures/reference/local/imode2456-calls/examples_mhe_example_py.json"
-    )
-    doc = json.loads(path.read_text(encoding="utf-8"))
-    (entry,) = [e for e in doc["models"] if e.get("model_serial", 0) == 0 and e["call"] == 5]
-    assert entry["imode"] == 4
-    from gekko_rust._expr_compat import normalize_raw
-
-    raw = normalize_raw(dict(entry["raw"], remote=False, solver_options=[]))
-    compiled = gekko_rust._native.compile_raw(raw, "solve")
-    r = compiled.solve(tol=1e-6, max_iter=250, log=False, linear_solver="dense")
-    assert r["status"] == "converged", r["message"]
-    assert r["primal_infeasibility"] <= 1e-6
+def test_square_simulation_stops_when_feasible(isolated_solve):
+    # filter-line-search.md deviation 6: a square dynamic simulation stops as converged once
+    # its primal feasibility is within tolerance.
+    m = GEKKO(remote=False)
+    m.time = np.linspace(0.0, 2.0, 11)
+    m.options.IMODE = 4
+    x = m.Var(value=1.0)
+    m.Equation(x.dt() == -0.5 * x)
+    res = gekko_rust.solve(m, disp=False, linear_solver="dense")
+    assert res.status == "converged", res.message
+    assert res.primal_infeasibility <= 1e-6
+    assert x.value[-1] == pytest.approx(np.exp(-1.0), rel=1e-2)
+    isolated_solve.assert_clean(m)

@@ -12,7 +12,7 @@ def close(a, b, tol):
     assert abs(a - b) <= tol * max(1.0, abs(b)), (a, b)
 
 
-def test_acceptance_derivatives(no_apmonitor):
+def test_acceptance_derivatives(isolated_solve):
     m = GEKKO(remote=False)
     x = m.Var(value=2.0)
     y = m.Var(value=3.0)
@@ -42,10 +42,10 @@ def test_acceptance_derivatives(no_apmonitor):
     assert c.hvp([1.0, 0.0], [lam], x=pt) == pytest.approx([2 * (1 + lam), 0.0], abs=1e-12)
     assert c.jvp([1.0, 1.0], x=pt) == pytest.approx([5.0], abs=1e-12)
     assert c.vjp([2.0], x=pt) == pytest.approx([8.0, 2.0], abs=1e-12)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_domain_error_in_jacobian(no_apmonitor):
+def test_domain_error_in_jacobian(isolated_solve):
     m = GEKKO(remote=False)
     x = m.Var(value=1.0)
     m.Equation(m.sqrt(x) == 0)
@@ -53,20 +53,20 @@ def test_domain_error_in_jacobian(no_apmonitor):
     with pytest.raises(DomainEvaluationError) as ei:
         c.evaluate_jacobian(x=[0.0])
     assert ei.value.diagnostics[0]["entity"] == "equation 1"
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_abs_derivative_at_zero_is_zero(no_apmonitor):
+def test_abs_derivative_at_zero_is_zero(isolated_solve):
     m = GEKKO(remote=False)
     x = m.Var(value=0.0)
     m.Equation(m.abs(x) == 1)
     c = compile_model(m)
     assert c.evaluate_jacobian(x=[0.0]) == [0.0]
     assert c.evaluate_jacobian(x=[-2.0]) == [-1.0]
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_dimension_errors(no_apmonitor):
+def test_dimension_errors(isolated_solve):
     m = GEKKO(remote=False)
     x = m.Var(value=1.0)
     y = m.Var(value=1.0)
@@ -83,10 +83,10 @@ def test_dimension_errors(no_apmonitor):
         c.evaluate_hessian([1.0, 2.0])
     with pytest.raises(ValueError):
         c.hvp([1.0, 2.0, 3.0])
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
-def test_sparsity_structure(no_apmonitor):
+def test_sparsity_structure(isolated_solve):
     m = GEKKO(remote=False)
     xs = [m.Var(value=0.5) for _ in range(4)]
     p = m.Param(value=2.0)
@@ -100,7 +100,7 @@ def test_sparsity_structure(no_apmonitor):
     hr, hc = c.hessian_structure()
     assert len(hr) == len(set(zip(hr, hc))) == 2
     assert set(zip(hr, hc)) == {(1, 0), (2, 2)}
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
 
 
 # ---- property test against finite differences ------------------------------------------------
@@ -173,7 +173,7 @@ stats = {"run": 0, "invalid": 0}  # informational counters
     d=st.lists(st.floats(-1, 1), min_size=3, max_size=3),
     w=st.floats(-2, 2),
 )
-def test_derivatives_match_finite_differences(no_apmonitor, tree, pt, lam, sigma, d, w):
+def test_derivatives_match_finite_differences(isolated_solve, tree, pt, lam, sigma, d, w):
     stats["run"] += 1
     m = GEKKO(remote=False)
     vs = [m.Var(value=0.3) for _ in range(3)]
@@ -182,7 +182,7 @@ def test_derivatives_match_finite_differences(no_apmonitor, tree, pt, lam, sigma
     m.Equation(expr == 0)
     m.Minimize(build(tree, m, vs + [par]))
     c = compile_model(m)
-    no_apmonitor.assert_clean(m)
+    isolated_solve.assert_clean(m)
     p = c.parameter_values
     try:
         c.evaluate_constraints(x=pt, p=p)

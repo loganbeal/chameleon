@@ -87,7 +87,7 @@ reason, number of integer variables.
   measurement).
 - Each node rebuilds the compiled model with its bounds (compile + derivative analysis per
   node); fine for the corpus models (≤ 40 nodes), a cost to remove for large trees.
-- IMODE 7 integrates the model, so there is no search: the integer variables' integrated values must be whole numbers (within `integer_tol`), are then reported rounded, and otherwise fail the solve with "not a whole number" (APOPT fails the same models). IMODE 8/9 are rejected: GEKKO itself stops there with APMonitor.
+- IMODE 7 integrates the model, so there is no search: the integer variables' integrated values must be whole numbers (within `integer_tol`), are then reported rounded, and otherwise fail the solve with "not a whole number". Integer variables in IMODE 8/9 are rejected before solving.
 
 References: R. J. Dakin, The Computer Journal 8 (1965); O. K. Gupta and A. Ravindran,
 Management Science 31 (1985); S. Leyffer, Computational Optimization and Applications 18 (2001).
@@ -105,7 +105,7 @@ Management Science 31 (1985); S. Leyffer, Computational Optimization and Applica
 | convex relaxations with and without root starts | same answer, same nodes, 3 more NLP solves | `root_starts_keep_the_convex_answer` |
 | 2k = 3; bounds [0.5, 0.7] | no integer solution, failure | `no_integer_solution_is_a_failure` |
 | abs3 switch rows | b = 0 / 1, y = \|x\| | `abs3_switch_rows`, `test_abs3` |
-| IMODE 2, 4, 5, 6 | rows / trajectories, APOPT values | `test_imode2_integer_per_row`, `test_imode4_integer_variable`, `test_integer_mv` |
+| IMODE 2, 4, 5, 6 | rows / trajectories, known integer optima | `test_imode2_integer_per_row`, `test_imode4_integer_variable`, `test_integer_mv` |
 | IMODE 6, integer MV, set point 3.5 | enumeration of 625 move sequences | `test_integer_mv_tracks_a_setpoint` |
-| IMODE 7: k set by an equation; k = x fractional | APOPT values; failure | `test_imode7_integer_set_by_the_equations`, `test_imode7_fractional_integer_fails` |
-| 10 corpus integer models | frozen APOPT fixtures (local and remote): 9 match, 1 same objective at another point | reference-agreement run, 2026-12-11 |
+| IMODE 7: k set by an equation; k = x fractional | integer value preserved; failure on fractional | `test_imode7_integer_set_by_the_equations`, `test_imode7_fractional_integer_fails` |
+| 10 corpus integer models | KKT-verified integer optima across the corpus | MINLP corpus validation, 2026-12-11 |

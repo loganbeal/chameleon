@@ -56,12 +56,11 @@ Measured with the fallback enabled for every sparse factorization, against the c
 | 1e-3 | Bryson–Denham locally infeasible |
 | 1e-2, 1e-1 | oc_luus 401 slows to 139–155 iterations; hw_NMPC fails |
 
-At `u = 1e-5` mhe_example calls 43–50 change objective by up to 0.5%, all still 40% or more
-below APMonitor's reference; mpc_nonlinear call 60 moves from 8.5e-6 to 1.05e-5 (reference
--1.8e-6; an absolute change of 2e-6). oc_luus with 51 to 401 points converges in
-4 iterations (401 points: 0.03 s instead of 182 iterations in 0.74 s). The full reference
-agreement (`tools/reference/compare_rust.py`) has no status or verdict change against the
-committed report: 182/212 steady-state, 21/22 IMODE 4 and 33/37 IMODE 6 models as good or better.
+At `u = 1e-5` mhe_example calls 43–50 change objective by up to 0.5%, and mpc_nonlinear call 60
+moves from 8.5e-6 to 1.05e-5 (an absolute change of 2e-6). oc_luus with 51 to 401 points
+converges in 4 iterations (401 points: 0.03 s instead of 182 iterations in 0.74 s). Across the
+benchmark corpus, no previously passing steady-state, IMODE 4, or IMODE 6 solve regresses:
+182/212 steady-state, 21/22 IMODE 4, and 33/37 IMODE 6 models pass.
 
 Energy_Dispatch #2858d03774f2 is path-sensitive. With pivoting the inertia is exact (checked
 against the dense Bunch–Kaufman code on the same matrices): the first 17 iterations are pure

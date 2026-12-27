@@ -2,7 +2,7 @@
 
 `tests/corpus/gekko-upstream.json` holds every distinct expression string, and the raw models,
 produced by running the upstream GEKKO 1.3.3 examples in the sandbox
-(`tools/corpus/run_examples.py`; APMonitor never ran). Three checks:
+(`tools/corpus/run_examples.py`; GEKKO never ran). Three checks:
 
 1. every string parses (equations, intermediates, objectives, including `$x` derivatives);
 2. printing is a fixed point: canonical(canonical(s)) == canonical(s);
@@ -150,8 +150,7 @@ def _close(a, b):
 
 
 # Steady-state models only: an IMODE 4 model compiles to its collocation transcription, which is
-# checked against analytic solutions and frozen APMonitor references instead
-# (crates/gekko-rs-solvers/tests/collocation.rs, test_reference_agreement.py).
+# checked against analytic solutions instead (crates/gekko-rs-solvers/tests/collocation.rs).
 STEADY = [
     (i, m)
     for i, m in enumerate(DATA["models"])

@@ -3,8 +3,8 @@ import numbers
 import numpy as np
 
 """This class enables operator overloading for turning python equations into
-an AST / flat list of operations (and lazily into strings when needed for .apm
-files). Each variable type inherits this class. Operations done on an instance
+an AST / flat list of operations (and lazily into strings when needed for
+display). Each variable type inherits this class. Operations done on an instance
 of this class return a new instance to enable chained operations."""
 
 
@@ -174,7 +174,7 @@ class GK_Operators:
 
     def _render_str(self):
         """Iteratively format this AST as a GEKKO expression string (lazy; only used when
-        str() or .name is requested, e.g. for APMonitor .apm files or display)."""
+        str() or .name is requested, e.g. for display or legacy string rendering)."""
         rendered = {}
         stack = [(self, False)]
 

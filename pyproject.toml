@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "gekko-rust"
-description = "Rust-native solver backend for GEKKO models that never runs APMonitor (pre-alpha)."
+description = "Rust-native solver backend for GEKKO models (pre-alpha)."
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT OR Apache-2.0" }

@@ -60,12 +60,12 @@ slack), so both methods integrate it exactly; Radau holds the fixed demand d fro
 start (A-35) and lobatto at its end, but d is periodic on the grid, so the shifted sequence has
 the same values and the objective agrees to 1e-11. test_fix_free: x' = p with p held is exact too. Jennings: Radau and lobatto give
 the same objective (both 9 iterations; the integrator label confirms Radau IIA was used); both
-are 1.4e-5 (3e-7 relative) above IMODE 6, within the solver's stop tolerance. The frozen
-APMonitor references of these models used the scripts' own NODES (Energy #1 is NODES = 3:
-2045.22; Energy #2 210817.75275, ours 210817.75279; Energy #3 1003.47501, ours 1003.47422;
-test_fix_free 5.3160; jennings 50.0023). `benchmark_jennings` and `fishing_optimization` were run
-through the corpus's `e2e/test_runner.py` on `sys.path`, with `GEKKO(remote=...)` forced to
-`remote=False`; their `test.like` assertions compare IMODE 6 trajectories and were not used.
+are 1.4e-5 (3e-7 relative) above IMODE 6, within the solver's stop tolerance. At each script's
+native `NODES` setting, the IMODE 6 collocation objectives are: Energy #1 (NODES = 3) 2045.22,
+Energy #2 210817.75279, Energy #3 1003.47422, test_fix_free 5.3160, and jennings 50.0002.
+`benchmark_jennings` and `fishing_optimization` were run through the corpus's `e2e/test_runner.py`
+on `sys.path`, with `GEKKO(remote=...)` forced to `remote=False`; their `test.like` assertions
+compare IMODE 6 trajectories and were not used.
 
 ## Open items
 
