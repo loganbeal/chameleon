@@ -95,6 +95,12 @@ pub struct DiffModel {
     color_cols: Vec<Vec<u32>>,
     /// Per color: `(lower-triangle nnz index, HVP row that holds it)`.
     color_nnz: Vec<Vec<(u32, u32)>>,
+    /// True iff every constraint expression has polynomial degree ≤ 1 in the variables (constant
+    /// Jacobian for fixed parameters).
+    linear_constraints: bool,
+    /// True iff every objective expression has polynomial degree ≤ 2 in the variables (constant
+    /// objective Hessian for fixed parameters).
+    quadratic_objective: bool,
 }
 
 fn children(op: &TapeOp) -> (Option<u32>, Option<u32>) {
@@ -340,6 +346,67 @@ impl DiffModel {
         }
         let (color_cols, color_nnz) = coloring::hessian_seeds(&hess, &sym);
 
+        // Polynomial degree upper bound per tape slot (0 = constant in x, 1 = affine,
+        // 2 = quadratic, 3 = higher-order / nonlinear) for constant-Jacobian and constant-Hessian
+        // detection (LP/QP/DMC fast path).
+        let mut deg = vec![0u8; n];
+        for (s, op) in tape.iter().enumerate() {
+            deg[s] = match *op {
+                TapeOp::Const(_) | TapeOp::Param(_) => 0,
+                TapeOp::Var(_) => 1,
+                TapeOp::Neg(a) => deg[a as usize],
+                TapeOp::Bin(BinaryOp::Add | BinaryOp::Sub, a, b) => {
+                    deg[a as usize].max(deg[b as usize])
+                }
+                TapeOp::Bin(BinaryOp::Mul, a, b) => {
+                    deg[a as usize].saturating_add(deg[b as usize]).min(3)
+                }
+                TapeOp::Bin(BinaryOp::Div, a, b) => {
+                    if deg[b as usize] == 0 {
+                        deg[a as usize]
+                    } else {
+                        3
+                    }
+                }
+                TapeOp::Bin(BinaryOp::Pow, a, b) => {
+                    if deg[a as usize] == 0 && deg[b as usize] == 0 {
+                        0
+                    } else if let TapeOp::Const(c) = tape[b as usize] {
+                        if c == 0.0 {
+                            0
+                        } else if c == 1.0 {
+                            deg[a as usize]
+                        } else if c == 2.0 {
+                            deg[a as usize].saturating_mul(2).min(3)
+                        } else {
+                            3
+                        }
+                    } else {
+                        3
+                    }
+                }
+                TapeOp::Call(_, a) | TapeOp::Table1(_, a) => {
+                    if deg[a as usize] == 0 {
+                        0
+                    } else {
+                        3
+                    }
+                }
+                TapeOp::Table2(_, a, b) => {
+                    if deg[a as usize] == 0 && deg[b as usize] == 0 {
+                        0
+                    } else {
+                        3
+                    }
+                }
+            };
+        }
+        let linear_constraints = cons.iter().all(|&s| deg[s as usize] <= 1);
+        let quadratic_objective = model
+            .objective_slots()
+            .iter()
+            .all(|&(s, _)| deg[s as usize] <= 2);
+
         Self {
             model,
             dep,
@@ -352,6 +419,8 @@ impl DiffModel {
             hess,
             color_cols,
             color_nnz,
+            linear_constraints,
+            quadratic_objective,
         }
     }
 
@@ -373,6 +442,22 @@ impl DiffModel {
     /// Number of Hessian-vector products used by [`DiffModel::hessian_values`].
     pub fn hessian_colors(&self) -> usize {
         self.color_cols.len()
+    }
+
+    /// True iff every constraint is affine in the variables (constant Jacobian).
+    pub fn has_linear_constraints(&self) -> bool {
+        self.linear_constraints
+    }
+
+    /// True iff every objective term is at most quadratic in the variables (constant Hessian).
+    pub fn has_quadratic_objective(&self) -> bool {
+        self.quadratic_objective
+    }
+
+    /// True iff the model is a quadratic or linear program (linear constraints + quadratic
+    /// objective), so both Jacobian and Lagrangian Hessian are constant across iterations.
+    pub fn is_qp(&self) -> bool {
+        self.linear_constraints && self.quadratic_objective
     }
 
     /// Forward sweep at `(x, p)` into `ws`, skipped when `ws` already holds the sweep at exactly

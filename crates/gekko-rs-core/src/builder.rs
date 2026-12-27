@@ -70,7 +70,14 @@ impl ModelBuilder {
             upper: upper.unwrap_or(f64::INFINITY),
             values: Values::Scalar(value),
             linear: false,
+            move_blocks: Vec::new(),
         })
+    }
+
+    /// Set a non-uniform DMC move-blocking schedule (block lengths in grid steps, e.g.
+    /// `[1, 1, 2, 4]`) on a piecewise decision parameter.
+    pub fn set_parameter_move_blocks(&mut self, p: ParameterId, blocks: Vec<usize>) {
+        self.m.parameters[p].move_blocks = blocks;
     }
 
     /// Let a parameter move linearly inside each interval of a dynamic model (MV_TYPE = 1,
@@ -322,7 +329,62 @@ impl ModelBuilder {
             lower,
             upper,
             origin,
+            priority: None,
+            priority_weight: 1.0,
+            role: crate::model::ConstraintRole::User,
         }))
+    }
+
+    /// General prioritized (soft) constraint `lower <= expr <= upper` at DMC give-up tier `tier`
+    /// (`tier >= 1`, smaller = higher priority; `tier == 0` creates a hard constraint) with
+    /// relative within-tier weight `weight > 0`.
+    pub fn constrain_tiered(
+        &mut self,
+        expr: ExprId,
+        lower: f64,
+        upper: f64,
+        tier: u32,
+        weight: f64,
+        origin: Origin,
+    ) -> Result<EquationId, ModelError> {
+        if !weight.is_finite() || weight <= 0.0 {
+            return Err(Diagnostic::new(
+                ErrorKind::InvalidModel,
+                format!("tiered constraint weight must be positive and finite, got {weight}"),
+            )
+            .entity(origin.label.clone())
+            .into());
+        }
+        let eq = self.constrain(expr, lower, upper, origin)?;
+        self.set_constraint_priority(eq, (tier > 0).then_some(tier), weight);
+        Ok(eq)
+    }
+
+    /// Set or clear the priority tier (`Some(k)` with `k >= 1` for soft, `None` for hard) and
+    /// within-tier weight of an existing constraint.
+    pub fn set_constraint_priority(&mut self, eq: EquationId, tier: Option<u32>, weight: f64) {
+        let c = &mut self.m.constraints[eq];
+        c.priority = tier.filter(|&t| t > 0);
+        c.priority_weight = weight;
+    }
+
+    /// Set the structural [`crate::model::ConstraintRole`] of an existing constraint.
+    pub fn set_constraint_role(&mut self, eq: EquationId, role: crate::model::ConstraintRole) {
+        self.m.constraints[eq].role = role;
+    }
+
+    /// Soft/prioritized variable bound `lower <= var <= upper` at priority `tier >= 1`.
+    pub fn tiered_bound(
+        &mut self,
+        var: VariableId,
+        lower: f64,
+        upper: f64,
+        tier: u32,
+        weight: f64,
+        origin: Origin,
+    ) -> Result<EquationId, ModelError> {
+        let e = self.var(var);
+        self.constrain_tiered(e, lower, upper, tier, weight, origin)
     }
 
     /// `lhs = rhs`, stored as `lhs - rhs ∈ [0, 0]`.
@@ -333,7 +395,24 @@ impl ModelBuilder {
             lower: 0.0,
             upper: 0.0,
             origin,
+            priority: None,
+            priority_weight: 1.0,
+            role: crate::model::ConstraintRole::User,
         })
+    }
+
+    /// Prioritized `lhs = rhs` at `tier >= 1`.
+    pub fn equal_tiered(
+        &mut self,
+        lhs: ExprId,
+        rhs: ExprId,
+        tier: u32,
+        weight: f64,
+        origin: Origin,
+    ) -> EquationId {
+        let eq = self.equal(lhs, rhs, origin);
+        self.set_constraint_priority(eq, (tier > 0).then_some(tier), weight);
+        eq
     }
 
     /// `lhs <= rhs`, stored as `lhs - rhs ∈ [-inf, 0]`.
@@ -344,7 +423,24 @@ impl ModelBuilder {
             lower: f64::NEG_INFINITY,
             upper: 0.0,
             origin,
+            priority: None,
+            priority_weight: 1.0,
+            role: crate::model::ConstraintRole::User,
         })
+    }
+
+    /// Prioritized `lhs <= rhs` at `tier >= 1`.
+    pub fn less_equal_tiered(
+        &mut self,
+        lhs: ExprId,
+        rhs: ExprId,
+        tier: u32,
+        weight: f64,
+        origin: Origin,
+    ) -> EquationId {
+        let eq = self.less_equal(lhs, rhs, origin);
+        self.set_constraint_priority(eq, (tier > 0).then_some(tier), weight);
+        eq
     }
 
     /// `lhs >= rhs`, stored as `lhs - rhs ∈ [0, +inf]`.
@@ -355,7 +451,24 @@ impl ModelBuilder {
             lower: 0.0,
             upper: f64::INFINITY,
             origin,
+            priority: None,
+            priority_weight: 1.0,
+            role: crate::model::ConstraintRole::User,
         })
+    }
+
+    /// Prioritized `lhs >= rhs` at `tier >= 1`.
+    pub fn greater_equal_tiered(
+        &mut self,
+        lhs: ExprId,
+        rhs: ExprId,
+        tier: u32,
+        weight: f64,
+        origin: Origin,
+    ) -> EquationId {
+        let eq = self.greater_equal(lhs, rhs, origin);
+        self.set_constraint_priority(eq, (tier > 0).then_some(tier), weight);
+        eq
     }
 
     /// Add an objective term.

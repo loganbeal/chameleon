@@ -232,13 +232,25 @@ fn domain_error_at_the_start_with_a_constant_row_is_an_evaluation_error() {
     let p = m.parameter_point().unwrap();
     let x0 = m.initial_point().unwrap();
     let d = DiffModel::new(CompiledModel::new(m).unwrap());
-    let e = solve_minlp(
+    let raw_opts = SolveOptions {
+        domain_guard: false,
+        ..SolveOptions::default()
+    };
+    let e = solve_minlp(&d, &x0, &p, &raw_opts, &MinlpOptions::default()).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::DomainEvaluationError, "{e}");
+
+    // With standard domain protection (default), y >= 0 lets the MINLP solve to its exact optimum
+    // k = 1, y = exp(-5).
+    let (r, stats) = solve_minlp(
         &d,
         &x0,
         &p,
         &SolveOptions::default(),
         &MinlpOptions::default(),
     )
-    .unwrap_err();
-    assert_eq!(e.kind(), ErrorKind::DomainEvaluationError, "{e}");
+    .unwrap();
+    assert_eq!(r.status, SolveStatus::Converged, "{}", r.message);
+    assert!((r.x[0] - 1.0).abs() < 1e-6);
+    assert!((r.x[2] - (-5.0f64).exp()).abs() < 1e-5);
+    assert!(stats.incumbent.is_some());
 }

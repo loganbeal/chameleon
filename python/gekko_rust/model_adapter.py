@@ -154,9 +154,20 @@ def _equation(eq: Any, entity: str, errors: list[dict] | None) -> dict:
     if callable(to_ops):
         res = to_ops()
         if isinstance(res, dict):
-            return res
-        return _parse_legacy_eq(str(res), entity, errors)
-    return _parse_legacy_eq(str(eq.value), entity, errors)
+            out = dict(res)
+        else:
+            out = _parse_legacy_eq(str(res), entity, errors)
+    else:
+        out = _parse_legacy_eq(str(eq.value), entity, errors)
+    tier = getattr(eq, "tier", None)
+    if tier is None:
+        tier = getattr(eq, "TIER", None)
+    if tier is not None:
+        out["tier"] = int(tier)
+    weight = getattr(eq, "weight", 1.0)
+    if weight is not None and weight != 1.0:
+        out["weight"] = float(weight)
+    return out
 
 
 def _objective(obj: Any, entity: str, errors: list[dict] | None) -> dict:

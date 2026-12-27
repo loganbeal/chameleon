@@ -200,7 +200,16 @@ fn infinite_objective_derivative_at_the_start_is_an_evaluation_error() {
     let m = b.finish();
     let p = m.parameter_point().unwrap();
     let d = DiffModel::new(CompiledModel::new(m).unwrap());
-    let e = solve(&d, &p, &SolveOptions::default()).unwrap_err();
+    let raw_opts = SolveOptions {
+        domain_guard: false,
+        ..SolveOptions::default()
+    };
+    let e = solve(&d, &p, &raw_opts).unwrap_err();
     assert_eq!(e.kind(), ErrorKind::DomainEvaluationError, "{e}");
     assert!(e.to_string().contains("non-finite derivative"), "{e}");
+
+    // With standard domain protection (default), the same model starts cleanly inside the domain.
+    let r = solve(&d, &p, &SolveOptions::default()).unwrap();
+    assert!(r.status.is_success(), "{}", r.message);
+    assert!(r.domain_guards >= 1);
 }

@@ -14,6 +14,8 @@ use std::time::Instant;
 
 use gekko_rs_autodiff::{AdWorkspace, DiffModel};
 use gekko_rs_core::diag::{Diagnostic, ErrorKind, ModelError};
+use gekko_rs_core::domain_guard::{needs_domain_guard, protect_domains, DomainGuardOptions};
+use gekko_rs_core::CompiledModel;
 use gekko_rs_linalg::{DenseMatrix, Ldlt, LinalgError};
 
 use crate::bfgs::HessianApproximation;
@@ -37,6 +39,19 @@ pub struct SolveOptions {
     pub mu_strategy: MuStrategy,
     /// Lagrangian Hessian approximation of the filter method (default: exact second derivatives).
     pub hessian_approximation: HessianApproximation,
+    /// Automatically enforce numerical domain bounds for `log`, `log10`, `sqrt`, `asin`, `acos`,
+    /// fractional/variable `pow`, and `exp`/`sinh`/`cosh` overflow by tightening variable bounds
+    /// or adding bounded auxiliary guard variables (default: `true`).
+    pub domain_guard: bool,
+    /// Detailed configuration for automatic domain protection.
+    pub domain_guard_options: DomainGuardOptions,
+    /// Optional warm-start initial barrier parameter `μ₀` (and small bound push `1e-9`) for
+    /// receding-horizon MPC cycling and multi-stage solves. `None` uses the standard cold-start
+    /// `μ₀ = 0.1`.
+    pub warm_start_mu: Option<f64>,
+    /// Options for DMC tiered constraint priorities ("give-up order") when the model contains
+    /// soft constraints (`Constraint::priority >= Some(1)`).
+    pub tier_options: crate::tiered::TierOptions,
 }
 
 /// Barrier parameter update of the filter method (IPOPT option `mu_strategy`;
@@ -90,6 +105,10 @@ impl Default for SolveOptions {
             linear_solver: LinearSolver::Auto,
             mu_strategy: MuStrategy::Adaptive,
             hessian_approximation: HessianApproximation::Exact,
+            domain_guard: true,
+            domain_guard_options: DomainGuardOptions::default(),
+            warm_start_mu: None,
+            tier_options: crate::tiered::TierOptions::default(),
         }
     }
 }
@@ -196,6 +215,12 @@ pub struct SolveReport {
     pub log: Vec<IterationRecord>,
     /// Human-readable note on the termination.
     pub message: String,
+    /// Number of automatic numerical domain guards (bound tightenings or auxiliary guard
+    /// variables) applied before solving.
+    pub domain_guards: usize,
+    /// Equations released from hard constraints to violation minimization during iterative
+    /// give-up recovery (empty when all equations remained strictly hard).
+    pub released_equations: Vec<crate::tiered::ReleasedEquation>,
 }
 
 // Constants (Wächter & Biegler 2006, Table/§3 defaults where applicable).
@@ -413,14 +438,89 @@ fn inf_norm(v: &[f64]) -> f64 {
     v.iter().fold(0.0f64, |m, x| m.max(x.abs()))
 }
 
+fn solve_with_optional_guard(
+    d: &DiffModel,
+    x0: Option<&[f64]>,
+    p: &[f64],
+    opts: &SolveOptions,
+) -> Result<SolveReport, ModelError> {
+    let model = d.compiled().model();
+    let dims_ok = p.len() == model.parameters.len()
+        && x0.map_or(true, |xs| xs.len() == model.variables.len());
+    if model.has_tiered_constraints() && dims_ok {
+        return crate::tiered::solve_tiered_from(model, x0, p, opts, &opts.tier_options)
+            .map(|res| res.report);
+    }
+    let report = if opts.domain_guard
+        && dims_ok
+        && needs_domain_guard(model, Some(p), &opts.domain_guard_options)
+    {
+        let pm = protect_domains(
+            d.compiled().model(),
+            x0,
+            Some(p),
+            &opts.domain_guard_options,
+        );
+        if pm.was_modified() {
+            let n_guards = pm.guards.len();
+            let orig_vars = pm.original_vars;
+            let orig_cons = pm.original_constraints;
+            let init_x = pm.initial_x;
+            let compiled = CompiledModel::new(pm.model)?;
+            let diff = DiffModel::new(compiled);
+            let inner_opts = SolveOptions {
+                domain_guard: false,
+                tier_options: crate::tiered::TierOptions {
+                    auto_release: crate::tiered::EquationGiveUpPolicy::Off,
+                    ..opts.tier_options.clone()
+                },
+                ..opts.clone()
+            };
+            let mut report = match inner_opts.algorithm {
+                Algorithm::Interim => solve_impl(&diff, Some(&init_x), p, &inner_opts)?,
+                Algorithm::Filter => crate::filter::solve(&diff, Some(&init_x), p, &inner_opts)?,
+            };
+            report.x.truncate(orig_vars);
+            report.z_lower.truncate(orig_vars);
+            report.z_upper.truncate(orig_vars);
+            report.constraints.truncate(orig_cons);
+            report.lambda.truncate(orig_cons);
+            report.domain_guards = n_guards;
+            report
+        } else {
+            match opts.algorithm {
+                Algorithm::Interim => solve_impl(d, x0, p, opts)?,
+                Algorithm::Filter => crate::filter::solve(d, x0, p, opts)?,
+            }
+        }
+    } else {
+        match opts.algorithm {
+            Algorithm::Interim => solve_impl(d, x0, p, opts)?,
+            Algorithm::Filter => crate::filter::solve(d, x0, p, opts)?,
+        }
+    };
+    if !report.status.is_success()
+        && dims_ok
+        && opts.tier_options.auto_release != crate::tiered::EquationGiveUpPolicy::Off
+        && matches!(
+            report.status,
+            SolveStatus::LocallyInfeasible
+                | SolveStatus::RestorationFailed
+                | SolveStatus::LineSearchFailed
+                | SolveStatus::RegularizationFailed
+        )
+    {
+        return crate::tiered::solve_tiered_from(model, x0, p, opts, &opts.tier_options)
+            .map(|res| res.report);
+    }
+    Ok(report)
+}
+
 /// Solve the NLP defined by `d` with parameter values `p` using `opts.algorithm`, starting from the variables' initial
 /// values. Model errors (e.g. a domain error at the initial point) are returned as `Err`;
 /// solver failures are a non-success [`SolveStatus`] in the report.
 pub fn solve(d: &DiffModel, p: &[f64], opts: &SolveOptions) -> Result<SolveReport, ModelError> {
-    match opts.algorithm {
-        Algorithm::Interim => solve_impl(d, None, p, opts),
-        Algorithm::Filter => crate::filter::solve(d, None, p, opts),
-    }
+    solve_with_optional_guard(d, None, p, opts)
 }
 
 /// Like [`solve`], but starting from `x0` (all variables, in model order) instead of the
@@ -431,10 +531,7 @@ pub fn solve_from(
     p: &[f64],
     opts: &SolveOptions,
 ) -> Result<SolveReport, ModelError> {
-    match opts.algorithm {
-        Algorithm::Interim => solve_impl(d, Some(x0), p, opts),
-        Algorithm::Filter => crate::filter::solve(d, Some(x0), p, opts),
-    }
+    solve_with_optional_guard(d, Some(x0), p, opts)
 }
 
 fn solve_impl(
@@ -1018,5 +1115,7 @@ fn finish(
         solve_time: start.elapsed().as_secs_f64(),
         log,
         message,
+        domain_guards: 0,
+        released_equations: Vec::new(),
     }
 }

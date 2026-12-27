@@ -31,6 +31,7 @@ pub mod nlp;
 pub mod sequential;
 pub mod shooting;
 pub mod shooting_ocp;
+pub mod tiered;
 
 pub use bfgs::{HessianApproximation, DEFAULT_LBFGS_HISTORY};
 pub use ipm::{
@@ -38,3 +39,7 @@ pub use ipm::{
     SolveReport, SolveStatus,
 };
 pub use nlp::{ModelNlp, Nlp, RestorationNlp};
+pub use tiered::{
+    solve_tiered, solve_tiered_from, EquationGiveUpPolicy, ReleasedEquation, TierOptions,
+    TierStatus, TierStrategy, TieredSolveReport,
+};

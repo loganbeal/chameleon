@@ -11,6 +11,7 @@ use crate::raw::{
 };
 use gekko_rs_core::builder::origin;
 use gekko_rs_core::diag::{Diagnostic, ErrorKind, ModelError};
+use gekko_rs_core::domain_guard::{DomainGuardOptions, SqrtReformulation};
 use gekko_rs_core::grid_fit::smoothing_grid_spline;
 use gekko_rs_core::ids::{ExprId, VariableId};
 use gekko_rs_core::model::{
@@ -20,7 +21,9 @@ use gekko_rs_core::model::{
 use gekko_rs_core::transcribe::{replicate, transcribe, Transcription};
 use gekko_rs_core::{Func, Model, ModelBuilder, Table};
 use gekko_rs_solvers::minlp::{BranchMethod, MinlpOptions};
-use gekko_rs_solvers::{HessianApproximation, DEFAULT_LBFGS_HISTORY};
+use gekko_rs_solvers::{
+    EquationGiveUpPolicy, HessianApproximation, TierOptions, TierStrategy, DEFAULT_LBFGS_HISTORY,
+};
 use std::collections::{BTreeMap, HashMap};
 
 /// Why the model is being lowered; some checks only matter for solving.
@@ -986,6 +989,10 @@ fn define_entities(lw: &mut Lowering, raw: &RawModel, s: &Setting, ob: &Objects)
                 b.set_parameter_values(id, t);
             }
             b.set_parameter_role(id, ParameterRole::Decision(spec));
+            let dmc = dmc_solver_settings(raw);
+            if spec.kind == DecisionKind::Piecewise && !dmc.move_blocks.is_empty() {
+                b.set_parameter_move_blocks(id, dmc.move_blocks);
+            }
             if p.integer {
                 b.integer(PinTarget::Parameter(id));
             }
@@ -1046,17 +1053,25 @@ fn define_entities(lw: &mut Lowering, raw: &RawModel, s: &Setting, ob: &Objects)
             continue;
         }
         check_bounds_of(v, "variable", diags);
-        let id = b.variable(&v.name, value, v.lower, v.upper);
+        let ctrl = dynamic_control(raw, v, imode);
+        let (hard_lo, hard_hi) = if ctrl.as_ref().is_some_and(|c| c.tier.is_some()) {
+            // Tiered CV (CV.TIER >= 1): LOWER/UPPER become soft prioritized constraints at TIER
+            // rather than hard variable bounds that would make upsets infeasible.
+            (None, None)
+        } else {
+            (v.lower, v.upper)
+        };
+        let id = b.variable(&v.name, value, hard_lo, hard_hi);
         if v.integer {
             b.integer(PinTarget::Variable(id));
         }
         if let Some(t) = trajectory(v, arrays, n_pts, diags) {
             b.set_variable_values(id, t);
         }
-        if let (Some(spec), false) = (dynamic_control(raw, v, imode), dynamic) {
+        if let (Some(spec), false) = (ctrl, dynamic) {
             // IMODE 3: a CV with STATUS=1 adds its set-point terms at the one point (A-45).
             steady_control(b, &v.name, id, &spec);
-        } else if let Some(mut spec) = dynamic_control(raw, v, imode) {
+        } else if let Some(mut spec) = ctrl {
             // IMODE 6: a CV with STATUS=1 adds set-point objective terms.
             spec.bias = cv_bias(v, first_solve);
             if spec.tr_init == 1 && !first_solve && cold_start(raw) == 0 {
@@ -1309,10 +1324,24 @@ fn lower_equations(lw: &mut Lowering, raw: &RawModel, s: &Setting) {
         let rhs = resolve_ops(&eq.ops, eq.rhs, syms, b, &label, dynamic, true);
         match (lhs, rhs) {
             (Ok(l), Ok(r)) => {
+                let tier = eq.tier.filter(|&t| t >= 1);
+                if !(eq.weight.is_finite() && eq.weight > 0.0) {
+                    diags.push(
+                        Diagnostic::new(
+                            ErrorKind::InvalidModel,
+                            format!(
+                                "equation priority weight must be finite and positive, got {}",
+                                eq.weight
+                            ),
+                        )
+                        .entity(label.clone()),
+                    );
+                    continue;
+                }
                 let o = origin(label.clone(), None);
                 // Strict inequalities are treated as non-strict (assumption A-1, ADR-0008).
                 let upper = matches!(rel, Rel::Le | Rel::Lt);
-                if rel != Rel::Eq && ELASTIC_IMODES.contains(&s.imode) {
+                if tier.is_none() && rel != Rel::Eq && ELASTIC_IMODES.contains(&s.imode) {
                     if let Some((prod, up)) = product_row(b.model(), l, r, upper) {
                         let w = b.elastic_product(format!("{label}.elastic"), prod, up, o);
                         if s.arrays {
@@ -1321,11 +1350,14 @@ fn lower_equations(lw: &mut Lowering, raw: &RawModel, s: &Setting) {
                         continue;
                     }
                 }
-                match rel {
+                let cid = match rel {
                     Rel::Eq => b.equal(l, r, o),
                     Rel::Le | Rel::Lt => b.less_equal(l, r, o),
                     Rel::Ge | Rel::Gt => b.greater_equal(l, r, o),
                 };
+                if tier.is_some() {
+                    b.set_constraint_priority(cid, tier, eq.weight);
+                }
             }
             (l, r) => {
                 diags.extend(l.err());
@@ -1981,6 +2013,109 @@ pub fn hessian_approximation(raw: &RawModel) -> HessianApproximation {
     }
 }
 
+/// DMC, domain-protection, and tiered-priority settings parsed from `m.solver_options`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DmcSolverSettings {
+    /// Automatic numerical domain protection (`domain_guard on|off`; default `true`).
+    pub domain_guard: bool,
+    /// Domain protection options (`sqrt_reformulation guard|smooth`).
+    pub domain_guard_options: DomainGuardOptions,
+    /// Tiered constraint / equation give-up options (`tier_strategy`, `equation_give_up`).
+    pub tier_options: TierOptions,
+    /// Optional DMC control horizon `M` (`control_horizon M`) applied to piecewise MVs.
+    pub control_horizon: Option<usize>,
+    /// Optional non-uniform DMC move-blocking schedule (`move_blocking 1,1,2,4`).
+    pub move_blocks: Vec<usize>,
+    /// Optional warm-start initial barrier parameter (`warm_start_mu <val>`).
+    pub warm_start_mu: Option<f64>,
+}
+
+impl Default for DmcSolverSettings {
+    fn default() -> Self {
+        Self {
+            domain_guard: true,
+            domain_guard_options: DomainGuardOptions::default(),
+            tier_options: TierOptions::default(),
+            control_horizon: None,
+            move_blocks: Vec::new(),
+            warm_start_mu: None,
+        }
+    }
+}
+
+fn parse_move_blocks(spec: &str) -> Option<Vec<usize>> {
+    let mut blocks = Vec::new();
+    for part in spec.split(',') {
+        let n = part.trim().parse::<usize>().ok()?;
+        if n == 0 {
+            return None;
+        }
+        blocks.push(n);
+    }
+    (!blocks.is_empty()).then_some(blocks)
+}
+
+/// Parse DMC / domain-protection / tiered-priority entries from `m.solver_options`.
+pub fn dmc_solver_settings(raw: &RawModel) -> DmcSolverSettings {
+    let mut s = DmcSolverSettings::default();
+    for opt in &raw.solver_options {
+        let words: Vec<&str> = opt.split_whitespace().collect();
+        match words.as_slice() {
+            ["domain_guard", "on" | "1" | "true"] => s.domain_guard = true,
+            ["domain_guard", "off" | "0" | "false"] => s.domain_guard = false,
+            ["sqrt_reformulation", "guard"] => {
+                s.domain_guard_options.sqrt_reformulation = SqrtReformulation::BoundGuard;
+            }
+            ["sqrt_reformulation", "smooth"] => {
+                s.domain_guard_options.sqrt_reformulation = SqrtReformulation::SmoothAux;
+            }
+            ["tier_strategy", "auto"] => s.tier_options.strategy = TierStrategy::Auto,
+            ["tier_strategy", "iterative-release"] => {
+                s.tier_options.strategy = TierStrategy::IterativeRelease;
+            }
+            ["tier_strategy", "lexicographic"] => {
+                s.tier_options.strategy = TierStrategy::Lexicographic;
+            }
+            ["tier_strategy", "exact-penalty"] => {
+                s.tier_options.strategy = TierStrategy::ExactPenalty;
+            }
+            ["equation_give_up", "off" | "0" | "false"] => {
+                s.tier_options.auto_release = EquationGiveUpPolicy::Off;
+            }
+            ["equation_give_up", "inequalities"] => {
+                s.tier_options.auto_release = EquationGiveUpPolicy::Inequalities;
+            }
+            ["equation_give_up", "equations" | "on" | "1" | "true"] => {
+                s.tier_options.auto_release = EquationGiveUpPolicy::UserEquations;
+            }
+            ["equation_give_up", "all"] => {
+                s.tier_options.auto_release = EquationGiveUpPolicy::AllExceptImmutable;
+            }
+            ["control_horizon", v] => {
+                if let Ok(m) = v.parse::<usize>() {
+                    if m >= 1 {
+                        s.control_horizon = Some(m);
+                    }
+                }
+            }
+            ["move_blocking", v] => {
+                if let Some(blocks) = parse_move_blocks(v) {
+                    s.move_blocks = blocks;
+                }
+            }
+            ["warm_start_mu", v] => {
+                if let Ok(mu) = v.parse::<f64>() {
+                    if mu > 0.0 && mu.is_finite() {
+                        s.warm_start_mu = Some(mu);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    s
+}
+
 /// The branch-and-bound and NLP solver settings from `m.solver_options` (contracts A-39,
 /// ADR-0017, A-51), with the defaults of [`MinlpOptions`]. Any other string is reported in
 /// `diags`: unrecognized IPOPT/APOPT options are not forwarded.
@@ -1994,7 +2129,7 @@ pub fn minlp_settings(raw: &RawModel, diags: &mut Vec<Diagnostic>) -> MinlpOptio
                 "model.solver_options",
             )
             .entity("m.solver_options")
-            .remedy("the Rust solver reads only minlp_maximum_iterations, minlp_max_iter_with_int_sol, minlp_as_nlp, minlp_branch_method, minlp_integer_tol, minlp_gap_tol, minlp_print_level, nlp_maximum_iterations, hessian_approximation, limited_memory_max_history and the Rust-only minlp_root_starts, minlp_node_starts and nlp_starts")
+            .remedy("the Rust solver reads only minlp_maximum_iterations, minlp_max_iter_with_int_sol, minlp_as_nlp, minlp_branch_method, minlp_integer_tol, minlp_gap_tol, minlp_print_level, nlp_maximum_iterations, hessian_approximation, limited_memory_max_history, domain_guard, sqrt_reformulation, tier_strategy, equation_give_up, control_horizon, move_blocking, warm_start_mu and the Rust-only minlp_root_starts, minlp_node_starts and nlp_starts")
         };
         let count = |v: &str| {
             v.parse::<f64>()
@@ -2042,6 +2177,33 @@ pub fn minlp_settings(raw: &RawModel, diags: &mut Vec<Diagnostic>) -> MinlpOptio
             ["limited_memory_max_history", v] => match count(v) {
                 Some(_) => {}
                 None => diags.push(bad("expected a whole number ≥ 1")),
+            },
+            // DMC / numerical domain protection / tiered priorities (read by `dmc_solver_settings`).
+            ["domain_guard", "on" | "off" | "1" | "0" | "true" | "false"] => {}
+            ["domain_guard", _] => diags.push(bad("expected 'on' or 'off'")),
+            ["sqrt_reformulation", "guard" | "smooth"] => {}
+            ["sqrt_reformulation", _] => diags.push(bad("expected 'guard' or 'smooth'")),
+            ["tier_strategy", "auto" | "iterative-release" | "lexicographic" | "exact-penalty"] => {}
+            ["tier_strategy", _] => {
+                diags.push(bad(
+                    "expected 'auto', 'iterative-release', 'lexicographic' or 'exact-penalty'",
+                ))
+            }
+            ["equation_give_up", "off" | "0" | "false" | "inequalities" | "equations" | "on" | "1" | "true" | "all"] => {}
+            ["equation_give_up", _] => {
+                diags.push(bad("expected 'off', 'inequalities', 'equations', 'on' or 'all'"))
+            }
+            ["control_horizon", v] => match count(v) {
+                Some(_) => {}
+                None => diags.push(bad("expected a whole number ≥ 1")),
+            },
+            ["move_blocking", v] => match parse_move_blocks(v) {
+                Some(_) => {}
+                None => diags.push(bad("expected comma-separated positive integers, e.g. 1,1,2,4")),
+            },
+            ["warm_start_mu", v] => match positive(v) {
+                Some(_) => {}
+                None => diags.push(bad("expected a positive number")),
             },
             ["minlp_as_nlp", v @ ("0" | "1")] => o.relax = *v == "1",
             ["minlp_branch_method", v] => match *v {
@@ -3183,6 +3345,13 @@ fn dynamic_decision(raw: &RawModel, e: &RawEntity, imode: i64) -> Option<Decisio
         max_down: opt(e, "DMAXLO").map_or(dmax, big).min(dmax),
         cost: opt(e, "COST").unwrap_or(0.0),
         linear: kind == DecisionKind::Piecewise && mv_type_linear(raw, e),
+        control_horizon: if kind == DecisionKind::Piecewise {
+            dmc_solver_settings(raw).control_horizon
+        } else {
+            None
+        },
+        target: None,
+        target_weight: 0.0,
     })
 }
 
@@ -3242,6 +3411,9 @@ fn dynamic_control(raw: &RawModel, e: &RawEntity, imode: i64) -> Option<ControlS
             v
         }
     };
+    let tier = opt(e, "TIER")
+        .filter(|&v| v >= 1.0 && v.is_finite())
+        .map(|v| v.round() as u32);
     Some(ControlSpec {
         norm: if global(raw, "CV_TYPE").unwrap_or(1.0) == 2.0 {
             2
@@ -3264,6 +3436,17 @@ fn dynamic_control(raw: &RawModel, e: &RawEntity, imode: i64) -> Option<ControlS
         weight_slope: global(raw, "CV_WGT_SLOPE").unwrap_or(0.0),
         bias: 0.0,
         tr_start: None,
+        tier,
+        soft_lower: if tier.is_some() {
+            e.lower.map(inf).unwrap_or(f64::NEG_INFINITY)
+        } else {
+            f64::NEG_INFINITY
+        },
+        soft_upper: if tier.is_some() {
+            e.upper.map(inf).unwrap_or(f64::INFINITY)
+        } else {
+            f64::INFINITY
+        },
     })
 }
 
@@ -3273,7 +3456,48 @@ fn dynamic_control(raw: &RawModel, e: &RawEntity, imode: i64) -> Option<ControlS
 fn steady_control(b: &mut ModelBuilder, name: &str, id: VariableId, spec: &ControlSpec) {
     let y = b.var(id);
     let o = |what: &str, formula: &str| origin(format!("{name} {what}"), Some(formula));
-    if spec.norm == 2 {
+    if let Some(tier) = spec.tier.filter(|&t| t > 0) {
+        if spec.soft_lower.is_finite() || spec.soft_upper.is_finite() {
+            let _ = b.constrain_tiered(
+                y,
+                spec.soft_lower,
+                spec.soft_upper,
+                tier,
+                1.0,
+                o("limit", "TIER"),
+            );
+        }
+        if spec.norm == 1 {
+            if spec.sphi.is_finite() && spec.wsphi > 0.0 {
+                let _ = b.constrain_tiered(
+                    y,
+                    f64::NEG_INFINITY,
+                    spec.sphi,
+                    tier,
+                    spec.wsphi,
+                    o("SPHI band", "TIER"),
+                );
+            }
+            if spec.splo.is_finite() && spec.wsplo > 0.0 {
+                let _ = b.constrain_tiered(
+                    y,
+                    spec.splo,
+                    f64::INFINITY,
+                    tier,
+                    spec.wsplo,
+                    o("SPLO band", "TIER"),
+                );
+            }
+        } else if spec.wsp != 0.0 {
+            let sp = b.num(spec.sp);
+            let d = b.sub(y, sp);
+            let two = b.num(2.0);
+            let sq = b.pow(d, two);
+            let w = b.num(spec.wsp);
+            let t = b.mul(w, sq);
+            b.objective(t, Sense::Minimize, o("set point", "WSP (y - SP)^2"));
+        }
+    } else if spec.norm == 2 {
         if spec.wsp != 0.0 {
             let sp = b.num(spec.sp);
             let d = b.sub(y, sp);
@@ -3531,10 +3755,9 @@ fn cycled(
     e
 }
 
-/// IMODE 6: the bias of a CV, `MEAS − y(t_0)` when its measurement applies on this solve after
-/// the first (mpc_closedloop.py call 2: BIAS = 0.939413102 − 0.957254666 = −0.017841564), the
-/// given BIAS otherwise (the previous solve's, as GEKKO stores it; 0 by default, so a first
-/// solve's MEAS has no effect, A-22, A-26). `y(t_0)` is the shifted value.
+/// IMODE 6: the bias of a CV, `FSTATUS · (MEAS − y(t_0)) + (1 − FSTATUS) · BIAS` when its
+/// measurement applies on this solve after the first (reduces to `MEAS − y(t_0)` for FSTATUS = 1,
+/// and provides classic DMC/IMC exponential bias filtering for `0 < FSTATUS < 1`; A-22, A-26).
 fn cv_bias(e: &RawEntity, first_solve: bool) -> f64 {
     let given = opt(e, "BIAS").unwrap_or(0.0);
     if first_solve {
@@ -3545,8 +3768,9 @@ fn cv_bias(e: &RawEntity, first_solve: bool) -> f64 {
         RawValue::Array(a) => a.first().copied(),
         RawValue::Symbolic(_) => None,
     };
+    let alpha = fstatus(e).clamp(0.0, 1.0);
     match (meas_applies(e), y0) {
-        (Some(m), Some(y0)) => m - y0,
+        (Some(m), Some(y0)) => alpha * (m - y0) + (1.0 - alpha) * given,
         _ => given,
     }
 }
@@ -4143,6 +4367,8 @@ mod tests {
             lhs,
             rel: Some(rel),
             rhs,
+            tier: None,
+            weight: 1.0,
         }
     }
     fn tobj(sense: ObjSense, e: TExpr) -> RawObjective {
@@ -4300,6 +4526,8 @@ mod tests {
                 lhs: 0,
                 rel: None,
                 rhs: 0,
+                tier: None,
+                weight: 1.0,
             },
             teq(tdt("x"), Rel::Eq, tn(1.0)),
         ];
@@ -7841,6 +8069,8 @@ mod tests {
             lhs: 2,
             rel: Some(Rel::Eq),
             rhs: 3,
+            tier: None,
+            weight: 1.0,
         }];
         // minimize sin(v1) + (-v2)
         r.objectives = vec![RawObjective {
@@ -7877,6 +8107,8 @@ mod tests {
             lhs: 0,
             rel: None,
             rhs: 0,
+            tier: None,
+            weight: 1.0,
         }];
         let e = lowered_err(&r);
         assert!(has_entity(
@@ -7899,6 +8131,8 @@ mod tests {
             lhs: 2,
             rel: Some(Rel::Lt),
             rhs: 3,
+            tier: None,
+            weight: 1.0,
         }];
         let e = lowered_err(&r);
         assert!(has_entity(
@@ -7966,6 +8200,8 @@ mod tests {
             lhs: cur,
             rel: Some(Rel::Eq),
             rhs,
+            tier: None,
+            weight: 1.0,
         }];
         let m = lower(&r, LowerPurpose::Evaluate).unwrap();
         let c = CompiledModel::new(m).unwrap();
@@ -7973,5 +8209,228 @@ mod tests {
         let p = c.model().parameter_point().unwrap();
         let con = c.evaluate_constraints(&x, &p).unwrap();
         assert!((con[0] - 2.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn dmc_solver_options_are_parsed_and_validated() {
+        let mut r = base();
+        r.solver_options = vec![
+            "domain_guard off".into(),
+            "sqrt_reformulation smooth".into(),
+            "tier_strategy iterative-release".into(),
+            "equation_give_up on".into(),
+            "control_horizon 6".into(),
+            "move_blocking 1,1,2,4".into(),
+            "warm_start_mu 1e-4".into(),
+        ];
+        let mut diags = Vec::new();
+        minlp_settings(&r, &mut diags);
+        assert!(diags.is_empty(), "{diags:?}");
+        let s = dmc_solver_settings(&r);
+        assert!(!s.domain_guard);
+        assert_eq!(
+            s.domain_guard_options.sqrt_reformulation,
+            SqrtReformulation::SmoothAux
+        );
+        assert_eq!(s.tier_options.strategy, TierStrategy::IterativeRelease);
+        assert_eq!(
+            s.tier_options.auto_release,
+            EquationGiveUpPolicy::UserEquations
+        );
+        assert_eq!(s.control_horizon, Some(6));
+        assert_eq!(s.move_blocks, vec![1, 1, 2, 4]);
+        assert_eq!(s.warm_start_mu, Some(1e-4));
+
+        for (opt, expected) in [
+            ("equation_give_up off", EquationGiveUpPolicy::Off),
+            (
+                "equation_give_up inequalities",
+                EquationGiveUpPolicy::Inequalities,
+            ),
+            (
+                "equation_give_up equations",
+                EquationGiveUpPolicy::UserEquations,
+            ),
+            (
+                "equation_give_up all",
+                EquationGiveUpPolicy::AllExceptImmutable,
+            ),
+        ] {
+            let mut r_pol = base();
+            r_pol.solver_options = vec![opt.into()];
+            let mut d = Vec::new();
+            minlp_settings(&r_pol, &mut d);
+            assert!(d.is_empty(), "unexpected diagnostic for {opt:?}: {d:?}");
+            assert_eq!(
+                dmc_solver_settings(&r_pol).tier_options.auto_release,
+                expected
+            );
+        }
+
+        // Invalid values are rejected with diagnostics.
+        for bad in [
+            "domain_guard maybe",
+            "sqrt_reformulation cubic",
+            "tier_strategy greedy",
+            "equation_give_up random",
+            "control_horizon 0",
+            "move_blocking 1,0,2",
+            "warm_start_mu -1",
+        ] {
+            let mut r2 = base();
+            r2.solver_options = vec![bad.into()];
+            let mut d = Vec::new();
+            minlp_settings(&r2, &mut d);
+            assert!(!d.is_empty(), "expected diagnostic for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn cv_tier_lifts_bounds_to_prioritized_soft_constraints_and_fstatus_filters_bias() {
+        let mut r = base();
+        r.global_options.insert("IMODE".into(), OptionValue::Int(6));
+        r.global_options
+            .insert("CYCLECOUNT".into(), OptionValue::Int(1));
+        r.time = Some(vec![0.0, 1.0, 2.0, 3.0]);
+        let mut u = RawEntity {
+            name: "u".into(),
+            class: EntityClass::MV,
+            integer: false,
+            value: RawValue::Scalar(1.0),
+            change: RawChange::Unchanged,
+            lower: Some(0.0),
+            upper: Some(10.0),
+            options: BTreeMap::new(),
+        };
+        u.options.insert("STATUS".into(), OptionValue::Int(1));
+        let mut y = RawEntity {
+            name: "y".into(),
+            class: EntityClass::CV,
+            integer: false,
+            value: RawValue::Array(vec![10.0, 10.0, 10.0, 10.0]),
+            change: RawChange::Unchanged,
+            lower: Some(8.0),
+            upper: Some(12.0),
+            options: BTreeMap::new(),
+        };
+        y.options.insert("STATUS".into(), OptionValue::Int(1));
+        y.options.insert("TIER".into(), OptionValue::Int(1));
+        y.options.insert("FSTATUS".into(), OptionValue::Float(0.5));
+        y.options.insert("BIAS".into(), OptionValue::Float(2.0));
+        y.options.insert("MEAS".into(), OptionValue::Float(14.0));
+        r.parameters = vec![u];
+        r.variables = vec![y];
+        r.equations = vec![RawEquation {
+            ops: vec![RawOp::Name("y".into()), RawOp::Name("u".into())],
+            lhs: 0,
+            rel: Some(Rel::Eq),
+            rhs: 1,
+            tier: None,
+            weight: 1.0,
+        }];
+        r.solver_options = vec!["control_horizon 2".into()];
+
+        let (dyn_m, tr) = lower_dynamic_parts(&r, LowerPurpose::Solve).unwrap();
+        // Hard variable bounds omitted on tiered CV; soft tiered constraints emitted instead.
+        assert!(dyn_m.variables[VariableId(0)].lower.is_infinite());
+        assert!(dyn_m.variables[VariableId(0)].upper.is_infinite());
+        // Filtered bias: 0.5 * (14 - 10) + 0.5 * 2 = 3.0.
+        assert!((dyn_m.controls[0].spec.bias - 3.0).abs() < 1e-12);
+        assert_eq!(dyn_m.controls[0].spec.tier, Some(1));
+        // Transcribed model carries soft tiered constraints and honors control_horizon = 2.
+        assert!(tr.model.has_tiered_constraints());
+        let mv_ids = tr.decisions[0].as_ref().unwrap();
+        assert_eq!(
+            mv_ids[2], mv_ids[3],
+            "control_horizon = 2 holds u[2] at t_3"
+        );
+    }
+
+    #[test]
+    fn equation_tier_and_weight_lower_in_steady_and_dynamic_modes() {
+        // Steady-state IMODE 3 with explicit tiered equations.
+        let mut r = base();
+        r.global_options.insert("IMODE".into(), OptionValue::Int(3));
+        r.variables = vec![var("x", 1.0)];
+        let mut eq1 = teq(tid("x"), Rel::Ge, tn(5.0));
+        eq1.tier = Some(1);
+        eq1.weight = 4.0;
+        let mut eq2 = teq(tid("x"), Rel::Le, tn(2.0));
+        eq2.tier = Some(2);
+        eq2.weight = 0.5;
+        r.equations = vec![eq1, eq2];
+
+        let m = lower(&r, LowerPurpose::Solve).unwrap();
+        assert!(m.has_tiered_constraints());
+        assert_eq!(m.constraints[gekko_rs_core::EquationId(0)].tier(), Some(1));
+        assert!((m.constraints[gekko_rs_core::EquationId(0)].priority_weight - 4.0).abs() < 1e-12);
+        assert_eq!(m.constraints[gekko_rs_core::EquationId(1)].tier(), Some(2));
+        assert!((m.constraints[gekko_rs_core::EquationId(1)].priority_weight - 0.5).abs() < 1e-12);
+
+        // Invalid equation weight is rejected cleanly with InvalidModel.
+        let mut r_bad = r.clone();
+        r_bad.equations[0].weight = -1.0;
+        let err = lowered_err(&r_bad);
+        assert!(has_entity(
+            &err,
+            ErrorKind::InvalidModel,
+            "equation 1",
+            "priority weight"
+        ));
+
+        // Dynamic IMODE 6: equation tier propagates across every transcribed collocation node!
+        let mut rd = base();
+        rd.global_options
+            .insert("IMODE".into(), OptionValue::Int(6));
+        rd.time = Some(vec![0.0, 1.0, 2.0]);
+        let mut u = RawEntity {
+            name: "u".into(),
+            class: EntityClass::MV,
+            integer: false,
+            value: RawValue::Scalar(0.0),
+            change: RawChange::Unchanged,
+            lower: Some(0.0),
+            upper: Some(1.0),
+            options: BTreeMap::new(),
+        };
+        u.options.insert("STATUS".into(), OptionValue::Int(1));
+        let x = RawEntity {
+            name: "x".into(),
+            class: EntityClass::Var,
+            integer: false,
+            value: RawValue::Array(vec![0.0, 0.0, 0.0]),
+            change: RawChange::Unchanged,
+            lower: None,
+            upper: None,
+            options: BTreeMap::new(),
+        };
+        rd.parameters = vec![u];
+        rd.variables = vec![x];
+        let ode = teq(tdt("x"), Rel::Eq, tid("u"));
+        let mut soft_eq = teq(tid("x"), Rel::Ge, tn(5.0));
+        soft_eq.tier = Some(2);
+        soft_eq.weight = 2.5;
+        rd.equations = vec![ode, soft_eq];
+
+        let (_dyn_m, tr) = lower_dynamic_parts(&rd, LowerPurpose::Solve).unwrap();
+        assert!(tr.model.has_tiered_constraints());
+        let tiered_rows: Vec<_> = tr
+            .model
+            .constraints
+            .values()
+            .filter(|c| c.tier() == Some(2))
+            .collect();
+        assert!(
+            tiered_rows.len() >= 2,
+            "expected tiered equation replicated across dynamic horizon nodes, got {}",
+            tiered_rows.len()
+        );
+        assert!(tiered_rows
+            .iter()
+            .all(|c| (c.priority_weight - 2.5).abs() < 1e-12));
+        // ODE equation stays hard with ConstraintRole::Dynamics!
+        assert!(tr.model.constraints.values().any(|c| c.role
+            == gekko_rs_core::model::ConstraintRole::Dynamics
+            && c.tier().is_none()));
     }
 }

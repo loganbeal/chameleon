@@ -288,11 +288,33 @@ fn raw_equation_from_py(v: &Bound<'_, PyAny>) -> PyResult<RawEquation> {
         let rel_cow = s.to_cow()?;
         Some(rel_from_str(rel_cow.as_ref())?)
     };
+    let tier = match d.get_item("tier")? {
+        Some(t) if !t.is_none() => {
+            let v: i64 = t.extract()?;
+            if v < 0 {
+                return Err(PyValueError::new_err(format!(
+                    "equation tier must be a non-negative integer, got {v}"
+                )));
+            }
+            if v == 0 {
+                None
+            } else {
+                Some(v as u32)
+            }
+        }
+        _ => None,
+    };
+    let weight = match d.get_item("weight")? {
+        Some(w) if !w.is_none() => w.extract::<f64>()?,
+        _ => 1.0,
+    };
     Ok(RawEquation {
         ops: raw_ops_from_py(&item(d, "ops")?)?,
         lhs: item(d, "lhs")?.extract()?,
         rel,
         rhs: item(d, "rhs")?.extract()?,
+        tier,
+        weight,
     })
 }
 
@@ -502,6 +524,8 @@ pub struct PyCompiledModel {
     nlp_starts: usize,
     /// Lagrangian Hessian approximation from `m.solver_options`.
     hessian_approximation: HessianApproximation,
+    /// DMC, domain-protection, and tiered-priority settings from `m.solver_options`.
+    dmc: crate::lower::DmcSolverSettings,
     /// Remarks of the transcription (a tie dropped because both sides are one copy).
     notes: Vec<String>,
 }
@@ -1499,6 +1523,10 @@ impl PyCompiledModel {
                 linear_solver,
                 mu_strategy,
                 hessian_approximation,
+                domain_guard: self.dmc.domain_guard,
+                domain_guard_options: self.dmc.domain_guard_options,
+                warm_start_mu: self.dmc.warm_start_mu,
+                tier_options: self.dmc.tier_options.clone(),
             };
             let mut stats = None;
             let mut costates: Vec<Vec<f64>> = Vec::new();
@@ -1583,6 +1611,18 @@ impl PyCompiledModel {
             d.set_item("complementarity", r.complementarity)?;
             d.set_item("scaled_error", r.scaled_error)?;
             d.set_item("solve_time", r.solve_time)?;
+            d.set_item("domain_guards", r.domain_guards)?;
+            let released = PyList::empty(py);
+            for eq in &r.released_equations {
+                let item = PyDict::new(py);
+                item.set_item("constraint_index", eq.constraint_index)?;
+                item.set_item("label", &eq.label)?;
+                item.set_item("tier", eq.tier)?;
+                item.set_item("release_step", eq.release_step)?;
+                item.set_item("violation", eq.violation)?;
+                released.append(item)?;
+            }
+            d.set_item("released_equations", released)?;
             let hess_label = match opts.hessian_approximation {
                 HessianApproximation::Exact => "exact",
                 HessianApproximation::LimitedMemory { .. } => "limited-memory",
@@ -1697,6 +1737,7 @@ fn compile_raw(
         let minlp = minlp_settings(&raw, &mut Vec::new());
         let nlp_starts = crate::lower::nlp_starts(&raw);
         let hessian_approximation = crate::lower::hessian_approximation(&raw);
+        let dmc = crate::lower::dmc_solver_settings(&raw);
         let purpose = self::purpose(purpose)?;
         // IMODE 8 and 9 build the IMODE 5 and 6 problems on the grid points (NODES = 2) and
         // solve them by shooting (shooting.md §5, A-36).
@@ -2019,6 +2060,7 @@ fn compile_raw(
             minlp,
             nlp_starts,
             hessian_approximation,
+            dmc,
             notes,
         })
     })

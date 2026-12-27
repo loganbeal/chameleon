@@ -285,6 +285,9 @@ mod tests {
             max_down: f64::INFINITY,
             cost: 0.0,
             linear: false,
+            control_horizon: None,
+            target: None,
+            target_weight: 0.0,
         };
         let src = forced_decay(Values::Scalar(0.5), Some(ParameterRole::Decision(spec)));
         let time = [0.0, 0.5, 1.0, 2.0];

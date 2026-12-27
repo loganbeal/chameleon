@@ -362,11 +362,21 @@ fn interim_line_search_backs_off_from_a_log_domain_error() {
     let f = b.sub(y, t);
     b.objective(f, Sense::Minimize, origin("objective", None));
     let d = DiffModel::new(CompiledModel::new(b.finish()).unwrap());
-    let r = solve(&d, &[], &opts(Algorithm::Interim)).unwrap();
+    let raw_interim = SolveOptions {
+        domain_guard: false,
+        ..opts(Algorithm::Interim)
+    };
+    let r = solve(&d, &[], &raw_interim).unwrap();
     assert_eq!(r.status, SolveStatus::Converged, "{}", r.message);
     assert!((r.x[0] - 3.0).abs() < 1e-5, "{:?}", r.x);
     assert!((r.objective - (3.0 - 3.0 * 3.0f64.ln())).abs() < 1e-8);
     assert!(r.log.iter().any(|l| l.ls_trials >= 1), "{:?}", r.log);
+
+    // With standard domain protection (default), y >= 0 keeps every step in domain with 0 backtracks.
+    let rg = solve(&d, &[], &opts(Algorithm::Interim)).unwrap();
+    assert_eq!(rg.status, SolveStatus::Converged, "{}", rg.message);
+    assert!((rg.x[0] - 3.0).abs() < 1e-5, "{:?}", rg.x);
+    assert!(rg.log.iter().all(|l| l.ls_trials == 0), "{:?}", rg.log);
 }
 
 // ---- derivative evaluation errors --------------------------------------------------------------
@@ -411,11 +421,21 @@ fn constraint_derivative_error_at_the_start_is_an_evaluation_error() {
     let f = b.mul(d, d);
     b.objective(f, Sense::Minimize, origin("objective", None));
     let d = DiffModel::new(CompiledModel::new(b.finish()).unwrap());
-    let e = solve(&d, &[], &SolveOptions::default()).unwrap_err();
+    let raw_opts = SolveOptions {
+        domain_guard: false,
+        ..SolveOptions::default()
+    };
+    let e = solve(&d, &[], &raw_opts).unwrap_err();
     assert_eq!(
         e.kind(),
         gekko_rs_core::diag::ErrorKind::DomainEvaluationError,
         "{e}"
     );
     assert!(e.to_string().contains("non-finite derivative"), "{e}");
+
+    // With standard domain protection (default), the model converges cleanly to u = 1.
+    let rg = solve(&d, &[], &SolveOptions::default()).unwrap();
+    assert_eq!(rg.status, SolveStatus::Converged, "{}", rg.message);
+    assert!((rg.x[0] - 1.0).abs() < 1e-5, "{:?}", rg.x);
+    assert_eq!(rg.domain_guards, 1);
 }

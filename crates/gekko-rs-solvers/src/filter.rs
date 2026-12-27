@@ -2127,7 +2127,7 @@ fn solve_once(
     let start = Instant::now();
     let mut nlp = ModelNlp::new(d, p, x0)?;
     let mut z = nlp.initial();
-    if warm.is_some() {
+    if warm.is_some() || opts.warm_start_mu.is_some() {
         push_inside_by(
             &mut z,
             nlp.lower(),
@@ -2162,7 +2162,7 @@ fn solve_once(
     // Warm start (review O-05): multipliers of the previous round, in this round's objective
     // scale, kept at least μ₀/gap so that the start is well centred.
     let mut lambda0 = None;
-    let mut mu0 = MU0;
+    let mut mu0 = opts.warm_start_mu.unwrap_or(MU0);
     if let Some(w) = warm {
         let os = nlp.obj_scale;
         let (lo, hi) = (nlp.lower().to_vec(), nlp.upper().to_vec());
@@ -2292,6 +2292,8 @@ fn solve_once(
         solve_time: start.elapsed().as_secs_f64(),
         log: ctx.log,
         message,
+        domain_guards: 0,
+        released_equations: Vec::new(),
     })
 }
 

@@ -2350,6 +2350,8 @@ fn solve_once(
         solve_time: started.elapsed().as_secs_f64(),
         log: rep.log,
         message,
+        domain_guards: 0,
+        released_equations: Vec::new(),
     };
     Ok(ShootingSolve {
         report,
@@ -2380,6 +2382,9 @@ mod tests {
             max_down: f64::INFINITY,
             cost: 0.0,
             linear: false,
+            control_horizon: None,
+            target: None,
+            target_weight: 0.0,
         }
     }
 

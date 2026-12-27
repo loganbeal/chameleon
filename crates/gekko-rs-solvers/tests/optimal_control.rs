@@ -19,6 +19,9 @@ fn spec(kind: DecisionKind) -> DecisionSpec {
         max_up: f64::INFINITY,
         max_down: f64::INFINITY,
         cost: 0.0,
+        control_horizon: None,
+        target: None,
+        target_weight: 0.0,
     }
 }
 

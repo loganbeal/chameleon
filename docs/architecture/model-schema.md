@@ -25,7 +25,7 @@ RawModel
 ├── parameters:    [ RawEntity ]          # Param / FV / MV, declaration order
 ├── variables:     [ RawEntity ]          # Var / SV / CV, declaration order
 ├── intermediates: [ RawIntermediate { name, expr: RawExpr } ]
-├── equations:     [ RawEquation ]        # { ops, lhs, rel, rhs } (direct AST, ADR-0018)
+├── equations:     [ RawEquation ]        # { ops, lhs, rel, rhs, tier?, weight? } (direct AST, ADR-0018)
 ├── objectives:    [ RawObjective ]       # { sense, ops, root } (direct AST, ADR-0018)
 ├── connections:   [ String ]             # verbatim
 ├── objects:       [ String ]             # verbatim "name = type(args)"
@@ -44,7 +44,7 @@ RawOp (topologically ordered; child indices < current index)
 └── Rel(Rel, usize, usize)                # ("rel", "="|"<"|"<="|">"|">=", int, int) — rejected in expressions
 
 RawExpr      = { ops: [RawOp], root: usize }
-RawEquation  = { ops: [RawOp], lhs: usize, rel: Option<Rel>, rhs: usize }
+RawEquation  = { ops: [RawOp], lhs: usize, rel: Option<Rel>, rhs: usize, tier?: Option<u32>, weight?: f64 }
 RawObjective = { sense: Minimize | Maximize, ops: [RawOp], root: usize }
 
 RawEntity

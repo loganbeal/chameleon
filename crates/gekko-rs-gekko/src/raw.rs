@@ -75,6 +75,10 @@ pub struct RawExpr {
     pub root: usize,
 }
 
+fn default_equation_weight() -> f64 {
+    1.0
+}
+
 /// Equation or inequality represented directly as an AST (`lhs REL rhs`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RawEquation {
@@ -86,6 +90,14 @@ pub struct RawEquation {
     pub rel: Option<Rel>,
     /// Right-hand side root index (unused when `rel` is `None`).
     pub rhs: usize,
+    /// Optional DMC give-up priority tier (`None` or `Some(0)` = hard constraint; `Some(k)` for
+    /// `k >= 1` = soft priority tier where `1` is highest soft priority and larger numbers are
+    /// released first).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<u32>,
+    /// Relative violation weight within the same priority tier (default `1.0`).
+    #[serde(default = "default_equation_weight")]
+    pub weight: f64,
 }
 
 /// Objective represented directly as an AST (`sense expr`).
@@ -319,6 +331,8 @@ mod tests {
             lhs: 0,
             rel: Some(Rel::Eq),
             rhs: 1,
+            tier: Some(2),
+            weight: 3.5,
         };
         let je = serde_json::to_string(&eq).unwrap();
         assert_eq!(serde_json::from_str::<RawEquation>(&je).unwrap(), eq);

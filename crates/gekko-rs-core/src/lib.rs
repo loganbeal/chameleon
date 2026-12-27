@@ -19,6 +19,8 @@ pub mod builder;
 pub mod compile;
 pub mod dae;
 pub mod diag;
+pub mod dmc;
+pub mod domain_guard;
 pub mod expr;
 pub mod grid_fit;
 pub mod ids;
@@ -29,6 +31,11 @@ pub mod transcribe;
 pub use builder::ModelBuilder;
 pub use compile::{CompiledModel, TapeOp, Workspace};
 pub use diag::{Diagnostic, ErrorKind, ModelError};
+pub use dmc::{fopdt_step_response, DmcCv, DmcModel, DmcMv, DmcSpec, DmcState};
+pub use domain_guard::{
+    needs_domain_guard, protect_domains, DomainGuardKind, DomainGuardOptions, DomainGuardRecord,
+    ProtectedModel, SqrtReformulation,
+};
 pub use expr::{BinaryOp, ExprArena, Func, Node, UnaryOp};
 pub use ids::*;
 pub use model::Model;

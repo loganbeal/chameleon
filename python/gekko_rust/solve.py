@@ -76,6 +76,8 @@ class RustSolveResult:
         self.dual_infeasibility: float = report["dual_infeasibility"]
         self.complementarity: float = report["complementarity"]
         self.scaled_error: float = report["scaled_error"]
+        self.domain_guards: int = int(report.get("domain_guards", 0))
+        self.released_equations: list = list(report.get("released_equations", []))
         self.x: list = list(report["x"])
         self.variable_names: list = list(compiled.variable_names)
         self.aliases: list = [tuple(a) for a in compiled.aliases]
@@ -233,6 +235,8 @@ def _print_log(res: RustSolveResult, compiled: Any) -> None:
     print(f" Primal infeas: {res.primal_infeasibility:.3e}")
     print(f" Dual infeas:   {res.dual_infeasibility:.3e}")
     print(f" Solve time:    {res.solve_time:.4f} s")
+    if res.released_equations:
+        print(f" Released eqs:  {len(res.released_equations)}")
     print("-" * 74)
 
 

@@ -101,6 +101,12 @@ pub struct ModelNlp<'a> {
     /// Weight ρ of the complementarity penalty `ρ Σ w` added to the scaled objective
     /// (docs/numerical/complementarity.md); 0 leaves the objective alone.
     pub(crate) penalty_weight: f64,
+    /// True once `buf_jac` holds the exact constant Jacobian of a linear-constraint model.
+    jac_cached: bool,
+    /// True once `buf_hess_unit` holds the exact constant unit-scaled objective Hessian `∇²f` of
+    /// a QP/LP model (`d.is_qp()`).
+    hess_cached: bool,
+    buf_hess_unit: Vec<f64>,
 }
 
 impl<'a> ModelNlp<'a> {
@@ -206,10 +212,41 @@ impl<'a> ModelNlp<'a> {
                 .filter_map(|c| col_of_x[c.slot.index()])
                 .collect(),
             penalty_weight: 0.0,
+            jac_cached: false,
+            hess_cached: false,
+            buf_hess_unit: Vec::new(),
         };
-        // Slacks start at c(x0).
+        // Slacks start at c(x0). If x0 lies on or outside a variable bound (for example x = 0
+        // with x >= 0 inside log(x)), nudge the free primal variables strictly inside their
+        // bounds before initializing inequality slacks so a domain-guarded variable never faults
+        // at iteration 0.
         let x = s.x_of(&s.z0.clone());
-        let c = d.compiled().evaluate_constraints(&x, p)?;
+        let c = match d.compiled().evaluate_constraints(&x, p) {
+            Ok(c) => c,
+            Err(first_err) => {
+                let n_free = s.free.len();
+                let mut nudged = false;
+                for k in 0..n_free {
+                    let (l, u) = (s.lo[k], s.hi[k]);
+                    let v = s.z0[k];
+                    if (l.is_finite() && v <= l) || (u.is_finite() && v >= u) {
+                        s.z0[k] = match (l.is_finite(), u.is_finite()) {
+                            (true, true) => 0.5 * (l + u),
+                            (true, false) => l + 1e-2 * l.abs().max(1.0),
+                            (false, true) => u - 1e-2 * u.abs().max(1.0),
+                            (false, false) => v,
+                        };
+                        nudged = true;
+                    }
+                }
+                if nudged {
+                    let x2 = s.x_of(&s.z0.clone());
+                    d.compiled().evaluate_constraints(&x2, p)?
+                } else {
+                    return Err(first_err);
+                }
+            }
+        };
         for r in 0..c.len() {
             if let Some(k) = s.slack_of[r] {
                 s.z0[k] = c[r];
@@ -316,16 +353,31 @@ impl Nlp for ModelNlp<'_> {
     }
     fn jacobian(&mut self, z: &[f64], g: &mut [f64], vals: &mut [f64]) -> Result<(), ModelError> {
         self.fill_x(z);
-        self.d.jacobian_values(
-            &self.buf_x,
-            &self.p,
-            &mut self.ws,
-            &mut self.buf_c,
-            &mut self.buf_jac,
-        )?;
-        let c = std::mem::take(&mut self.buf_c);
-        self.residuals_from_c(z, &c, g);
-        self.buf_c = c;
+        if self.jac_cached {
+            let mut c = std::mem::take(&mut self.buf_c);
+            let r = self
+                .d
+                .constraint_values(&self.buf_x, &self.p, &mut self.ws, &mut c);
+            if r.is_ok() {
+                self.residuals_from_c(z, &c, g);
+            }
+            self.buf_c = c;
+            r?;
+        } else {
+            self.d.jacobian_values(
+                &self.buf_x,
+                &self.p,
+                &mut self.ws,
+                &mut self.buf_c,
+                &mut self.buf_jac,
+            )?;
+            let c = std::mem::take(&mut self.buf_c);
+            self.residuals_from_c(z, &c, g);
+            self.buf_c = c;
+            if self.d.has_linear_constraints() {
+                self.jac_cached = true;
+            }
+        }
         for (v, src) in vals.iter_mut().zip(&self.jac_src) {
             *v = match src {
                 Some(k) => self.buf_jac[*k],
@@ -350,6 +402,27 @@ impl Nlp for ModelNlp<'_> {
         lambda: &[f64],
         vals: &mut [f64],
     ) -> Result<(), ModelError> {
+        if self.d.is_qp() {
+            if !self.hess_cached {
+                self.fill_x(z);
+                let zeros = vec![0.0; lambda.len()];
+                self.buf_hess_unit.resize(self.buf_hess.len(), 0.0);
+                self.d.hessian_values(
+                    &self.buf_x,
+                    &self.p,
+                    1.0,
+                    &zeros,
+                    &mut self.ws,
+                    &mut self.buf_hess_unit,
+                )?;
+                self.hess_cached = true;
+            }
+            let factor = sigma * self.obj_scale;
+            for (v, &k) in vals.iter_mut().zip(&self.hess_src) {
+                *v = factor * self.buf_hess_unit[k];
+            }
+            return Ok(());
+        }
         self.fill_x(z);
         self.d.hessian_values(
             &self.buf_x,

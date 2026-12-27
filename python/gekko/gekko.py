@@ -35,13 +35,15 @@ def _try(o):
 
 #%% Equation and Objective Classes, storing AST expressions directly
 class EquationObj(object):
-    def __init__(self, value):
+    def __init__(self, value, tier=None, weight=1.0):
         if isinstance(value, GK_Operators):
             self.expr = value
             self._value = None
         else:
             self.expr = None
             self._value = str(value)
+        self.tier = tier
+        self.weight = weight
 
     @property
     def value(self):
@@ -252,22 +254,30 @@ class GEKKO(object):
         self._inter_equations.append(equation)
         return inter
 
-    def Equation(self,equation):
+    def Equation(self,equation,tier=None,weight=1.0):
         if (type(equation) is list) or (type(equation) is tuple):
             l = []
-            for eq in equation:
-                eo = self.Equation(eq)
+            per_tier = isinstance(tier, (list, tuple)) and len(tier) == len(equation)
+            per_weight = isinstance(weight, (list, tuple)) and len(weight) == len(equation)
+            for idx, eq in enumerate(equation):
+                t = tier[idx] if per_tier else tier
+                w = weight[idx] if per_weight else weight
+                eo = self.Equation(eq, tier=t, weight=w)
                 l.append(eo)
             return l
         else:
-            EqObj = EquationObj(equation)
+            EqObj = EquationObj(equation, tier=tier, weight=weight)
             self._equations.append(EqObj)
             return EqObj
 
-    def Equations(self,eqs):
+    def Equations(self,eqs,tier=None,weight=1.0):
         l = []
-        for eq in eqs:
-            eo = self.Equation(eq)
+        per_tier = isinstance(tier, (list, tuple)) and len(tier) == len(eqs)
+        per_weight = isinstance(weight, (list, tuple)) and len(weight) == len(eqs)
+        for idx, eq in enumerate(eqs):
+            t = tier[idx] if per_tier else tier
+            w = weight[idx] if per_weight else weight
+            eo = self.Equation(eq, tier=t, weight=w)
             l.append(eo)
         return l
 

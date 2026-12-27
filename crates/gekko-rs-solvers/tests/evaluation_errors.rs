@@ -60,6 +60,7 @@ fn infinite_derivative_at_trial_point_shortens_the_step() {
         let p = d.compiled().model().parameter_point().unwrap();
         let opts = SolveOptions {
             linear_solver,
+            domain_guard: false,
             ..SolveOptions::default()
         };
         let r = solve(&d, &p, &opts).expect("a derivative error must not end the solve");

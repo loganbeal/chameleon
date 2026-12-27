@@ -91,6 +91,17 @@ pub struct DecisionSpec {
     /// `t_k` (A-15, A-18); `true`: the value moves linearly from `u_{k−1}` to `u_k` inside it
     /// (MV_TYPE = 1, A-18).
     pub linear: bool,
+    /// Optional DMC control horizon `M` (number of steps from `t_1` over which the MV may move;
+    /// held constant for `k > M`). `None` allows moves over the full prediction horizon.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub control_horizon: Option<usize>,
+    /// Optional DMC Ideal Resting Value (IRV) target `u_ref` for resolving excess MV degrees of
+    /// freedom with quadratic weight [`Self::target_weight`].
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub target: Option<f64>,
+    /// Quadratic weight on `(u_k − target)²` when [`Self::target`] is `Some`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub target_weight: f64,
 }
 
 /// See [`DecisionSpec::kind`].
@@ -148,6 +159,16 @@ pub struct ControlSpec {
     /// [`crate::transcribe::Transcription::references`]; A-28). `None` starts them at the value
     /// at `t_0`, as `tr_init = 2` always does.
     pub tr_start: Option<[f64; 3]>,
+    /// Optional DMC priority tier (`GEKKO CV.TIER`, `1` = highest soft priority, larger = lower
+    /// priority). `None` or `Some(0)` uses standard weighted CV objectives without give-up order.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub tier: Option<u32>,
+    /// Soft lower limit enforced at [`Self::tier`] across the control window (`-inf` if none).
+    #[cfg_attr(feature = "serde", serde(default = "neg_inf"))]
+    pub soft_lower: f64,
+    /// Soft upper limit enforced at [`Self::tier`] across the control window (`+inf` if none).
+    #[cfg_attr(feature = "serde", serde(default = "pos_inf"))]
+    pub soft_upper: f64,
 }
 
 /// A controlled variable: a variable with a set-point objective.
@@ -344,6 +365,11 @@ pub struct Parameter {
     /// [`DecisionSpec::linear`].
     #[cfg_attr(feature = "serde", serde(default))]
     pub linear: bool,
+    /// Optional non-uniform DMC move-blocking schedule (block lengths in grid steps, e.g.
+    /// `[1, 1, 2, 4, 8]`) for a piecewise decision parameter. Empty uses uniform
+    /// [`DecisionSpec::step`].
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub move_blocks: Vec<usize>,
 }
 
 impl Parameter {
@@ -384,6 +410,51 @@ pub struct Origin {
     pub source: Option<String>,
 }
 
+#[cfg(feature = "serde")]
+fn default_priority_weight() -> f64 {
+    1.0
+}
+
+#[cfg(feature = "serde")]
+fn neg_inf() -> f64 {
+    f64::NEG_INFINITY
+}
+
+#[cfg(feature = "serde")]
+fn pos_inf() -> f64 {
+    f64::INFINITY
+}
+
+/// Structural role of a constraint, used by iterative give-up recovery to distinguish
+/// immutable numerical/physical laws from releasable user equations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum ConstraintRole {
+    /// User-defined equation or inequality (releasable in give-up order).
+    #[default]
+    User,
+    /// Controlled-variable operating limit or dead-band constraint (`CV.TIER` / DMC CV zone).
+    ControlLimit,
+    /// Process dynamics equation (differential ODE row or DMC prediction/accumulator).
+    Dynamics,
+    /// Physical actuator move-rate limit (`DMAX`, `DMAXHI`, `DMAXLO`); never auto-released.
+    MoveLimit,
+    /// Orthogonal collocation integration row; never auto-released.
+    Collocation,
+    /// Automatic numerical domain guard equality (`__domain_guard_*`); never auto-released.
+    DomainGuard,
+}
+
+impl ConstraintRole {
+    /// True if this constraint must never be released by automatic give-up recovery.
+    pub fn is_immutable(self) -> bool {
+        matches!(
+            self,
+            ConstraintRole::DomainGuard | ConstraintRole::Collocation | ConstraintRole::MoveLimit
+        )
+    }
+}
+
 /// A constraint `lower <= expr <= upper` (ADR-0008).
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -396,12 +467,32 @@ pub struct Constraint {
     pub upper: f64,
     /// Provenance.
     pub origin: Origin,
+    /// DMC give-up priority tier: `None` or `Some(0)` is a hard constraint (never relaxed);
+    /// `Some(k)` with `k >= 1` is a soft constraint at tier `k` (smaller `k` = higher priority).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub priority: Option<u32>,
+    /// Relative weight within the constraint's priority tier (default `1.0`).
+    #[cfg_attr(feature = "serde", serde(default = "default_priority_weight"))]
+    pub priority_weight: f64,
+    /// Structural role of this constraint for automatic iterative give-up recovery.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub role: ConstraintRole,
 }
 
 impl Constraint {
     /// True for equality constraints.
     pub fn is_equality(&self) -> bool {
         self.lower == self.upper
+    }
+
+    /// Priority tier (`>= 1`) if this constraint is soft/prioritized, or `None` if hard.
+    pub fn tier(&self) -> Option<u32> {
+        self.priority.filter(|&p| p > 0)
+    }
+
+    /// True if this constraint participates in tiered give-up relaxation.
+    pub fn is_soft(&self) -> bool {
+        self.tier().is_some()
     }
 }
 
@@ -483,5 +574,10 @@ impl Model {
             .values()
             .map(|p| p.values.scalar())
             .collect()
+    }
+
+    /// True if any constraint in the model carries a soft priority tier (`tier >= 1`).
+    pub fn has_tiered_constraints(&self) -> bool {
+        self.constraints.values().any(Constraint::is_soft)
     }
 }

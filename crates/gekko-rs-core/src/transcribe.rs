@@ -336,16 +336,45 @@ pub fn transcribe(src: &Model, time: &[f64], nodes: usize) -> Result<Transcripti
         let ids = match spec.kind {
             DecisionKind::Constant => vec![b.variable(p.name.clone(), v0, lo, hi); np],
             DecisionKind::Piecewise => {
-                // u at t_0 is the current value (fixed); a move is allowed at t_1 and then every
-                // `step` steps, otherwise the previous value is held.
-                let step = spec.step.max(1);
+                // u at t_0 is the current value (fixed).
+                // Blocking priority: explicit non-uniform `move_blocks`, else uniform `step`
+                // bounded by optional `control_horizon` M (classic DMC: hold u_M for k > M).
                 let mut ids = vec![b.variable(format!("{}[0]", p.name), v0, Some(v0), Some(v0))];
-                for k in 1..np {
-                    if (k - 1) % step == 0 {
-                        let vk = value_at(&p.values, k, np, &what)?;
-                        ids.push(b.variable(format!("{}[{k}]", p.name), vk, lo, hi));
-                    } else {
-                        ids.push(ids[k - 1]);
+                if !p.move_blocks.is_empty() {
+                    let mut move_steps = vec![false; np];
+                    let mut cur = 1usize;
+                    for &len in &p.move_blocks {
+                        let len = len.max(1);
+                        if cur < np {
+                            move_steps[cur] = true;
+                        }
+                        cur = cur.saturating_add(len);
+                    }
+                    let max_step = spec
+                        .control_horizon
+                        .map(|m| m.max(1).min(np - 1))
+                        .unwrap_or(np - 1);
+                    for k in 1..np {
+                        if k == 1 || (k <= max_step && move_steps[k]) {
+                            let vk = value_at(&p.values, k, np, &what)?;
+                            ids.push(b.variable(format!("{}[{k}]", p.name), vk, lo, hi));
+                        } else {
+                            ids.push(ids[k - 1]);
+                        }
+                    }
+                } else {
+                    let step = spec.step.max(1);
+                    let max_step = spec
+                        .control_horizon
+                        .map(|m| m.max(1).min(np - 1))
+                        .unwrap_or(np - 1);
+                    for k in 1..np {
+                        if k <= max_step && (k - 1) % step == 0 {
+                            let vk = value_at(&p.values, k, np, &what)?;
+                            ids.push(b.variable(format!("{}[{k}]", p.name), vk, lo, hi));
+                        } else {
+                            ids.push(ids[k - 1]);
+                        }
                     }
                 }
                 ids
@@ -374,12 +403,13 @@ pub fn transcribe(src: &Model, time: &[f64], nodes: usize) -> Result<Transcripti
             let scale = (time[k] - time[k - 1]) / (time[1] - time[0]);
             let (max_up, max_down) = (spec.max_up * scale, spec.max_down * scale);
             if max_up.is_finite() || max_down.is_finite() {
-                b.constrain(
+                let row = b.constrain(
                     delta,
                     -max_down,
                     max_up,
                     origin(format!("{label} limit"), Some("DMAX")),
                 )?;
+                b.set_constraint_role(row, crate::model::ConstraintRole::MoveLimit);
             }
             if spec.move_cost != 0.0 {
                 let w = b.num(spec.move_cost * (1.0 + spec.move_cost_slope * (k as f64 - 1.0)));
@@ -433,6 +463,24 @@ pub fn transcribe(src: &Model, time: &[f64], nodes: usize) -> Result<Transcripti
                     Sense::Minimize,
                     origin(format!("{} cost [{k}]", p.name), Some("COST")),
                 );
+            }
+        }
+        if let Some(target) = spec.target {
+            if spec.target_weight > 0.0 && target.is_finite() {
+                for (k, &id) in ids.iter().enumerate().skip(1) {
+                    let u = b.var(id);
+                    let tr = b.num(target);
+                    let diff = b.sub(u, tr);
+                    let two = b.num(2.0);
+                    let sq = b.pow(diff, two);
+                    let w = b.num(spec.target_weight);
+                    let term = b.mul(w, sq);
+                    b.objective(
+                        term,
+                        Sense::Minimize,
+                        origin(format!("{} irv [{k}]", p.name), Some("IRV")),
+                    );
+                }
             }
         }
         decisions.push(Some(ids));
@@ -523,9 +571,24 @@ pub fn transcribe(src: &Model, time: &[f64], nodes: usize) -> Result<Transcripti
                         Some(&format!("NODES={nodes}")),
                     ),
                 );
+                b.set_constraint_role(row, crate::model::ConstraintRole::Collocation);
                 dae_rows.push(row);
             }
         }
+    }
+
+    // Identify which source expressions contain a time derivative (`Node::Deriv`) so transcribed
+    // ODE equalities can be tagged as `ConstraintRole::Dynamics`.
+    let mut has_deriv = vec![false; src.exprs.len()];
+    for (i, node) in src.exprs.nodes().iter().enumerate() {
+        has_deriv[i] = match *node {
+            Node::Deriv(_) => true,
+            Node::Const(_) | Node::Var(_) | Node::Param(_) => false,
+            Node::Unary(_, a) | Node::Call(_, a) | Node::Table1(_, a) => has_deriv[a.index()],
+            Node::Binary(_, a, c) | Node::Table2(_, a, c) => {
+                has_deriv[a.index()] || has_deriv[c.index()]
+            }
+        };
     }
 
     // ---- model equations, objectives and intermediates at each node --------------------------
@@ -613,7 +676,18 @@ pub fn transcribe(src: &Model, time: &[f64], nodes: usize) -> Result<Transcripti
                             c.origin.source.as_deref(),
                         ),
                     )?;
-                    if c.is_equality() {
+                    let role = if c.role == crate::model::ConstraintRole::User
+                        && c.is_equality()
+                        && has_deriv[c.expr.index()]
+                    {
+                        crate::model::ConstraintRole::Dynamics
+                    } else {
+                        c.role
+                    };
+                    b.set_constraint_role(row, role);
+                    if c.is_soft() {
+                        b.set_constraint_priority(row, c.priority, c.priority_weight);
+                    } else if c.is_equality() {
                         dae_rows.push(row);
                     }
                 }
@@ -1499,7 +1573,67 @@ fn control_terms(
         // CV_WGT_SLOPE adds s · index to the weights; interior nodes of step k use k − 1 (A-42).
         let add = s.weight_slope * slope_index(if j + 1 == m { k } else { k - 1 }, grid.len());
         let (wsp, wsphi, wsplo) = (s.wsp + add, s.wsphi + add, s.wsplo + add);
-        if s.norm == 2 {
+        if let Some(tier) = s.tier.filter(|&t| t > 0) {
+            if s.soft_lower.is_finite() || s.soft_upper.is_finite() {
+                let lo = if s.soft_lower.is_finite() {
+                    s.soft_lower - s.bias
+                } else {
+                    f64::NEG_INFINITY
+                };
+                let hi = if s.soft_upper.is_finite() {
+                    s.soft_upper - s.bias
+                } else {
+                    f64::INFINITY
+                };
+                let row = b.constrain_tiered(
+                    y,
+                    lo,
+                    hi,
+                    tier,
+                    1.0,
+                    origin(format!("{tag} limit"), Some("TIER")),
+                )?;
+                b.set_constraint_role(row, crate::model::ConstraintRole::ControlLimit);
+            }
+            if s.norm == 2 {
+                if wsp != 0.0 {
+                    let r = b.num(r_sp[k - 1][j]);
+                    let e = b.sub(y, r);
+                    let two = b.num(2.0);
+                    let sq = b.pow(e, two);
+                    let w = b.num(wsp);
+                    let term = b.mul(w, sq);
+                    b.objective(
+                        term,
+                        Sense::Minimize,
+                        origin(format!("{tag} set point"), Some("WSP")),
+                    );
+                }
+            } else {
+                if s.sphi.is_finite() && wsphi > 0.0 {
+                    let row = b.constrain_tiered(
+                        y,
+                        f64::NEG_INFINITY,
+                        r_hi[k - 1][j],
+                        tier,
+                        wsphi,
+                        origin(format!("{tag} band+"), Some("SPHI")),
+                    )?;
+                    b.set_constraint_role(row, crate::model::ConstraintRole::ControlLimit);
+                }
+                if s.splo.is_finite() && wsplo > 0.0 {
+                    let row = b.constrain_tiered(
+                        y,
+                        r_lo[k - 1][j],
+                        f64::INFINITY,
+                        tier,
+                        wsplo,
+                        origin(format!("{tag} band-"), Some("SPLO")),
+                    )?;
+                    b.set_constraint_role(row, crate::model::ConstraintRole::ControlLimit);
+                }
+            }
+        } else if s.norm == 2 {
             if wsp != 0.0 {
                 let r = b.num(r_sp[k - 1][j]);
                 let e = b.sub(y, r);
@@ -1760,6 +1894,9 @@ mod tests {
             max_down: f64::INFINITY,
             cost: 0.0,
             linear: false,
+            control_horizon: None,
+            target: None,
+            target_weight: 0.0,
         });
         let x = src.variables.iter().next().unwrap().0;
         let time = [0.0, 0.5, 1.0];
@@ -1901,6 +2038,9 @@ mod tests {
             max_down: f64::INFINITY,
             cost: 0.0,
             linear: false,
+            control_horizon: None,
+            target: None,
+            target_weight: 0.0,
         }
     }
 
@@ -2590,6 +2730,9 @@ mod tests {
             weight_slope: 0.0,
             bias: 0.0,
             tr_start: None,
+            tier: None,
+            soft_lower: f64::NEG_INFINITY,
+            soft_upper: f64::INFINITY,
         }
     }
 

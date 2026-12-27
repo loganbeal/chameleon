@@ -18,3 +18,7 @@ workspace = true
 [[example]]
 name = "solve_nlp"
 path = "../../examples/rust/solve_nlp.rs"
+
+[[example]]
+name = "dmc_tiered_mpc"
+path = "../../examples/rust/dmc_tiered_mpc.rs"
