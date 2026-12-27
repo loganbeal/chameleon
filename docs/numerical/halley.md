@@ -70,7 +70,7 @@ The solver provides four interchangeable sources (`SolveOptions::third_order`):
 | Source | `m.solver_options` / Python | Cost per step | Hessian compatibility | Notes |
 |---|---|---|---|---|
 | `ThirdOrderSource::Exact` | `"exact"` (default) | 1 $O(\text{tape})$ forward+reverse sweep | Exact | Exact directional 3rd-order AD (`DiffModel::third_order_directional`) for all 17 scalar `Func`s plus cubic/bicubic spline tables (`Table::eval1_d3`, `eval2_d3`). |
-| `ThirdOrderSource::Hosu { history }` | `"hosu"` (default `history = 5`) | $O(L \cdot \text{nnz}_H + L^2 n)$ + 1 constraint-curvature pass + 1 HVP | Exact | Welzel (2024) limited-memory symmetric PSB Higher-Order Secant Update from the last $L$ sparse Hessian differences. |
+| `ThirdOrderSource::Hosu { history }` | `"hosu"` (default `history = 5`) | $O(L \cdot \text{nnz}_H + L^2 n)$, **0 extra AD/Hessian evaluations** (fallback AD only if secant Gram is singular) | Exact | Welzel (2024) limited-memory symmetric PSB Higher-Order Secant Update from the last $L$ sparse Hessian differences, paired with secant constraint curvature & cross-term. |
 | `ThirdOrderSource::SchnabelFrank { history }` | `"schnabel-frank"` (default `history = 5`) | $O(p^3 + p \cdot \text{nnz}_J + p \cdot \text{nnz}_H)$, **0 extra AD evaluations** | Exact, BFGS, L-BFGS | Schnabel–Frank (1984) low-rank tensor model fitted to the last $p \le L$ iterates $(z, \nabla f, g, J)$. |
 | `ThirdOrderSource::FiniteDifference` | `"fd"` | 2 HVPs + 2 JVPs | Exact | Central directional finite difference of exact second-order HVP and JVP along $\Delta w_N$ (reference oracle). |
 
@@ -89,8 +89,12 @@ time and memory.
 
 The direct higher-order analogue of PSB/BFGS updates a symmetric 3-tensor $T \in \mathbb{R}^{n \times n \times n}$
 to satisfy the Hessian secant equation $T[s_k] = Y_k$, where $s_k = z_k - z_{k-1}$ and
-$Y_k = H(z_k, \lambda_k) - H(z_{k-1}, \lambda_k)$ (evaluated at the *common* multiplier $\lambda_k$
-so $\Delta \lambda$ terms do not contaminate $\nabla^3_z L$).
+$Y_k = H(z_k, \lambda_k) - H(z_{k-1}, \lambda_{k-1})$ is formed directly from consecutive already-evaluated
+Lagrangian Hessians (zero extra Hessian assemblies). On constrained problems ($m > 0$), constraint
+curvature $c''$ and the multiplier–constraint cross term $2\nabla^2(\Delta\lambda^\top g)\Delta z$
+are evaluated from stored past $(z, g, J)$ via `SchnabelFrank::evaluate_constraints_and_cross`
+(zero extra AD sweeps, falling back to exact `constraint_curvature + hvp` only if the secant Gram
+matrix is ill-conditioned).
 
 Welzel (2024, eq. 4.16) gives the minimum-Frobenius-norm symmetric 3-tensor update $U$ satisfying
 $U[u] = R$ for unit vector $u = s / \|s\|_2$ and symmetric residual matrix $R$:
@@ -106,9 +110,11 @@ Instead, `LimitedHosu` (`crates/gekko-rs-solvers/src/halley.rs`) stores only the
 $L$ unit directions $u_q$, sparse normalized Hessian differences $\tilde{Y}_q = Y_q / \|s_q\|_2$,
 and small $O(L^2)$ scalar/vector recursion coefficients so that each $A_j$ is represented **exactly**
 as a linear combination of the sparse matrices $\tilde{Y}_q$ plus symmetric rank-2 terms
-$u_q w_{j,q}^\top + w_{j,q} u_q^\top$. Storage is $O(L \cdot \text{nnz}_H + L^2 n)$, contraction
-$T[d, d]$ is exact to machine precision against the dense $n^3$ Welzel oracle, and repeated
-collinear directions are handled without singularity.
+$u_q w_{j,q}^\top + w_{j,q} u_q^\top$. Rows are appended incrementally while the window fills,
+sliding-window rebuilds are deferred lazily until contraction, and scratch/partner buffers are
+reused in place. Storage is $O(L \cdot \text{nnz}_H + L^2 n)$, contraction $T[d, d]$ is exact to
+machine precision against the dense $n^3$ Welzel oracle, and repeated collinear directions are
+handled without singularity.
 
 Because HOSU requires at least one past Hessian difference $(s_k, Y_k)$ to become ready, iteration 0
 starts with a standard Newton step; HOSU activates from iteration 1 onward (and resets on watchdog
@@ -316,29 +322,66 @@ History-length sensitivity under `adaptive` gating confirmed `DEFAULT_THIRD_ORDE
 | `lbfgs-newton` | 148/198 | 148 | 4640 (+0.0%) | 21.95 (+0.0%) | 0/148/0 | 361.1 (1.00x) | — |
 | `lbfgs-halley-sf (adapt)` | 143/198 | 142 | 4080 (-0.3%) | 20.41 (-1.3%) | 61/35/46 | 415.1 (1.24x) | 7326/9160 (80.0%) |
 
+#### Pure continuous NLPs vs GEKKO+IPOPT (`N1 + ILS1 + IE1 + IN1` = 228 NLPs, zero MILP/MINLP)
+
+Comparing GEKKO 1.3.3 local IPOPT (`SOLVER=3`) against Rust Newton and Halley variants (including
+the optimized zero-extra-Hessian / zero-AD-secant HOSU; `common = 187` for the IPOPT table,
+`common = 199–203` for the HOSU ablation):
+
+| Solver | OK/228 | Com Iters (vs IPOPT / vs Rust-N) | SGM | Solve (ms) | ×IPOPT | ×Rust-N |
+|---|---:|---:|---:|---:|---:|---:|
+| `gekko-ipopt (SOLVER=3)` | 205/228 | 4195 (+0.0% / +14.4%) | 17.18 | 16,916.9 | 1.00x | 9.44x |
+| `rust-newton` | 203/228 | 3667 (-12.6% / +0.0%) | 14.98 | 1,791.9 | 0.11x | 1.00x |
+| `rust-halley-exact (adapt)` | **210/228** | **2912 (-30.6% / -20.6%)** | **11.86** | **1,540.2** | **0.09x** | **0.86x** |
+| `rust-cheb-exact (adapt)` | **212/228** | 3107 (-25.9% / -15.3%) | 12.49 | 1,603.8 | 0.09x | 0.90x |
+| `rust-full-halley (adapt)` | 207/228 | 2943 (-29.8% / -19.7%) | 12.25 | 2,009.3 | 0.12x | 1.12x |
+| `rust-halley-sf (adapt)` | **210/228** | 3108 (-25.9% / -15.2%) | 13.00 | 1,618.4 | 0.10x | 0.90x |
+| `rust-halley-hosu` *(orig)* | **211/228** | 3555 (-10.3% vs Rust-N, com=201) | 13.14 | 2,461.2 | — | 1.21x |
+| `rust-halley-hosu` *(optimized)* | 209/228 | 3580 (-8.1% vs Rust-N, com=199) | 13.40 | **1,846.7** | — | **0.92x** |
+
+#### Nonlinear MPC (`IMODE=6`, `NODES=3`, 6 benchmarks) and Dynamic ODE Estimation (`IE2 + IE3` = 68 NLPs, 243–1446 vars)
+
+| Solver | MPC OK/6 | MPC Iters | MPC Solve (ms / ×Rust-N) | ODE `IE2+IE3` OK/68 | ODE ΔIt% (vs Rust-N) | ODE Solve (ms / ×Rust-N) |
+|---|---:|---:|---:|---:|---:|---:|
+| `gekko-ipopt` | 6/6 | 182 | 1,758.3 (3.42x) | 56/68 | +4.0% | 11,641.7 (2.82x) |
+| `rust-newton` | 6/6 | 202 | 513.4 (1.00x) | 58/68 | +0.0% | 5,369.6 (1.00x) |
+| `rust-cheb-exact` | 6/6 | 163 | 441.7 (0.86x) | 56/68 | -1.8% | 5,368.9 (1.14x) |
+| `rust-halley-exact` | 6/6 | 140 | 388.5 (0.76x) | 53/68 | -20.6% | 4,029.2 (0.95x) |
+| `rust-full-halley` | 6/6 | 183 | 542.8 (1.06x) | **59/68** | **-29.1%** | **5,033.3 (0.94x)** |
+| `rust-halley-hosu` *(opt)* | 6/6 | **133** | **381.7 (0.74x)** | **59/68** | -6.6% | 5,903.3 (1.13x) |
+| `rust-halley-sf` | 6/6 | 150 | 386.5 (0.75x) | 56/68 | -10.6% | 5,594.4 (1.28x) |
+
+#### Large-scale scaling up to 100,000 variables (release build)
+
+| Family & Size | `newton` | `halley-exact` | `halley-sf` | `halley-hosu` *(opt)* | `full-halley` |
+|---|---|---|---|---|---|
+| **Chained Rosenbrock** $n=100\text{k}$ | 11 it / 2,500 ms (241 MB) | **9 it / 2,116 ms (0.85x, 255 MB)** | 11 it / 2,964 ms (1.19x) | 10 it / 2,537 ms (1.01x) | 10 it / 2,975 ms (1.19x, 276 MB) |
+| **Exp-Cubic Chain** $n=100\text{k}$, $m=50\text{k}$ *(warm med-3)* | 6 it / 1,260 ms | 4 it / 1,264 ms (1.00x) | **5 it / 1,236 ms (0.98x)** | 6 it / 1,492 ms (1.18x) | 4 it / 1,474 ms (1.17x) |
+| **Arrhenius CSTR MPC** $n=100\text{k}$, $m=66.7\text{k}$ | 8 it / 3,892 ms (467 MB) | **4 it / 2,567 ms (0.66x, 482 MB)** | 8 it / 3,946 ms (1.01x, 502 MB) | 8 it / 4,081 ms (1.05x, 534 MB) | 4 it / 4,016 ms (1.03x, 596 MB) |
+| **2D Bratu PDE OCP** $n=24.2\text{k}$, $m=12.1\text{k}$ ($O(n^{1.5})$ fill-in) | 7 it / 11,947 ms (98.5% KKT) | 6 it / 11,437 ms (0.96x) | 6 it / 11,221 ms (0.94x) | **6 it / 11,107 ms (0.93x)** | 6 it / 24,915 ms (**2.09x**) |
+
 ### 5.3 Practical guidance
 
 - **Best all-around:** `step_method="halley"`, `third_order="exact"`, `higher_order_gate="adaptive"` —
-  gains +7 solved problems on the 198-NLP suite, cuts shifted-geomean iterations by **20.7%**, wins
-  137 vs 13 losses, and runs **14% faster in wall-clock time** (`0.86x`) than Newton (and `0.92x` on
-  `smoke`).
+  gains +7 solved problems on the 228 continuous NLPs, cuts shifted-geomean iterations by **20.2%**,
+  runs **14% faster** (`0.86x`) than Rust Newton (**11× faster** than GEKKO+IPOPT), beats Newton at
+  **`0.66x`** on 100,002-variable CSTR MPC, and adds only `+15 MB` RSS at $n = 100\text{k}$.
 - **Zero extra AD sweeps (or quasi-Newton Hessians):** `step_method="halley"`,
-  `third_order="schnabel-frank"` — gains +7 solved (`+10` with `always`), cuts iterations by
-  **15.6%**, and runs **9% faster** (`0.91x`) than Newton with exact Hessians. Under dense BFGS,
-  Schnabel–Frank improves solve rate by +5 (`153 -> 158/198`), while iteration savings are modest
-  because an undamped BFGS update already absorbs the latest secant step's residual ($r^{(L)}_1 = 0$).
-- **Minimum iteration count:** `step_method="full-halley"` achieves the largest iteration drops
-  (`-20.9%` to `-26.8%`, `80%–90%` acceptance, zero losses on `ILS1`, and `48/50` on `smoke`), at
-  the cost of a second KKT factorization per step (`1.16x–1.28x` time).
+  `third_order="schnabel-frank"` (`0.90x` on 228 NLPs, `0.75x` on MPC, `0.63x` on $n=5000$ Powell
+  Singular) and optimized `third_order="hosu"` (`0.92x` on 228 NLPs, `0.74x` on MPC, `0.93x` on
+  24.2k-var 2D Bratu PDE). Under dense BFGS, Schnabel–Frank improves solve rate by +5 (`153 -> 158/198`),
+  while iteration savings are modest because an undamped BFGS update already absorbs the latest
+  secant step's residual ($r^{(L)}_1 = 0$).
+- **Where Newton overtakes higher-order methods:**
+  - `full-halley` on problems with heavy sparse KKT fill-in (e.g., 2D PDEs where KKT factorization
+    is `98.5%` of runtime → `full-halley` drops to **`2.09x`**, whereas 1-factorization Halley
+    methods all win at `0.93x–0.96x` because 3rd-order AD is only `0.7%` of runtime!).
+  - 1D banded problems at $n \ge 100\text{k}$ where iteration reduction is modest ($\le 33\%$) and
+    3rd-order tape / history arrays spill L3 cache into DRAM (e.g., `Exp-Cubic 100k` where
+    `halley-exact` ties Newton at `1.00x` and `hosu`/`full-halley` reach `1.17x–1.18x`).
 - **Zero-regression conservative mode:** `higher_order_gate="residual"` with
-  `higher_order_tol=1.0` matches Newton's solve rate identically with 85 wins vs 4 losses, `-8.6%`
-  iterations, and `0.98x` time.
-- **Exact AD vs HOSU vs FD:** Exact directional third-order AD fuses primal 3rd derivatives,
-  cross-curvature, and constraint curvature into a single $O(\text{tape})$ sweep, making it faster
-  and more accurate than both FD (`0.86x` vs `1.10x` with nearly identical iteration counts) and
-  HOSU (`0.86x` vs `1.11x`, since HOSU still evaluates constraint curvature and cross-term HVP).
-  HOSU remains valuable when exact third derivatives are unavailable on a custom `Nlp` while exact
-  Hessians are available.
+  `higher_order_tol=1.0` matches Newton's solve rate identically with 87 wins vs 4 losses, `-7.3%`
+  iterations, and `0.97x` time.
 
 ---
 
