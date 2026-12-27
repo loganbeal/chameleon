@@ -277,6 +277,11 @@ pub struct LimitedHosu {
     c: Vec<Vec<f64>>,
     /// Triangular rank-2 partner vectors `w[j][q]` (length `n`) for `0 <= q <= j < L`.
     w: Vec<Vec<Vec<f64>>>,
+    /// True after a sliding-window eviction until `ensure_built` refreshes `(c, w)`.
+    dirty: bool,
+    /// Reusable scratch buffer of length `n` for SpMV / contraction work.
+    scratch_p: Vec<f64>,
+    scratch_v: Vec<f64>,
 }
 
 impl LimitedHosu {
@@ -289,16 +294,19 @@ impl LimitedHosu {
             history,
             hess_struct,
             pairs: VecDeque::with_capacity(history),
-            c: Vec::new(),
-            w: Vec::new(),
+            c: Vec::with_capacity(history),
+            w: Vec::with_capacity(history),
+            dirty: false,
+            scratch_p: vec![0.0; n],
+            scratch_v: vec![0.0; n],
         }
     }
 
-    /// Clear all stored secant pairs.
+    /// Clear all stored secant pairs (retaining allocated vector capacity).
     pub fn reset(&mut self) {
         self.pairs.clear();
         self.c.clear();
-        self.w.clear();
+        self.dirty = false;
     }
 
     /// Number of stored Hessian-difference pairs.
@@ -336,99 +344,141 @@ impl LimitedHosu {
         let y_tilde: Vec<f64> = y_hess.iter().map(|&v| v * inv).collect();
         if self.pairs.len() == self.history {
             self.pairs.pop_front();
+            self.pairs.push_back((u, y_tilde));
+            // Defer full triangular rebuild until a contraction is actually requested.
+            self.dirty = true;
+        } else {
+            self.pairs.push_back((u, y_tilde));
+            if !self.dirty {
+                let j = self.pairs.len() - 1;
+                self.build_row(j);
+            }
         }
-        self.pairs.push_back((u, y_tilde));
-        self.rebuild();
         true
     }
 
-    /// Rebuild the exact triangular `(c, w)` representation from `self.pairs`.
-    fn rebuild(&mut self) {
+    /// Ensure the triangular `(c, w)` representation is up to date before contracting.
+    fn ensure_built(&mut self) {
+        if !self.dirty {
+            return;
+        }
         let l = self.pairs.len();
         self.c.clear();
-        self.w.clear();
-        self.c.reserve(l);
-        self.w.reserve(l);
-        let n = self.n;
-
         for j in 0..l {
-            let uj = &self.pairs[j].0;
-            // Precompute g_q = Ỹ_q u_j and γ_q = u_qᵀ u_j for q = 0..=j.
-            let g_q: Vec<Vec<f64>> = (0..=j)
-                .map(|q| sym_spmv(&self.hess_struct, &self.pairs[q].1, uj, n))
-                .collect();
-            let gamma: Vec<f64> = (0..j).map(|q| dot(&self.pairs[q].0, uj)).collect();
-
-            // Build R_j = Ỹ_j − Σ_{r=0}^{j-1} [γ_r A_r + u_r (A_r u_j)ᵀ + (A_r u_j) u_rᵀ].
-            let mut cj = vec![0.0; j + 1];
-            cj[j] = 1.0;
-            let mut wj: Vec<Vec<f64>> = (0..=j).map(|_| vec![0.0; n]).collect();
-
-            for r in 0..j {
-                let gr = gamma[r];
-                // Subtract γ_r A_r.
-                for q in 0..=r {
-                    cj[q] -= gr * self.c[r][q];
-                    for i in 0..n {
-                        wj[q][i] -= gr * self.w[r][q][i];
-                    }
-                }
-                // Compute p = A_r u_j and subtract (u_r pᵀ + p u_rᵀ) via wj[r] -= p.
-                let mut p = vec![0.0; n];
-                for q in 0..=r {
-                    let crq = self.c[r][q];
-                    if crq != 0.0 {
-                        for i in 0..n {
-                            p[i] += crq * g_q[q][i];
-                        }
-                    }
-                    let wrq_dot_uj = dot(&self.w[r][q], uj);
-                    let gq = gamma[q];
-                    let uq = &self.pairs[q].0;
-                    let wrq = &self.w[r][q];
-                    for i in 0..n {
-                        p[i] += wrq_dot_uj * uq[i] + gq * wrq[i];
-                    }
-                }
-                for i in 0..n {
-                    wj[r][i] -= p[i];
-                }
-            }
-
-            // v_j = R_j u_j.
-            let mut vj = vec![0.0; n];
-            for q in 0..=j {
-                let cjq = cj[q];
-                if cjq != 0.0 {
-                    for i in 0..n {
-                        vj[i] += cjq * g_q[q][i];
-                    }
-                }
-                if q < j {
-                    let wjq_dot_uj = dot(&wj[q], uj);
-                    let gq = gamma[q];
-                    let uq = &self.pairs[q].0;
-                    for i in 0..n {
-                        vj[i] += wjq_dot_uj * uq[i] + gq * wj[q][i];
-                    }
-                }
-            }
-            let alpha_j = dot(uj, &vj);
-            // A_j = R_j − ½(u_j v_jᵀ + v_j u_jᵀ) + (α_j / 3) u_j u_jᵀ,
-            // so w_{j,j} = −½ v_j + (α_j / 6) u_j.
-            for i in 0..n {
-                wj[j][i] = -0.5 * vj[i] + (alpha_j / 6.0) * uj[i];
-            }
-
-            self.c.push(cj);
-            self.w.push(wj);
+            self.build_row(j);
         }
+        self.dirty = false;
+    }
+
+    /// Compute row `j` of `(c, w)` assuming rows `0..j` are already built, reusing `self.w[j]`
+    /// buffers in place to avoid heap churn at large `n`.
+    fn build_row(&mut self, j: usize) {
+        let n = self.n;
+        // Precompute g_q = Ỹ_q u_j and γ_q = u_qᵀ u_j for q = 0..=j.
+        let uj = &self.pairs[j].0;
+        let g_q: Vec<Vec<f64>> = (0..=j)
+            .map(|q| sym_spmv(&self.hess_struct, &self.pairs[q].1, uj, n))
+            .collect();
+        let gamma: Vec<f64> = (0..j).map(|q| dot(&self.pairs[q].0, uj)).collect();
+
+        // Ensure `self.w` has row `j` with `j + 1` zeroed vectors of length `n`.
+        if self.w.len() <= j {
+            self.w.push((0..=j).map(|_| vec![0.0; n]).collect());
+        } else {
+            let row = &mut self.w[j];
+            for v in row.iter_mut().take(j + 1) {
+                v.fill(0.0);
+            }
+            while row.len() <= j {
+                row.push(vec![0.0; n]);
+            }
+        }
+        let mut cj = vec![0.0; j + 1];
+        cj[j] = 1.0;
+
+        // Split `self.w` so `prev_w = &self.w[..j]` and `wj = &mut self.w[j]` do not alias.
+        let (prev_w, rest_w) = self.w.split_at_mut(j);
+        let wj = &mut rest_w[0];
+        let p = &mut self.scratch_p;
+        let vj = &mut self.scratch_v;
+        let uj = &self.pairs[j].0;
+
+        // Build R_j = Ỹ_j − Σ_{r=0}^{j-1} [γ_r A_r + u_r (A_r u_j)ᵀ + (A_r u_j) u_rᵀ].
+        for r in 0..j {
+            let gr = gamma[r];
+            let cr = &self.c[r];
+            let wr = &prev_w[r];
+            if gr != 0.0 {
+                for q in 0..=r {
+                    cj[q] -= gr * cr[q];
+                    let wrq = &wr[q];
+                    let wjq = &mut wj[q];
+                    for i in 0..n {
+                        wjq[i] -= gr * wrq[i];
+                    }
+                }
+            }
+            // Compute p = A_r u_j and subtract (u_r pᵀ + p u_rᵀ) via wj[r] -= p.
+            p.fill(0.0);
+            for q in 0..=r {
+                let crq = cr[q];
+                if crq != 0.0 {
+                    let gqq = &g_q[q];
+                    for i in 0..n {
+                        p[i] += crq * gqq[i];
+                    }
+                }
+                let wrq = &wr[q];
+                let wrq_dot_uj = dot(wrq, uj);
+                let gq = gamma[q];
+                let uq = &self.pairs[q].0;
+                for i in 0..n {
+                    p[i] += wrq_dot_uj * uq[i] + gq * wrq[i];
+                }
+            }
+            let wjr = &mut wj[r];
+            for i in 0..n {
+                wjr[i] -= p[i];
+            }
+        }
+
+        // v_j = R_j u_j.
+        vj.fill(0.0);
+        for q in 0..=j {
+            let cjq = cj[q];
+            if cjq != 0.0 {
+                let gqq = &g_q[q];
+                for i in 0..n {
+                    vj[i] += cjq * gqq[i];
+                }
+            }
+            if q < j {
+                let wjq = &wj[q];
+                let wjq_dot_uj = dot(wjq, uj);
+                let gq = gamma[q];
+                let uq = &self.pairs[q].0;
+                for i in 0..n {
+                    vj[i] += wjq_dot_uj * uq[i] + gq * wjq[i];
+                }
+            }
+        }
+        let alpha_j = dot(uj, vj);
+        // A_j = R_j − ½(u_j v_jᵀ + v_j u_jᵀ) + (α_j / 3) u_j u_jᵀ,
+        // so w_{j,j} = −½ v_j + (α_j / 6) u_j.
+        let wjj = &mut wj[j];
+        let coeff_u = alpha_j / 6.0;
+        for i in 0..n {
+            wjj[i] = -0.5 * vj[i] + coeff_u * uj[i];
+        }
+
+        self.c.push(cj);
     }
 
     /// Compute the symmetric bilinear contraction `T_L[d, e] ∈ ℝⁿ`.
-    pub fn contract_de(&self, d: &[f64], e: &[f64]) -> Vec<f64> {
+    pub fn contract_de(&mut self, d: &[f64], e: &[f64]) -> Vec<f64> {
         debug_assert_eq!(d.len(), self.n);
         debug_assert_eq!(e.len(), self.n);
+        self.ensure_built();
         let l = self.pairs.len();
         let n = self.n;
         let mut out = vec![0.0; n];
@@ -444,8 +494,8 @@ impl LimitedHosu {
         let ud: Vec<f64> = (0..l).map(|q| dot(&self.pairs[q].0, d)).collect();
         let ue: Vec<f64> = (0..l).map(|q| dot(&self.pairs[q].0, e)).collect();
 
-        let mut ad = vec![0.0; n];
-        let mut ae = vec![0.0; n];
+        let ad = &mut self.scratch_p;
+        let ae = &mut self.scratch_v;
         for j in 0..l {
             ad.fill(0.0);
             ae.fill(0.0);
@@ -455,23 +505,30 @@ impl LimitedHosu {
                 let uq = &self.pairs[q].0;
                 let wd = dot(wjq, d);
                 let we = dot(wjq, e);
+                let hdq = &hd[q];
+                let heq = &he[q];
+                let udq = ud[q];
+                let ueq = ue[q];
                 for i in 0..n {
-                    ad[i] += cjq * hd[q][i] + wd * uq[i] + ud[q] * wjq[i];
-                    ae[i] += cjq * he[q][i] + we * uq[i] + ue[q] * wjq[i];
+                    ad[i] += cjq * hdq[i] + wd * uq[i] + udq * wjq[i];
+                    ae[i] += cjq * heq[i] + we * uq[i] + ueq * wjq[i];
                 }
             }
-            let d_ae = dot(d, &ae);
+            let d_ae = dot(d, ae);
             let uj = &self.pairs[j].0;
+            let uej = ue[j];
+            let udj = ud[j];
             for i in 0..n {
-                out[i] += ue[j] * ad[i] + ud[j] * ae[i] + d_ae * uj[i];
+                out[i] += uej * ad[i] + udj * ae[i] + d_ae * uj[i];
             }
         }
         out
     }
 
     /// Compute the quadratic directional contraction `T_L[d, d] ∈ ℝⁿ`.
-    pub fn contract_dd(&self, d: &[f64]) -> Vec<f64> {
+    pub fn contract_dd(&mut self, d: &[f64]) -> Vec<f64> {
         debug_assert_eq!(d.len(), self.n);
+        self.ensure_built();
         let l = self.pairs.len();
         let n = self.n;
         let mut out = vec![0.0; n];
@@ -482,7 +539,7 @@ impl LimitedHosu {
             .map(|q| sym_spmv(&self.hess_struct, &self.pairs[q].1, d, n))
             .collect();
         let ud: Vec<f64> = (0..l).map(|q| dot(&self.pairs[q].0, d)).collect();
-        let mut ad = vec![0.0; n];
+        let ad = &mut self.scratch_p;
         for j in 0..l {
             ad.fill(0.0);
             for q in 0..=j {
@@ -490,11 +547,13 @@ impl LimitedHosu {
                 let wjq = &self.w[j][q];
                 let uq = &self.pairs[q].0;
                 let wd = dot(wjq, d);
+                let hdq = &hd[q];
+                let udq = ud[q];
                 for i in 0..n {
-                    ad[i] += cjq * hd[q][i] + wd * uq[i] + ud[q] * wjq[i];
+                    ad[i] += cjq * hdq[i] + wd * uq[i] + udq * wjq[i];
                 }
             }
-            let kappa = dot(d, &ad);
+            let kappa = dot(d, ad);
             let two_ud = 2.0 * ud[j];
             let uj = &self.pairs[j].0;
             for i in 0..n {
@@ -704,6 +763,135 @@ impl SchnabelFrank {
         // Cross term 2 ∇²(Δλᵀ g) Δz via secant projection on the linear Gram matrix G:
         // (J(z_j) − J(z_k))ᵀ Δλ / ℓ_j ≈ ∇²(Δλᵀ g) ŝ_j, projected via G γ = (ŝᵀ Δz).
         if m > 0 && dlambda.iter().any(|&v| v != 0.0) {
+            if let Ok(fac_g) = Ldlt::factor(&gram) {
+                let inr_g = fac_g.inertia();
+                if inr_g.positive == p && inr_g.zero == 0 {
+                    let mut gamma = s_dot_dz;
+                    if fac_g.solve(&mut gamma).is_ok() && gamma.iter().all(|v| v.is_finite()) {
+                        let jt_dl_k = jac_tmv(&self.jac_struct, jac, dlambda, n);
+                        for (j, &(idx, _, _, len)) in selected.iter().enumerate() {
+                            let gj = gamma[j];
+                            if gj == 0.0 {
+                                continue;
+                            }
+                            let jt_dl_pt =
+                                jac_tmv(&self.jac_struct, &self.points[idx].jac, dlambda, n);
+                            let coeff = 2.0 * gj / len;
+                            for i in 0..n {
+                                tvvp[i] += coeff * (jt_dl_pt[i] - jt_dl_k[i]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        c_dd.iter().all(|v| v.is_finite()) && tvvp.iter().all(|v| v.is_finite())
+    }
+
+    /// Evaluate only the secant constraint curvature `c_dd[r] ≈ Δzᵀ ∇²g_r(z) Δz` and add the
+    /// multiplier-constraint cross term `2 ∇²(Δλᵀ g(z)) Δz` into `tvvp`, using stored `(z, g, J)`
+    /// with zero extra derivative evaluations. Used to pair with [`LimitedHosu`] on constrained
+    /// problems without extra AD sweeps.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_constraints_and_cross(
+        &self,
+        z: &[f64],
+        g: &[f64],
+        jac: &[f64],
+        dz: &[f64],
+        dlambda: &[f64],
+        c_dd: &mut [f64],
+        tvvp: &mut [f64],
+    ) -> bool {
+        let (n, m) = (self.n, self.m);
+        c_dd.fill(0.0);
+        if m == 0 {
+            return true;
+        }
+        if self.points.is_empty() || n == 0 {
+            return false;
+        }
+        let z_scale = z.iter().fold(1.0f64, |a, &v| a.max(v.abs()));
+        let min_step = 1e-12 * z_scale;
+        let max_step = 1e4 * z_scale;
+
+        let mut selected: Vec<(usize, Vec<f64>, Vec<f64>, f64)> = Vec::new();
+        let mut ortho: Vec<Vec<f64>> = Vec::new();
+        for idx in (0..self.points.len()).rev() {
+            let pt = &self.points[idx];
+            let s: Vec<f64> = pt.z.iter().zip(z).map(|(a, b)| a - b).collect();
+            let len = l2_norm(&s);
+            if !len.is_finite() || len <= min_step || len > max_step {
+                continue;
+            }
+            let s_hat: Vec<f64> = s.iter().map(|&v| v / len).collect();
+            let mut q = s_hat.clone();
+            for basis in &ortho {
+                let proj = dot(&q, basis);
+                for i in 0..n {
+                    q[i] -= proj * basis[i];
+                }
+            }
+            let q_norm = l2_norm(&q);
+            if q_norm >= SF_INDEP_TOL {
+                for v in &mut q {
+                    *v /= q_norm;
+                }
+                ortho.push(q);
+                selected.push((idx, s, s_hat, len));
+            }
+        }
+        let p = selected.len();
+        if p == 0 {
+            return false;
+        }
+
+        let mut gram = DenseMatrix::zeros(p);
+        let mut gram2 = DenseMatrix::zeros(p);
+        for i in 0..p {
+            for j in 0..=i {
+                let gij = if i == j {
+                    1.0
+                } else {
+                    dot(&selected[i].2, &selected[j].2)
+                };
+                gram.set(i, j, gij);
+                gram.set(j, i, gij);
+                let mij = gij * gij;
+                gram2.set(i, j, mij);
+                gram2.set(j, i, mij);
+            }
+        }
+        let Ok(fac_m) = Ldlt::factor(&gram2) else {
+            return false;
+        };
+        let inr_m = fac_m.inertia();
+        if inr_m.positive != p || inr_m.zero > 0 {
+            return false;
+        }
+
+        let s_dot_dz: Vec<f64> = selected.iter().map(|(_, _, sh, _)| dot(sh, dz)).collect();
+        let mut alpha: Vec<f64> = s_dot_dz.iter().map(|&v| v * v).collect();
+        if fac_m.solve(&mut alpha).is_err() || alpha.iter().any(|v| !v.is_finite()) {
+            return false;
+        }
+
+        for (j, &(idx, ref s, _, len)) in selected.iter().enumerate() {
+            let aj = alpha[j];
+            if aj == 0.0 {
+                continue;
+            }
+            let pt = &self.points[idx];
+            let scale = 2.0 / (len * len);
+            let js = jac_mv(&self.jac_struct, jac, s, m);
+            for r in 0..m {
+                let rg = scale * (pt.g[r] - g[r] - js[r]);
+                c_dd[r] += aj * rg;
+            }
+        }
+
+        if dlambda.iter().any(|&v| v != 0.0) {
             if let Ok(fac_g) = Ldlt::factor(&gram) {
                 let inr_g = fac_g.inertia();
                 if inr_g.positive == p && inr_g.zero == 0 {

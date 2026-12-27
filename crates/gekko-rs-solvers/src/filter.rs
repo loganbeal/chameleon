@@ -930,8 +930,8 @@ struct HigherOrderState {
     enabled: bool,
     gate: GateState,
     hosu: Option<LimitedHosu>,
-    /// Previous `(z, lambda, hv)` used to build `Y_k = H(z_{k+1}, λ_{k+1}) − H(z_k, λ_{k+1})`.
-    hosu_prev: Option<(Vec<f64>, Vec<f64>, Vec<f64>)>,
+    /// Previous `(z, hv)` used to build `Y_k = H(z_k, λ_k) − H(z_{k−1}, λ_{k−1})`.
+    hosu_prev: Option<(Vec<f64>, Vec<f64>)>,
     sf: Option<SchnabelFrank>,
     kkt_mid: Option<Kkt>,
 }
@@ -967,6 +967,12 @@ impl HigherOrderState {
         let sf = match opts.third_order {
             ThirdOrderSource::SchnabelFrank { history }
                 if matches!(opts.step_method, StepMethod::Chebyshev | StepMethod::Halley) =>
+            {
+                Some(SchnabelFrank::new(n, m, history, jac_struct.to_vec()))
+            }
+            ThirdOrderSource::Hosu { history }
+                if m > 0
+                    && matches!(opts.step_method, StepMethod::Chebyshev | StepMethod::Halley) =>
             {
                 Some(SchnabelFrank::new(n, m, history, jac_struct.to_vec()))
             }
@@ -1018,53 +1024,27 @@ impl HigherOrderState {
     }
 
     /// Update HOSU at the top of an iteration right after `hv_now = H(z, lambda)` has been freshly
-    /// evaluated.
-    fn update_hosu(
-        &mut self,
-        nlp: &mut dyn Nlp,
-        z: &[f64],
-        lambda: &[f64],
-        hv_now: &[f64],
-        hv_fresh: bool,
-    ) {
+    /// evaluated, using `Y_k = H(z_k, λ_k) − H(z_{k−1}, λ_{k−1})` directly so HOSU requires zero
+    /// extra Hessian evaluations on constrained problems.
+    fn update_hosu(&mut self, z: &[f64], hv_now: &[f64], hv_fresh: bool) {
         let Some(hosu) = &mut self.hosu else {
             return;
         };
-        let Some((z_prev, lam_prev, hv_prev)) = self.hosu_prev.take() else {
+        let Some((z_prev, hv_prev)) = self.hosu_prev.take() else {
             return;
         };
         if !hv_fresh {
             return;
         }
         let s: Vec<f64> = z.iter().zip(&z_prev).map(|(a, b)| a - b).collect();
-        let same_lam = lambda.is_empty()
-            || lambda
-                .iter()
-                .zip(&lam_prev)
-                .all(|(a, b)| (a - b).abs() <= 1e-15 * a.abs().max(b.abs()).max(1.0));
-        if same_lam {
-            let y_hess: Vec<f64> = hv_now.iter().zip(&hv_prev).map(|(a, b)| a - b).collect();
-            hosu.update(&s, &y_hess, inf_norm(z));
-        } else {
-            let mut hv_prev_at_new = vec![0.0; hv_now.len()];
-            if nlp
-                .hessian(&z_prev, 1.0, lambda, &mut hv_prev_at_new)
-                .is_ok()
-            {
-                let y_hess: Vec<f64> = hv_now
-                    .iter()
-                    .zip(&hv_prev_at_new)
-                    .map(|(a, b)| a - b)
-                    .collect();
-                hosu.update(&s, &y_hess, inf_norm(z));
-            }
-        }
+        let y_hess: Vec<f64> = hv_now.iter().zip(&hv_prev).map(|(a, b)| a - b).collect();
+        hosu.update(&s, &y_hess, inf_norm(z));
     }
 
-    fn save_hosu_prev(&mut self, z: &[f64], lambda: &[f64], hv: &[f64], hv_fresh: bool) {
+    fn save_hosu_prev(&mut self, z: &[f64], hv: &[f64], hv_fresh: bool) {
         if self.hosu.is_some() {
             self.hosu_prev = if hv_fresh {
-                Some((z.to_vec(), lambda.to_vec(), hv.to_vec()))
+                Some((z.to_vec(), hv.to_vec()))
             } else {
                 None
             };
@@ -1266,21 +1246,28 @@ fn try_higher_order_step(
                     None => fd_third_order(nlp, z, lambda, dz, dl, &mut c_dd, &mut tvvp),
                 },
                 ThirdOrderSource::Hosu { .. } => {
-                    let hosu = ho.hosu.as_ref()?;
+                    let hosu = ho.hosu.as_mut()?;
                     tvvp = hosu.contract_dd(dz);
                     let mut ok = tvvp.iter().all(|v| v.is_finite());
                     if ok && m > 0 {
-                        ok = match nlp.constraint_curvature(z, dz, &mut c_dd) {
-                            Some(Ok(())) => true,
-                            Some(Err(_)) => false,
-                            None => fd_constraint_curvature(nlp, z, dz, &mut c_dd),
-                        };
-                        if ok && dl.iter().any(|&v| v != 0.0) {
-                            let mut cross = vec![0.0; n];
-                            ok = eval_hvp(nlp, z, 0.0, dl, dz, &mut cross);
-                            if ok {
-                                for i in 0..n {
-                                    tvvp[i] += 2.0 * cross[i];
+                        let secant_ok = ho.sf.as_ref().is_some_and(|sf| {
+                            sf.evaluate_constraints_and_cross(
+                                z, &e.g, &e.jac, dz, dl, &mut c_dd, &mut tvvp,
+                            )
+                        });
+                        if !secant_ok {
+                            ok = match nlp.constraint_curvature(z, dz, &mut c_dd) {
+                                Some(Ok(())) => true,
+                                Some(Err(_)) => false,
+                                None => fd_constraint_curvature(nlp, z, dz, &mut c_dd),
+                            };
+                            if ok && dl.iter().any(|&v| v != 0.0) {
+                                let mut cross = vec![0.0; n];
+                                ok = eval_hvp(nlp, z, 0.0, dl, dz, &mut cross);
+                                if ok {
+                                    for i in 0..n {
+                                        tvvp[i] += 2.0 * cross[i];
+                                    }
                                 }
                             }
                         }
@@ -1876,7 +1863,7 @@ fn run(
                     std::mem::swap(hv, hv_next);
                     hv_fresh = true;
                 }
-                ho_state.update_hosu(nlp, &z, &lambda, hv, hv_fresh);
+                ho_state.update_hosu(&z, hv, hv_fresh);
             }
             HessianState::DenseBfgs { bfgs, hv } => {
                 bfgs.write_lower_triangle(hv);
@@ -2380,7 +2367,7 @@ fn run(
                     let then = pd_error(nlp, &et, &zt, &lt, &vlt, &vut, &lo, &hi, mu_pd);
                     if then.is_finite() && then <= SOFT_RESTO_FACTOR * now {
                         if let HessianState::Exact { hv, .. } = &hess_state {
-                            ho_state.save_hosu_prev(&z, &lambda, hv, hv_fresh);
+                            ho_state.save_hosu_prev(&z, hv, hv_fresh);
                         }
                         hess_state.update(nlp, nb_bfgs, &z, &e, &zt, &et, &lt);
                         let z_old = std::mem::replace(&mut z, zt);
@@ -2535,7 +2522,7 @@ fn run(
             }
         };
         if let HessianState::Exact { hv, .. } = &hess_state {
-            ho_state.save_hosu_prev(&z, &lambda, hv, hv_fresh);
+            ho_state.save_hosu_prev(&z, hv, hv_fresh);
         }
         let z_old = std::mem::replace(&mut z, zt);
         for r in 0..m {
