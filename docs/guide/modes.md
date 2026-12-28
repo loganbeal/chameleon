@@ -74,9 +74,9 @@ GEKKO estimates states and parameters over a window of measurements. Detail: [es
 GEKKO optimizes MV moves over the control horizon. Detail: [MPC option semantics](../numerical/mpc-option-semantics.md).
 
 - **Method.** The IMODE 4 collocation transcription plus an objective. MV and FV with `STATUS=1` are decisions. Objective terms are summed over every node after `t_0`, interior nodes included.
-- **CVs.** With `STATUS=1`, set-point (`SP`) or dead-band (`SPHI`/`SPLO`) terms with weights `WSP`, `WSPHI`, `WSPLO`, with `CV_TYPE` choosing the norm and `CV_WGT_SLOPE` an optional growth along the horizon. `TAU` gives a first-order reference trajectory; `TR_INIT` and `TR_OPEN` control where it starts and how it opens.
-- **MVs.** `LOWER`, `UPPER`, `DMAX`, `DMAXHI`, `DMAXLO`, move cost `DCOST` (with `MV_DCOST_SLOPE`), cost `COST`, and `MV_STEP_HOR`. `MV_TYPE=0` is piecewise constant, `MV_TYPE=1` moves linearly (any MV, also with `STATUS=0`).
-- Limits: `MEAS` on an MV decision at `t_0` only follows the rules in the cycling section below. Fractional `FSTATUS` is rejected.
+- **CVs.** With `STATUS=1`, set-point (`SP`) or dead-band (`SPHI`/`SPLO`) terms with weights `WSP`, `WSPHI`, `WSPLO`, with `CV_TYPE` choosing the norm and `CV_WGT_SLOPE` an optional growth along the horizon. `TAU` gives a first-order reference trajectory; `TR_INIT` and `TR_OPEN` control where it starts and how it opens. Setting `cv.TIER >= 1` lifts `LOWER`/`UPPER` and `[SPLO, SPHI]` into prioritized soft constraints, and `0 < cv.FSTATUS <= 1` applies exponentially filtered output bias updates ([Reliability and model manipulations](reliability-and-reductions.md)).
+- **MVs.** `LOWER`, `UPPER`, `DMAX`, `DMAXHI`, `DMAXLO`, move cost `DCOST` (with `MV_DCOST_SLOPE`), cost `COST`, and `MV_STEP_HOR`. `MV_TYPE=0` is piecewise constant, `MV_TYPE=1` moves linearly (any MV, also with `STATUS=0`). Use `control_horizon M`, `move_blocking b1,b2,...` and `warm_start_mu <val>` in `m.solver_options` for DMC-style horizon reduction and warm cycling.
+- Limits: `MEAS` on an MV decision at `t_0` only follows the rules in the cycling section below. Fractional `FSTATUS` is supported on CVs in IMODE 6 (and rejected on MVs/FVs or in IMODE 2/5).
 
 ## IMODE 7: sequential dynamic simulation
 
@@ -116,7 +116,7 @@ The IMODE 6 problem, solved by shooting, with the same structure, inputs, integr
 
 ## Choosing the integrator and shooting method
 
-The shooting keys go in `m.solver_options`, a list of strings of the form `"<key> <value>"`. They are read only in IMODE 7 to 9. In IMODE 7 to 9 any string that is not one of these is rejected before solving, and in IMODE 1 to 6 these keys are rejected instead (IMODE 1 to 6 read only the `minlp_*`, `hessian_approximation`, `limited_memory_max_history`, `nlp_starts`, and `nlp_maximum_iterations` keys; see [options](options.md)).
+The shooting keys go in `m.solver_options`, a list of strings of the form `"<key> <value>"`. They are read only in IMODE 7 to 9. In IMODE 7 to 9 any string that is not one of these is rejected before solving, and in IMODE 1 to 6 these keys are rejected instead (IMODE 1 to 6 read only the NLP, reliability/reduction, and `minlp_*` keys documented in [options](options.md)).
 
 | Option string | Meaning | Default |
 |---|---|---|

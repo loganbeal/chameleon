@@ -45,6 +45,8 @@ gekko_rust.solve(
     debug: int = 1,
     algorithm: str = "filter",
     linear_solver: str = "auto",
+    hessian_approximation: str | None = None,
+    limited_memory_max_history: int | None = None,
 ) -> RustSolveResult
 ```
 
@@ -58,13 +60,19 @@ debug)` with `SOLVER_EXTENSION = "RUST"`. Every IMODE from 1 to 9 is accepted
 | `debug` | As in GEKKO: with `debug >= 1` a failed solve raises [`SolveError`](#exceptions); with `debug=0` it only sets the failure statuses. |
 | `algorithm` | `"filter"` (default): interior point with a filter line search and feasibility restoration. `"interim"`: an earlier, simpler interior-point method kept as a reference for testing. |
 | `linear_solver` | How the KKT systems are factored. `"auto"` (default): dense when the number of variables plus constraints is at most 50, sparse above. `"dense"`, `"sparse"` (sparse LDLᵀ with threshold pivoting for small pivots), or `"sparse-static"` (sparse without pivoting). |
+| `hessian_approximation` | `"exact"`, `"limited-memory"` (compact L-BFGS) or `"bfgs"`; `None` honours `m.solver_options` (default `"exact"`). |
+| `limited_memory_max_history` | Number of curvature pairs stored for `"limited-memory"` (default 6). |
 
 What it does, in order:
 
 1. Reads the model from GEKKO's in-memory objects (see [`inspect`](#inspect)).
-2. Compiles it, raising [`ModelError`](#exceptions) or a subclass before any solving if anything
-   is unsupported or invalid. All problems found are reported together.
-3. Solves with the tolerances and limits from `m.options` ([`solver_options`](#solver_options)).
+2. Compiles it (applying provably equivalent tape reductions unless `model_reduce off`), raising
+   [`ModelError`](#exceptions) or a subclass before any solving if anything is unsupported or
+   invalid. All problems found are reported together.
+3. Solves with the tolerances and limits from `m.options` ([`solver_options`](#solver_options)),
+   applying automatic numerical domain protection (unless `domain_guard off`) and tiered
+   constraint / equation give-up when configured
+   ([Reliability and model manipulations](reliability-and-reductions.md)).
 4. On success, writes back:
    - `VALUE` of every parameter, variable and intermediate (one value in the steady-state modes,
      one per `m.time` point in the dynamic modes);
@@ -124,12 +132,14 @@ for a model. The format is versioned (`raw-gekko/0`, described in
 ## `compile_model`
 
 ```python
-gekko_rust.compile_model(m) -> CompiledModel
+gekko_rust.compile_model(m, reduce: bool | None = None) -> CompiledModel
 ```
 
 Compiles the model for evaluation (the checks of `purpose="evaluate"`), raising
-[`ModelError`](#exceptions) or a subclass with every problem found. Use it to evaluate a GEKKO
-model's equations and exact derivatives from Python, for example to check a model or feed another
+[`ModelError`](#exceptions) or a subclass with every problem found. Pass `reduce=False` to
+disable provably equivalent mathematical tape reductions regardless of `m.solver_options`
+(`None` honours `m.solver_options`, default enabled). Use it to evaluate a GEKKO model's
+equations and exact derivatives from Python, for example to check a model or feed another
 optimizer.
 
 ```python
@@ -172,6 +182,7 @@ are used.
 | `integer_variables` | Indices of integer variables |
 | `constraint_labels` | GEKKO label of each constraint, such as `"equation 1"` |
 | `num_constraints`, `jacobian_nnz`, `hessian_nnz`, `hessian_colors`, `tape_len` | Sizes |
+| `reduction_stats` | Dict with tape reduction counts (`enabled`, `ops_before`, `ops_after`, `ops_removed`, `algebraic_rewrites`, `constant_folds`, `strength_reductions`, `function_rewrites`, `cse_hits`, `dead_slots_removed`) |
 | `aliases` | Variables merged by `m.Connection(a, b)`, as `(alias, target)` pairs |
 | `time` | The time grid of a dynamic model, else `None` |
 
@@ -199,12 +210,15 @@ Every solve stores one in `m._rust_result` (and [`solve`](#solve) returns it).
 
 | Attribute | Meaning |
 |---|---|
-| `status` | Solver status string: `"converged"`, `"max_iterations"`, `"time_limit"`, `"locally_infeasible"`, … ([full list](diagnostics.md)) |
-| `success` | `True` when the solve succeeded |
+| `status` | Solver status string: `"converged"`, `"acceptable"`, `"max_iterations"`, `"time_limit"`, `"locally_infeasible"`, … ([full list](diagnostics.md)) |
+| `success` | `True` when the solve succeeded (`"converged"` or `"acceptable"`) |
 | `message` | Human-readable outcome |
 | `objective` | Final objective value |
 | `iterations`, `solve_time` | Iteration count and solver time in seconds |
 | `primal_infeasibility`, `dual_infeasibility`, `complementarity`, `scaled_error` | Final optimality measures |
+| `domain_guards` | Number of automatic numerical domain guards applied before solving (`0` if none or `domain_guard off`) |
+| `released_equations` | List of dicts describing constraints/equations relaxed by tiered give-up or `equation_give_up` (`constraint_index`, `label`, `tier`, `release_step`, `violation`); empty when all constraints were satisfied hard |
+| `reduction_stats` | Dict of mathematical tape reduction statistics from compilation (`enabled`, `ops_before`, `ops_after`, `ops_removed`, …) |
 | `x`, `variable_names` | Solution of the solved problem and its variable names |
 | `parameters`, `parameter_names` | Parameter values used |
 | `intermediates`, `intermediate_names` | Intermediate values at the solution (NaN where one cannot be evaluated; `intermediates_error` then says why) |

@@ -14,6 +14,7 @@ models on GEKKO-RS, and for Rust developers who want the solver without Python.
 | 4. [Options](options.md) | Every GEKKO option: honoured, ignored or rejected, with the exact error messages |
 | 5. [Supported features](supported-features.md) | Entities, functions, objects and modes, with the compatibility measurements |
 | 6. [Diagnostics and troubleshooting](diagnostics.md) | Exceptions, `gekko_rust.check`, the iteration log, `m._rust_result`, and what to try when a model fails |
+| 7. [MPC reliability, tiered give-up & model manipulations](reliability-and-reductions.md) | Priority tiers (`tier=`, `cv.TIER`), automatic equation give-up, domain guards, mathematical tape reductions, and how to disable each one |
 
 ## Reference
 
@@ -30,7 +31,7 @@ GEKKO-RS, but it explains how and why things work the way they do.
 
 | Folder | Contents |
 |---|---|
-| [`numerical/`](../numerical/) | The mathematics: interior point, filter line search, collocation, shooting, automatic differentiation, integer variables, estimation, MPC option semantics, each with literature references |
+| [`numerical/`](../numerical/) | The mathematics: interior point, filter line search, collocation, shooting, automatic differentiation, integer variables, estimation, MPC option semantics, DMC/MPC reliability and tape reductions, each with literature references |
 | [`architecture/`](../architecture/) | Layers, crates, the direct-AST model schema (ADR-0018) and legacy expression grammar reference |
 | [`compatibility/`](../compatibility/) | The support manifest, the GEKKO 1.3.3 integration contracts and assumptions, and the generated drop-in report |
 | [`decisions/`](../decisions/README.md) | Architecture decision records (ADRs) |

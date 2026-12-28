@@ -159,7 +159,7 @@ below.
 | Attribute | Meaning |
 |---|---|
 | `status` | Termination status string; see [status strings](#status-strings) |
-| `success` | `True` only when `status == "converged"` |
+| `success` | `True` when `status` is `"converged"` or `"acceptable"` |
 | `message` | Explanation of the status |
 | `objective` | Final objective value (`NaN` in IMODE 7 if it cannot be evaluated) |
 | `iterations` | Interior-point iterations. For an IMODE 4 retry it counts every solve (see `retry`) |
@@ -168,6 +168,9 @@ below.
 | `dual_infeasibility` | Largest component of the Lagrangian gradient (unscaled) |
 | `complementarity` | Final complementarity error |
 | `scaled_error` | The scaled optimality error that is compared with the tolerance |
+| `domain_guards` | Number of automatic numerical domain guards applied before solving (`0` when disabled or none needed) |
+| `released_equations` | List of dicts for constraints/equations relaxed by tiered give-up or `equation_give_up` (`constraint_index`, `label`, `tier`, `release_step`, `violation`) |
+| `reduction_stats` | Dict of mathematical tape reduction statistics (`enabled`, `ops_before`, `ops_after`, `ops_removed`, …) |
 | `x`, `variable_names` | Final value and name of every variable the solver sees, in the same order. In dynamic models there is one entry per collocation node, named like `name[k]` or `name[k.j]` |
 | `aliases` | Pairs `(alias, target)` for variables merged by `Connection(a, b)` |
 | `parameters`, `parameter_names` | Parameter values used and their names |
@@ -203,11 +206,12 @@ Notes on the dictionary-valued attributes:
 
 ### Status strings
 
-`status` is one of the following. Only `converged` is a success.
+`status` is one of the following. `converged` and `acceptable` are successes.
 
 | `status` | Meaning |
 |---|---|
 | `converged` | The scaled optimality error is within the tolerance. In the integer case: an integer solution was found |
+| `acceptable` | Solved to an acceptable tolerance level (filter method, matching IPOPT's "Solved To Acceptable Level") |
 | `max_iterations` | `MAX_ITER` was reached (also reported when a branch-and-bound node limit stops a search without a solution) |
 | `time_limit` | `MAX_TIME` was reached |
 | `line_search_failed` | The line search could not make progress (often a sign of local infeasibility) |

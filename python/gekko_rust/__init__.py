@@ -81,7 +81,7 @@ def check(m: Any, purpose: str = "evaluate") -> list:
     return errors + _native.check_raw(raw, purpose)
 
 
-def compile_model(m: Any) -> CompiledModel:
+def compile_model(m: Any, reduce: bool | None = None) -> CompiledModel:
     """Compile a GEKKO model into a Rust :class:`CompiledModel`.
 
     The returned object evaluates the actual GEKKO equations in Rust::
@@ -89,7 +89,10 @@ def compile_model(m: Any) -> CompiledModel:
         compiled = compile_model(m)
         compiled.evaluate_constraints()     # residuals lhs - rhs at the model's current values
 
+    Pass ``reduce=False`` to disable mathematical tape reductions regardless of
+    ``m.solver_options`` (``None`` honours ``m.solver_options``, default enabled).
+
     Raises :class:`ModelError` (or a subclass) listing every problem found, before any
     evaluation.
     """
-    return _native.compile_raw(extract(m), "evaluate")
+    return _native.compile_raw(extract(m), "evaluate", reduce)

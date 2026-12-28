@@ -53,6 +53,7 @@ nav:
       - Options: guide/options.md
       - Supported features: guide/supported-features.md
       - Diagnostics: guide/diagnostics.md
+      - MPC reliability & model manipulations: guide/reliability-and-reductions.md
   - Reference:
       - Python API: guide/python-api.md
       - Performance: guide/performance.md
@@ -66,6 +67,7 @@ nav:
       - Shooting with pins: numerical/shooting-pins.md
       - Estimation and cycling: numerical/estimation.md
       - MPC option semantics: numerical/mpc-option-semantics.md
+      - DMC/MPC reliability & tape reductions: numerical/dmc-mpc-reliability.md
       - Integer variables: numerical/minlp.md
       - Multi-start: numerical/multistart.md
       - Complementarity: numerical/complementarity.md

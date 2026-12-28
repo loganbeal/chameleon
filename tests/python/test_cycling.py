@@ -303,6 +303,7 @@ def test_square_simulation_stops_when_feasible(isolated_solve):
     m = GEKKO(remote=False)
     m.time = np.linspace(0.0, 2.0, 11)
     m.options.IMODE = 4
+    m.options.NODES = 3
     x = m.Var(value=1.0)
     m.Equation(x.dt() == -0.5 * x)
     res = gekko_rust.solve(m, disp=False, linear_solver="dense")

@@ -78,6 +78,7 @@ class RustSolveResult:
         self.scaled_error: float = report["scaled_error"]
         self.domain_guards: int = int(report.get("domain_guards", 0))
         self.released_equations: list = list(report.get("released_equations", []))
+        self.reduction_stats: dict = dict(report.get("reduction_stats", {}))
         self.x: list = list(report["x"])
         self.variable_names: list = list(compiled.variable_names)
         self.aliases: list = [tuple(a) for a in compiled.aliases]
@@ -530,27 +531,43 @@ def _sequential_retry(
 _ORIGINAL: dict = {}
 
 
-def _is_rust(m: Any) -> bool:
+def _is_rust_ext(m: Any) -> bool:
     ext = m.options.__dict__.get("SOLVER_EXTENSION")
     return isinstance(ext, str) and ext.strip().upper() == "RUST"
 
 
+def _is_rust_solve(m: Any) -> bool:
+    ext = m.options.__dict__.get("SOLVER_EXTENSION")
+    if ext is None or ext == 0:
+        return True
+    return isinstance(ext, str) and ext.strip().upper() in ("", "RUST")
+
+
 def install_extension() -> None:
-    """Route ``m.solve()`` to the Rust backend when ``m.options.SOLVER_EXTENSION = "RUST"``.
+    """Route ``m.solve()`` to the Rust backend when ``m.options.SOLVER_EXTENSION`` is ``"RUST"``
+    (or default ``0``) and enable ``tier=`` / ``weight=`` keyword arguments on ``m.Equation`` /
+    ``m.Equations``.
 
     Idempotent.
     """
+    import inspect as _inspect
+
     from gekko import GEKKO
 
     if _ORIGINAL:
         return
     _ORIGINAL["solve"] = GEKKO.solve
     _ORIGINAL["solver_extension"] = GEKKO.solver_extension
+    _ORIGINAL["Equation"] = GEKKO.Equation
+    _ORIGINAL["Equations"] = GEKKO.Equations
     orig_solve = GEKKO.solve
     orig_ext = GEKKO.solver_extension
+    orig_eq = GEKKO.Equation
+    orig_eqs = GEKKO.Equations
+    native_tier = "tier" in _inspect.signature(orig_eq).parameters
 
     def solve_(self, disp=True, debug=1, GUI=False, **kwargs):
-        if _is_rust(self):
+        if _is_rust_solve(self):
             # GEKKO.solve passes only `disp` to solver_extension; intercept here so that
             # `debug` keeps its meaning (the patch adds `debug=` to that call instead).
             solve(self, disp=disp, debug=debug)
@@ -558,16 +575,53 @@ def install_extension() -> None:
         return orig_solve(self, disp=disp, debug=debug, GUI=GUI, **kwargs)
 
     def solver_extension_(self, disp=True, debug=1):
-        if _is_rust(self):
+        if _is_rust_ext(self):
             solve(self, disp=disp, debug=debug)
             return None
         return orig_ext(self, disp=disp)
 
+    def equation_(self, equation, tier=None, weight=1.0):
+        if native_tier:
+            return orig_eq(self, equation, tier=tier, weight=weight)
+        if isinstance(equation, (list, tuple)):
+            per_tier = isinstance(tier, (list, tuple)) and len(tier) == len(equation)
+            per_weight = isinstance(weight, (list, tuple)) and len(weight) == len(equation)
+            out = []
+            for idx, eq in enumerate(equation):
+                t = tier[idx] if per_tier else tier
+                w = weight[idx] if per_weight else weight
+                out.append(equation_(self, eq, tier=t, weight=w))
+            return out
+        eq_obj = orig_eq(self, equation)
+        if tier is not None:
+            eq_obj.tier = tier
+        if weight != 1.0 or tier is not None:
+            eq_obj.weight = weight
+        return eq_obj
+
+    def equations_(self, eqs, tier=None, weight=1.0):
+        if native_tier:
+            return orig_eqs(self, eqs, tier=tier, weight=weight)
+        per_tier = isinstance(tier, (list, tuple)) and len(tier) == len(eqs)
+        per_weight = isinstance(weight, (list, tuple)) and len(weight) == len(eqs)
+        out = []
+        for idx, eq in enumerate(eqs):
+            t = tier[idx] if per_tier else tier
+            w = weight[idx] if per_weight else weight
+            out.append(equation_(self, eq, tier=t, weight=w))
+        return out
+
     solve_.__doc__ = orig_solve.__doc__
     solve_.__wrapped__ = orig_solve
     solver_extension_.__wrapped__ = orig_ext
+    equation_.__doc__ = orig_eq.__doc__
+    equation_.__wrapped__ = orig_eq
+    equations_.__doc__ = orig_eqs.__doc__
+    equations_.__wrapped__ = orig_eqs
     GEKKO.solve = solve_
     GEKKO.solver_extension = solver_extension_
+    GEKKO.Equation = equation_
+    GEKKO.Equations = equations_
 
 
 def uninstall_extension() -> None:
@@ -577,3 +631,5 @@ def uninstall_extension() -> None:
     if _ORIGINAL:
         GEKKO.solve = _ORIGINAL.pop("solve")
         GEKKO.solver_extension = _ORIGINAL.pop("solver_extension")
+        GEKKO.Equation = _ORIGINAL.pop("Equation")
+        GEKKO.Equations = _ORIGINAL.pop("Equations")

@@ -680,7 +680,7 @@ fn solve_stage(
     opts: &SolveOptions,
     warm: bool,
 ) -> Result<SolveReport, ModelError> {
-    let compiled = CompiledModel::new(stage_model)?;
+    let compiled = CompiledModel::new_with_options(stage_model, opts.reduction_options)?;
     let diff = DiffModel::new(compiled);
     let stage_opts = SolveOptions {
         domain_guard: false,
@@ -855,7 +855,7 @@ pub fn solve_tiered_from(
     tier_opts: &TierOptions,
 ) -> Result<TieredSolveReport, ModelError> {
     let started = Instant::now();
-    let orig_compiled = CompiledModel::new(model.clone())?;
+    let orig_compiled = CompiledModel::new_with_options(model.clone(), opts.reduction_options)?;
     let orig_vars = model.variables.len();
     let orig_cons = model.constraints.len();
     if let Some(xs) = x0 {
@@ -917,7 +917,8 @@ pub fn solve_tiered_from(
             };
             (model.clone(), init, 0)
         };
-    let base_compiled = CompiledModel::new(base_model.clone())?;
+    let base_compiled =
+        CompiledModel::new_with_options(base_model.clone(), opts.reduction_options)?;
     let base_nx = base_model.variables.len();
     let base_mc = base_model.constraints.len();
 

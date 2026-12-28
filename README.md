@@ -187,6 +187,7 @@ The [architecture overview](docs/architecture/overview.md) and the
 | [Options](docs/guide/options.md) | Which GEKKO options are honoured, ignored or rejected |
 | [Supported features](docs/guide/supported-features.md) | Feature-by-feature support status |
 | [Diagnostics](docs/guide/diagnostics.md) | Exceptions, the iteration log, `m._rust_result`, troubleshooting |
+| [MPC reliability & model manipulations](docs/guide/reliability-and-reductions.md) | Tiered constraint/equation give-up, domain guards, tape reductions, and opt-out controls |
 | [Performance](docs/guide/performance.md) | Benchmark method and full results |
 | [Rust API](docs/guide/rust-api.md) | Build, differentiate and solve models without Python |
 

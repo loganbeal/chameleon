@@ -262,9 +262,7 @@ def parse_objective(src: str) -> dict:
     try:
         ast = parse_expression(rest)
     except LegacyParseError as exc:
-        raise LegacyParseError(
-            exc.message, src, (exc.span[0] + off, exc.span[1] + off)
-        ) from None
+        raise LegacyParseError(exc.message, src, (exc.span[0] + off, exc.span[1] + off)) from None
     return {"sense": sense, "ops": ast["ops"], "root": ast["root"]}
 
 

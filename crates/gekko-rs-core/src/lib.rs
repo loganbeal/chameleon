@@ -25,6 +25,7 @@ pub mod expr;
 pub mod grid_fit;
 pub mod ids;
 pub mod model;
+pub mod reduce;
 pub mod table;
 pub mod transcribe;
 
@@ -39,6 +40,7 @@ pub use domain_guard::{
 pub use expr::{BinaryOp, ExprArena, Func, Node, UnaryOp};
 pub use ids::*;
 pub use model::Model;
+pub use reduce::{ReductionOptions, ReductionStats};
 pub use table::{Partials2, Table, TableId};
 
 /// IR schema version (see ADR-0006).

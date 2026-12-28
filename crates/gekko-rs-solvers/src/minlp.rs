@@ -315,7 +315,7 @@ pub fn solve_minlp(
                 x[i] = x[i].clamp(lo[k], hi[k]);
             }
             free_constant_rows(d, &mut m, &x, p);
-            let dm = DiffModel::new(CompiledModel::new(m)?);
+            let dm = DiffModel::new(CompiledModel::new_with_options(m, opts.reduction_options)?);
             let left = SolveOptions {
                 max_time: opts.max_time - start.elapsed().as_secs_f64(),
                 max_iter: mo.nlp_max_iter.unwrap_or(opts.max_iter),

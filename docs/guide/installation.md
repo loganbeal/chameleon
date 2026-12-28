@@ -55,9 +55,10 @@ import gekko_rust
 gekko_rust.install_extension()
 ```
 
-It wraps `GEKKO.solve` and `GEKKO.solver_extension` at run time for models with
-`m.options.SOLVER_EXTENSION = "RUST"`. It is idempotent, and
-`gekko_rust.uninstall_extension()` restores GEKKO's original methods.
+It wraps `GEKKO.solve`, `GEKKO.solver_extension`, `GEKKO.Equation`, and `GEKKO.Equations` at
+run time—routing `m.solve()` to the Rust backend (for both default `SOLVER_EXTENSION = 0` and
+`"RUST"`) and enabling `tier=` / `weight=` priority arguments on equations. It is idempotent,
+and `gekko_rust.uninstall_extension()` restores GEKKO's original methods.
 
 ### Option 2: call the solver directly
 

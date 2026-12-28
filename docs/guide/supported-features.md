@@ -35,7 +35,7 @@ Almost every entry in the manifest is "supported with limits", because the limit
 
 | Feature | Status | Limit |
 |---|---|---|
-| `m.Equation`, `m.Equations` | Supported with limits | Equality and inequality. Strict `<` and `>` are treated as `<=` and `>=` ([A-1](../compatibility/gekko-1.3.3-integration-contracts.md)). |
+| `m.Equation`, `m.Equations` | Supported with limits | Equality and inequality, with optional `tier` and `weight` give-up priorities ([Reliability and model manipulations](reliability-and-reductions.md)). Strict `<` and `>` are treated as `<=` and `>=` ([A-1](../compatibility/gekko-1.3.3-integration-contracts.md)). |
 | `m.Minimize`, `m.Maximize`, `m.Obj` | Supported with limits | Several objectives are summed; maximize terms are negated. |
 | `x.dt()` (the `$x` derivative) | Supported with limits | Zero in IMODE 1 to 3 ([A-48](../compatibility/gekko-1.3.3-integration-contracts.md)). Differential in IMODE 4 to 9. |
 | `m.integral`, `m.periodic` | Supported | `periodic` is for dynamic modes only. |
@@ -107,19 +107,19 @@ Option names below are the `m.options.*` attributes.
 | `SOLVER` | Not applicable | Ignored. There is one built-in NLP solver. A numeric `SOLVER` does not raise. |
 | `SOLVER_EXTENSION` | Supported | `'RUST'` (case-insensitive) via `gekko_rust.install_extension()`, or direct dispatch in the bundled `gekko` package. |
 | `SENSITIVITY` | Supported with limits | `SENSITIVITY=1` in IMODE 1 and 3 writes `sensitivity.txt`, `sens_fv.txt`, `sens_mv.txt` and `sens_obj.txt` to `m.path`. Other modes are rejected. |
-| `SCALING`, `REDUCE`, `SEQUENTIAL` | Supported with limits | Accepted, no effect. The solver scales only the objective internally and performs no presolve. IMODE 7 to 9 are the sequential modes. |
+| `SCALING`, `REDUCE`, `SEQUENTIAL` | Supported with limits | Accepted, no effect. Objective scaling is automatic; provably equivalent mathematical tape reductions run automatically (disable with `model_reduce off` in `m.solver_options`). IMODE 7 to 9 are the sequential modes. |
 | `DIAGLEVEL` | Supported with limits | Accepted. External diagnostic files are not written. |
 | `WEB`, `WEB_MENU`, `WEB_REFRESH`, `WEB_PLOT_FREQ`, `CSV_READ`, `CSV_WRITE`, `DBS_READ`, `DBS_WRITE`, `DBS_LEVEL`, `WSL_EXE`, `SPECS`, `STREAM_LEVEL` | Not applicable | Legacy file, web and platform options. |
 | `APPSTATUS`, `SOLVESTATUS`, `OBJFCNVAL`, `ITERATIONS`, `SOLVETIME` | Supported | Written after the solve. Status is 1 on success and 0 on failure. `SOLVETIME` is time in the Rust solver only. `CYCLECOUNT` is incremented on success. |
-| `m.solver_options` | Supported with limits | Reads the documented NLP, `minlp_*`, and shooting keys. Any other string is rejected by name. See [modes](modes.md) and [options](options.md). |
+| `m.solver_options` | Supported with limits | Reads the documented NLP, reliability/reduction (`domain_guard`, `sqrt_reformulation`, `model_reduce`, `tier_strategy`, `equation_give_up`, `control_horizon`, `move_blocking`, `warm_start_mu`), `minlp_*`, and shooting keys. Any other string is rejected by name. See [options](options.md) and [reliability and model manipulations](reliability-and-reductions.md). |
 
 Per-variable options (MV, CV and FV attributes):
 
 | Group | Status | Limit |
 |---|---|---|
 | MV: `STATUS`, `LOWER`, `UPPER`, `DMAX`, `DMAXHI`, `DMAXLO`, `DCOST`, `COST`, `MV_STEP_HOR` | Supported | `DMAX` is also an IMODE 3 move limit measured from the MV value. |
-| CV: `STATUS`, `SP`, `SPHI`, `SPLO`, `TAU`, `WSP`, `WSPHI`, `WSPLO`, `WMODEL` | Supported | IMODE 3 and 6. If `SP` is unset it defaults to the CV's declared value. `SPLO`/`SPHI` are used as a band only when both are set. `TAU` gives the reference trajectory `tau*r' + r = SP`. |
-| CV: `TR_INIT`, `TR_OPEN`, `FSTATUS`, `FDELAY`, `BIAS`, `WMEAS`, `MEAS_GAP`, `MEAS` | Supported with limits | `TR_OPEN` is checked against a closed form. `FSTATUS` must be 0 or 1; a fraction (partial measurement update) is rejected. `MEAS` semantics depend on the mode (see [modes](modes.md#cycling-and-repeated-solves)). `WMEAS` defaults to 20 and `MEAS_GAP` to 1e-3. |
+| CV: `STATUS`, `SP`, `SPHI`, `SPLO`, `TAU`, `WSP`, `WSPHI`, `WSPLO`, `WMODEL`, `TIER` | Supported | IMODE 3 and 6. If `SP` is unset it defaults to the CV's declared value. `SPLO`/`SPHI` are used as a band only when both are set. `TAU` gives the reference trajectory `tau*r' + r = SP`. `TIER >= 1` lifts `LOWER`/`UPPER` and `[SPLO, SPHI]` into soft prioritized DMC give-up constraints. |
+| CV: `TR_INIT`, `TR_OPEN`, `FSTATUS`, `FDELAY`, `BIAS`, `WMEAS`, `MEAS_GAP`, `MEAS` | Supported with limits | `TR_OPEN` is checked against a closed form. `FSTATUS` must be `0` or `1` in IMODE 2/5, while `0 < FSTATUS <= 1` applies exponentially filtered bias updates in IMODE 6. `MEAS` semantics depend on the mode (see [modes](modes.md#cycling-and-repeated-solves)). `WMEAS` defaults to 20 and `MEAS_GAP` to 1e-3. |
 | FV: `STATUS`, `FSTATUS`, `MEAS`, `DMAX`, `LOWER`, `UPPER` | Supported with limits | Same `FSTATUS` and `MEAS` rules. `MEAS` on an FV decision (`STATUS=1`) is rejected outside IMODE 4. |
 | MV: `FSTATUS`, `MEAS` | Supported with limits | Same rules. |
 | `SV.MEAS` | Rejected before solving | |

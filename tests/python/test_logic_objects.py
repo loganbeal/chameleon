@@ -4,7 +4,6 @@ Every test runs under ``isolated_solve`` and checks ``assert_clean``. Expected v
 closed forms and analytical optima.
 """
 
-import json
 import os
 
 import numpy as np

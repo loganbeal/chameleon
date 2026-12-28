@@ -6,10 +6,8 @@ Every Rust-path test runs under ``isolated_solve`` (contracts §11.6) and checks
 """
 
 import math
-import os
 
 import pytest
-from conftest import ExternalProcessBlocked
 
 gekko = pytest.importorskip("gekko")
 gekko_rust = pytest.importorskip("gekko_rust")

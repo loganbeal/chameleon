@@ -15,7 +15,7 @@ use std::time::Instant;
 use gekko_rs_autodiff::{AdWorkspace, DiffModel};
 use gekko_rs_core::diag::{Diagnostic, ErrorKind, ModelError};
 use gekko_rs_core::domain_guard::{needs_domain_guard, protect_domains, DomainGuardOptions};
-use gekko_rs_core::CompiledModel;
+use gekko_rs_core::{CompiledModel, ReductionOptions};
 use gekko_rs_linalg::{DenseMatrix, Ldlt, LinalgError};
 
 use crate::bfgs::HessianApproximation;
@@ -45,6 +45,9 @@ pub struct SolveOptions {
     pub domain_guard: bool,
     /// Detailed configuration for automatic domain protection.
     pub domain_guard_options: DomainGuardOptions,
+    /// Provably equivalent mathematical tape reduction options used when compiling transformed
+    /// subproblems (domain guards, tiered stages, branch-and-bound nodes). Default: enabled.
+    pub reduction_options: ReductionOptions,
     /// Optional warm-start initial barrier parameter `μ₀` (and small bound push `1e-9`) for
     /// receding-horizon MPC cycling and multi-stage solves. `None` uses the standard cold-start
     /// `μ₀ = 0.1`.
@@ -107,6 +110,7 @@ impl Default for SolveOptions {
             hessian_approximation: HessianApproximation::Exact,
             domain_guard: true,
             domain_guard_options: DomainGuardOptions::default(),
+            reduction_options: ReductionOptions::default(),
             warm_start_mu: None,
             tier_options: crate::tiered::TierOptions::default(),
         }
@@ -466,7 +470,7 @@ fn solve_with_optional_guard(
             let orig_vars = pm.original_vars;
             let orig_cons = pm.original_constraints;
             let init_x = pm.initial_x;
-            let compiled = CompiledModel::new(pm.model)?;
+            let compiled = CompiledModel::new_with_options(pm.model, opts.reduction_options)?;
             let diff = DiffModel::new(compiled);
             let inner_opts = SolveOptions {
                 domain_guard: false,

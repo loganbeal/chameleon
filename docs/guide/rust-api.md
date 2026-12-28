@@ -94,6 +94,9 @@ Functions evaluated outside their domain (for example `Log` of a non-positive nu
 | `less_equal(lhs, rhs, origin)` | `lhs <= rhs` |
 | `greater_equal(lhs, rhs, origin)` | `lhs >= rhs` |
 | `constrain(expr, lower, upper, origin) -> Result<EquationId, ModelError>` | `lower <= expr <= upper`; returns an `InvalidModel` error if a bound is NaN or `lower > upper` |
+| `constrain_tiered(expr, lower, upper, tier, weight, origin)` | Prioritized soft constraint at DMC tier `tier >= 1` (`0` = hard) with within-tier weight `weight > 0` |
+| `equal_tiered` / `less_equal_tiered` / `greater_equal_tiered` / `tiered_bound` | Convenience constructors for prioritized soft equations and soft variable bounds |
+| `set_constraint_priority(eq, tier, weight)` / `set_constraint_role(eq, role)` | Set or update priority tier and structural [`ConstraintRole`](../../crates/gekko-rs-core/src/model.rs) |
 | `objective(expr, Sense, origin) -> ObjectiveId` | Objective term. `Sense` is `gekko_rs_core::model::Sense::{Minimize, Maximize}`. Several terms are summed (maximize terms are negated). |
 
 The builder also has methods for complementarity conditions, integer variables
@@ -104,16 +107,21 @@ the GEKKO frontend uses; see the API reference.
 
 ### Compiling and evaluating
 
-`CompiledModel::new(model)` validates the model and builds a reusable evaluation tape. All
-evaluation functions take the variable vector `x` (in declaration order) and the parameter
+`CompiledModel::new(model)` validates the model, applies provably equivalent mathematical tape
+reductions (`ReductionOptions::default()`), and builds a reusable evaluation tape. Use
+`CompiledModel::new_unreduced(model)` to disable reductions, or
+`CompiledModel::new_with_options(model, opts)` to toggle individual reduction families
+([Reliability and model manipulations](reliability-and-reductions.md#4-mathematical-tape-reductions)).
+All evaluation functions take the variable vector `x` (in declaration order) and the parameter
 vector `p`.
 
 | Method | Result |
 |---|---|
-| `evaluate_constraints(&x, &p) -> Result<Vec<f64>, ModelError>` | Constraint expressions in declaration order. An equation `lhs = rhs` is stored as `lhs - rhs`, so a satisfied equality is `0`. |
+| `evaluate_constraints(&x, &p) -> Result<Vec<f64>, ModelError>` | Constraint residuals in declaration order. An equation `lhs = rhs` is stored as `lhs - rhs`, so a satisfied equality is `0`. |
 | `evaluate_objective(&x, &p) -> Result<f64, ModelError>` | Total objective (maximize terms negated) |
 | `evaluate_intermediates(&x, &p)` | Values of the named intermediates |
 | `evaluate_constraints_into(&x, &p, &mut ws, &mut out)` | The same without allocating; `ws` comes from `workspace()` |
+| `reduction_options()` / `reduction_stats()` | The `ReductionOptions` and `ReductionStats` (`ops_before`, `ops_after`, `ops_removed()`, …) used to condense the tape |
 | `model()` | Borrow the underlying `Model` |
 | `model().initial_point()` / `.parameter_point()` | The stored initial values as dense vectors (`None` if any is a trajectory) |
 
@@ -178,6 +186,7 @@ workspace across calls.
 | `vjp(x, p, w, ws, out)` | Transposed Jacobian times vector, `Jᵀ w` (length = number of variables) |
 | `hvp(x, p, sigma, lambda, d, ws, out)` | Hessian of the Lagrangian `σ f + Σ λᵢ cᵢ` times `d` |
 | `hessian_values(x, p, sigma, lambda, ws, out)` | Lower-triangle Lagrangian Hessian values in `hessian_pattern()` order |
+| `is_qp() -> bool` | True iff all constraints are linear and the objective is at most quadratic (enables exact constant-`J`/`H` caching in `ModelNlp`) |
 | `compiled() -> &CompiledModel` | The wrapped model |
 
 All of them return `Result<_, ModelError>`. `x` is the variable vector, `p` the parameter
@@ -223,7 +232,8 @@ min f(x)   s.t.   cL <= c(x) <= cU,   xL <= x <= xU
 
 from the variables' initial values with a primal-dual interior-point method.
 `solve_from(&d, &x0, &p, &options)` starts from the vector `x0` (all variables, in model
-order) instead.
+order) instead. For explicit per-tier reports, call `gekko_rs_solvers::tiered::solve_tiered`
+or `solve_tiered_from`.
 
 Both return `Result<SolveReport, ModelError>`. The `Err` case is a model problem (for example
 a domain error at the starting point). A solver that fails to converge is **not** an `Err`: it
@@ -242,12 +252,18 @@ is a non-success `SolveStatus` inside the report, so always check `status`.
 | `log` | `bool` | `true` | Keep a per-iteration log in the report |
 | `algorithm` | `Algorithm` | `Filter` | `Filter`: filter line search with feasibility restoration (the robust default). `Interim`: the simpler merit-function method, kept as a reference. |
 | `linear_solver` | `LinearSolver` | `Auto` | KKT factorization of the filter method: `Auto` (dense up to n + m = 50, sparse above), `Dense`, `Sparse` (with a pivoting fallback), `SparseStatic` (no pivoting) |
+| `hessian_approximation` | `HessianApproximation` | `Exact` | `Exact`, `LimitedMemory { history }`, or `Bfgs` |
+| `domain_guard` | `bool` | `true` | Automatically guard `log`, `log10`, `sqrt`, `asin`, `acos`, fractional/variable `pow`, and `exp`/`sinh`/`cosh` overflow via variable bounds |
+| `domain_guard_options` | `DomainGuardOptions` | `default()` | Controls `guard_overflow`, `overflow_limit`, and `sqrt_reformulation` (`BoundGuard` or `SmoothAux`) |
+| `reduction_options` | `ReductionOptions` | `default()` | Mathematical tape reduction options used when compiling transformed subproblems (set to `ReductionOptions::disabled()` to turn off) |
+| `warm_start_mu` | `Option<f64>` | `None` | Optional warm-start initial barrier parameter `μ₀` for receding-horizon MPC |
+| `tier_options` | `TierOptions` | `default()` | Tiered constraint give-up strategy (`TierStrategy`) and automatic fallback policy (`EquationGiveUpPolicy`, default `Off`) |
 
 ### `SolveReport`
 
 | Field | Meaning |
 |---|---|
-| `status: SolveStatus` | How the solve ended (see below); `status.is_success()` is true only for `Converged` |
+| `status: SolveStatus` | How the solve ended (see below); `status.is_success()` is true for `Converged` and `Acceptable` |
 | `x: Vec<f64>` | Variable values at the last accepted iterate (all variables, fixed ones included) |
 | `objective: f64` | Total objective (maximize terms negated) |
 | `constraints: Vec<f64>` | Constraint values `c(x)` |
@@ -256,6 +272,8 @@ is a non-success `SolveStatus` inside the report, so always check `status`.
 | `iterations: usize` | Iterations performed |
 | `primal_infeasibility`, `dual_infeasibility`, `complementarity`, `scaled_error`, `mu` | Final termination measures |
 | `solve_time: f64` | Wall-clock seconds |
+| `domain_guards: usize` | Number of automatic domain guards inserted for this solve |
+| `released_equations: Vec<ReleasedEquation>` | Constraints/equations relaxed via tiered give-up or `equation_give_up`, with their final violations |
 | `log: Vec<IterationRecord>` | Per-iteration records (if `log` was on) |
 | `message: String` | Human-readable note on the termination |
 

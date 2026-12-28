@@ -183,14 +183,31 @@ pub struct CompiledModel {
     con_slots: Vec<u32>,
     obj_slots: Vec<(u32, Sense)>,
     int_slots: Vec<u32>,
+    reduction_options: crate::reduce::ReductionOptions,
+    reduction_stats: crate::reduce::ReductionStats,
 }
 
 impl CompiledModel {
-    /// Compile a model.
+    /// Compile a model with default mathematical tape reductions enabled
+    /// ([`crate::reduce::ReductionOptions::default`]).
     ///
     /// Errors if the model contains constructs that cannot be evaluated pointwise yet (time
     /// derivatives need dynamic transcription, Phase 5).
     pub fn new(model: Model) -> Result<Self, ModelError> {
+        Self::new_with_options(model, crate::reduce::ReductionOptions::default())
+    }
+
+    /// Compile a model without mathematical tape reductions
+    /// ([`crate::reduce::ReductionOptions::disabled`]).
+    pub fn new_unreduced(model: Model) -> Result<Self, ModelError> {
+        Self::new_with_options(model, crate::reduce::ReductionOptions::disabled())
+    }
+
+    /// Compile a model with explicit [`crate::reduce::ReductionOptions`].
+    pub fn new_with_options(
+        model: Model,
+        reduction_options: crate::reduce::ReductionOptions,
+    ) -> Result<Self, ModelError> {
         let roots_con: Vec<ExprId> = model.constraints.values().map(|c| c.expr).collect();
         let roots_obj: Vec<ExprId> = model.objectives.values().map(|o| o.expr).collect();
         let roots_int: Vec<ExprId> = model.intermediates.values().map(|i| i.expr).collect();
@@ -271,26 +288,59 @@ impl CompiledModel {
             owner.push(owner_by_node[i]);
         }
         let s = |e: ExprId| slot_of[e.index()];
-        let con_slots = roots_con.iter().map(|e| s(*e)).collect();
-        let obj_slots = model
+        let raw_con_slots: Vec<u32> = roots_con.iter().map(|e| s(*e)).collect();
+        let raw_obj_slots: Vec<(u32, Sense)> = model
             .objectives
             .values()
             .map(|o| (s(o.expr), o.sense))
             .collect();
-        let int_slots = roots_int.iter().map(|e| s(*e)).collect();
+        let raw_int_slots: Vec<u32> = roots_int.iter().map(|e| s(*e)).collect();
+
+        let all_roots: Vec<u32> = raw_con_slots
+            .iter()
+            .copied()
+            .chain(raw_obj_slots.iter().map(|&(sl, _)| sl))
+            .chain(raw_int_slots.iter().copied())
+            .collect();
+        let reduced = crate::reduce::reduce_tape(&tape, &owner, &all_roots, reduction_options);
+        let con_slots = raw_con_slots
+            .iter()
+            .map(|&sl| reduced.slot_map[sl as usize])
+            .collect();
+        let obj_slots = raw_obj_slots
+            .iter()
+            .map(|&(sl, sense)| (reduced.slot_map[sl as usize], sense))
+            .collect();
+        let int_slots = raw_int_slots
+            .iter()
+            .map(|&sl| reduced.slot_map[sl as usize])
+            .collect();
+
         Ok(Self {
             model,
-            tape,
-            owner,
+            tape: reduced.tape,
+            owner: reduced.owner,
             con_slots,
             obj_slots,
             int_slots,
+            reduction_options,
+            reduction_stats: reduced.stats,
         })
     }
 
     /// The underlying model.
     pub fn model(&self) -> &Model {
         &self.model
+    }
+
+    /// Reduction options used when compiling this tape.
+    pub fn reduction_options(&self) -> crate::reduce::ReductionOptions {
+        self.reduction_options
+    }
+
+    /// Statistics from the mathematical tape reduction pass.
+    pub fn reduction_stats(&self) -> crate::reduce::ReductionStats {
+        self.reduction_stats
     }
 
     /// The tape, in topological order.

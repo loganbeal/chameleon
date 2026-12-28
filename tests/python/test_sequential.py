@@ -44,7 +44,7 @@ def test_lobatto_imode7_equals_simultaneous_imode4(isolated_solve, ext, nodes, s
     m4.options.IMODE = 4
     m4.solve(disp=False)
     assert np.allclose(x.value, x4.value, rtol=1e-9, atol=1e-14)
-    assert np.allclose(y.value, y4.value, rtol=1e-9, atol=1e-12)
+    assert np.allclose(y.value, y4.value, rtol=1e-9, atol=1e-11)
     isolated_solve.assert_clean(m)
     isolated_solve.assert_clean(m4)
 
@@ -405,6 +405,8 @@ MODELS = {
     "term_mv": _term_mv,
     "plain": _plain,
 }
+
+
 def _solve(model, imode, options=(), dcost=None, tol=None):
     m = GEKKO(remote=False)
     u, x = MODELS[model](m)

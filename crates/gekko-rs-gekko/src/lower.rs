@@ -2013,13 +2013,15 @@ pub fn hessian_approximation(raw: &RawModel) -> HessianApproximation {
     }
 }
 
-/// DMC, domain-protection, and tiered-priority settings parsed from `m.solver_options`.
+/// DMC, domain-protection, tape-reduction, and tiered-priority settings parsed from `m.solver_options`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DmcSolverSettings {
     /// Automatic numerical domain protection (`domain_guard on|off`; default `true`).
     pub domain_guard: bool,
     /// Domain protection options (`sqrt_reformulation guard|smooth`).
     pub domain_guard_options: DomainGuardOptions,
+    /// Mathematical tape reduction options (`model_reduce on|off`; default enabled).
+    pub model_reduce: gekko_rs_core::ReductionOptions,
     /// Tiered constraint / equation give-up options (`tier_strategy`, `equation_give_up`).
     pub tier_options: TierOptions,
     /// Optional DMC control horizon `M` (`control_horizon M`) applied to piecewise MVs.
@@ -2035,6 +2037,7 @@ impl Default for DmcSolverSettings {
         Self {
             domain_guard: true,
             domain_guard_options: DomainGuardOptions::default(),
+            model_reduce: gekko_rs_core::ReductionOptions::default(),
             tier_options: TierOptions::default(),
             control_horizon: None,
             move_blocks: Vec::new(),
@@ -2055,7 +2058,7 @@ fn parse_move_blocks(spec: &str) -> Option<Vec<usize>> {
     (!blocks.is_empty()).then_some(blocks)
 }
 
-/// Parse DMC / domain-protection / tiered-priority entries from `m.solver_options`.
+/// Parse DMC / domain-protection / tape-reduction / tiered-priority entries from `m.solver_options`.
 pub fn dmc_solver_settings(raw: &RawModel) -> DmcSolverSettings {
     let mut s = DmcSolverSettings::default();
     for opt in &raw.solver_options {
@@ -2063,6 +2066,12 @@ pub fn dmc_solver_settings(raw: &RawModel) -> DmcSolverSettings {
         match words.as_slice() {
             ["domain_guard", "on" | "1" | "true"] => s.domain_guard = true,
             ["domain_guard", "off" | "0" | "false"] => s.domain_guard = false,
+            ["model_reduce", "on" | "1" | "true"] => {
+                s.model_reduce = gekko_rs_core::ReductionOptions::default();
+            }
+            ["model_reduce", "off" | "0" | "false"] => {
+                s.model_reduce = gekko_rs_core::ReductionOptions::disabled();
+            }
             ["sqrt_reformulation", "guard"] => {
                 s.domain_guard_options.sqrt_reformulation = SqrtReformulation::BoundGuard;
             }
@@ -2129,7 +2138,7 @@ pub fn minlp_settings(raw: &RawModel, diags: &mut Vec<Diagnostic>) -> MinlpOptio
                 "model.solver_options",
             )
             .entity("m.solver_options")
-            .remedy("the Rust solver reads only minlp_maximum_iterations, minlp_max_iter_with_int_sol, minlp_as_nlp, minlp_branch_method, minlp_integer_tol, minlp_gap_tol, minlp_print_level, nlp_maximum_iterations, hessian_approximation, limited_memory_max_history, domain_guard, sqrt_reformulation, tier_strategy, equation_give_up, control_horizon, move_blocking, warm_start_mu and the Rust-only minlp_root_starts, minlp_node_starts and nlp_starts")
+            .remedy("the Rust solver reads only minlp_maximum_iterations, minlp_max_iter_with_int_sol, minlp_as_nlp, minlp_branch_method, minlp_integer_tol, minlp_gap_tol, minlp_print_level, nlp_maximum_iterations, hessian_approximation, limited_memory_max_history, domain_guard, sqrt_reformulation, model_reduce, tier_strategy, equation_give_up, control_horizon, move_blocking, warm_start_mu and the Rust-only minlp_root_starts, minlp_node_starts and nlp_starts")
         };
         let count = |v: &str| {
             v.parse::<f64>()
@@ -2178,9 +2187,11 @@ pub fn minlp_settings(raw: &RawModel, diags: &mut Vec<Diagnostic>) -> MinlpOptio
                 Some(_) => {}
                 None => diags.push(bad("expected a whole number ≥ 1")),
             },
-            // DMC / numerical domain protection / tiered priorities (read by `dmc_solver_settings`).
+            // DMC / numerical domain protection / tape reduction / tiered priorities (read by `dmc_solver_settings`).
             ["domain_guard", "on" | "off" | "1" | "0" | "true" | "false"] => {}
             ["domain_guard", _] => diags.push(bad("expected 'on' or 'off'")),
+            ["model_reduce", "on" | "off" | "1" | "0" | "true" | "false"] => {}
+            ["model_reduce", _] => diags.push(bad("expected 'on' or 'off'")),
             ["sqrt_reformulation", "guard" | "smooth"] => {}
             ["sqrt_reformulation", _] => diags.push(bad("expected 'guard' or 'smooth'")),
             ["tier_strategy", "auto" | "iterative-release" | "lexicographic" | "exact-penalty"] => {}
@@ -8216,6 +8227,7 @@ mod tests {
         let mut r = base();
         r.solver_options = vec![
             "domain_guard off".into(),
+            "model_reduce off".into(),
             "sqrt_reformulation smooth".into(),
             "tier_strategy iterative-release".into(),
             "equation_give_up on".into(),
@@ -8228,6 +8240,7 @@ mod tests {
         assert!(diags.is_empty(), "{diags:?}");
         let s = dmc_solver_settings(&r);
         assert!(!s.domain_guard);
+        assert!(!s.model_reduce.enabled);
         assert_eq!(
             s.domain_guard_options.sqrt_reformulation,
             SqrtReformulation::SmoothAux
@@ -8270,6 +8283,7 @@ mod tests {
         // Invalid values are rejected with diagnostics.
         for bad in [
             "domain_guard maybe",
+            "model_reduce maybe",
             "sqrt_reformulation cubic",
             "tier_strategy greedy",
             "equation_give_up random",

@@ -55,10 +55,11 @@ pub enum SqrtReformulation {
 /// Configuration for [`protect_domains`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DomainGuardOptions {
-    /// Also guard `exp(a)` (`a <= overflow_limit`) and `sinh(a)`/`cosh(a)`
-    /// (`|a| <= overflow_limit`) against IEEE 754 `f64` overflow.
+    /// Also guard `exp(a)`, `sinh(a)`, and `cosh(a)` (`|a| <= overflow_limit`) against IEEE 754
+    /// `f64` overflow and flat underflow drift.
     pub guard_overflow: bool,
-    /// Upper/symmetric bound used when `guard_overflow` is enabled (default: `700.0`).
+    /// Symmetric bound `[-overflow_limit, +overflow_limit]` used when `guard_overflow` is enabled
+    /// (default: `300.0`).
     pub overflow_limit: f64,
     /// Strategy for protecting `sqrt`.
     pub sqrt_reformulation: SqrtReformulation,
@@ -214,7 +215,7 @@ fn node_requirement(
         }),
         Node::Call(Func::Exp, a) if opts.guard_overflow => Some(Requirement {
             operand: a,
-            lower: f64::NEG_INFINITY,
+            lower: -opts.overflow_limit,
             upper: opts.overflow_limit,
             reason: "exp",
             smooth_sqrt: false,

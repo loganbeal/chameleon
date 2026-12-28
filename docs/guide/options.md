@@ -68,7 +68,7 @@ is rejected: `InvalidModel: must be a number, got "6" [m.options.IMODE]`. Option
 | `MAX_ITER` (250) | Honoured | Iteration limit of the interior-point method. Reaching it is a failure (`status` `"max_iterations"`, see [section 2](#2-output-options-written-after-a-solve)). Must be a non-negative whole number: `ModelError: MAX_ITER must be a non-negative integer, got 2.5`. |
 | `MAX_TIME` (1e20) | Honoured | Wall-clock limit in seconds, checked once per iteration. Reaching it is a failure (`status` `"time_limit"`). Must be positive: `ModelError: MAX_TIME must be positive, got 0.0`. With `COLDSTART = 2` the limit covers the whole interval-by-interval start. |
 | `SCALING` (1) | Ignored | The solver scales the objective internally; variables and constraints are not scaled, so scale badly conditioned models yourself. |
-| `REDUCE` (0) | Ignored | No presolve elimination. The optimum is the same. |
+| `REDUCE` (0) | Ignored | Legacy presolve option (no effect). Provably equivalent mathematical tape reductions (identities, strength reductions, commutative CSE and dead-slot compaction) run automatically during compilation and can be toggled with `"model_reduce on|off"` in `m.solver_options`; see [Reliability and model manipulations](reliability-and-reductions.md#4-mathematical-tape-reductions). |
 | `SEQUENTIAL` (0) | Ignored | IMODE 1 to 6 are always solved simultaneously. The sequential methods are the separate IMODE 7 to 9. |
 | `DIAGLEVEL` (0) | Ignored | External diagnostic files are not written. Use `disp=True` and `m._rust_result` instead. |
 
@@ -228,18 +228,20 @@ fitted to its measurements; in IMODE 4 they have no effect.
 | `TR_INIT` | Honoured | 0: trajectory starts at the set point. 1 or 2: starts at `y(t_0) + BIAS`; on repeated solves 1 continues the previous trajectory from the third solve on and 2 restarts every solve (A-28). |
 | `TR_OPEN` | Honoured | Opening of the trajectory funnel (with `TR_INIT >= 1`), default 1. |
 | `BIAS` | Honoured | Additive offset seen by set-point terms in IMODE 6. Set to `MEAS - y(t_0)` when a measurement applies after the first solve; written back to `CV.BIAS` after each solve. Not used in IMODE 4 or 5. |
-| `FSTATUS` | Honoured (0 or 1) | In IMODE 2 and 5: 1 (default) fits the CV to its values/measurements, 0 does not (A-23, A-24). Fractions are rejected as for MVs (`cv.fstatus`). |
+| `FSTATUS` | Honoured | In IMODE 2 and 5: `0` or `1` (default `1` fits the CV to its values/measurements; fractions rejected). In IMODE 6: `0 < FSTATUS <= 1` applies IMC/DMC exponentially filtered output bias updating (`bias_new = (1 - FSTATUS) * bias_old + FSTATUS * (MEAS - y)`). |
 | `MEAS` | Honoured, limited | IMODE 6: no effect on a first solve (A-22), later sets `BIAS`. IMODE 5: newest point of the estimation window. IMODE 4: ignored. Rejected in steady-state modes (`cv.meas`). A `MEAS` set together with new values is dropped, as GEKKO does. |
 | `WMEAS`, `WMODEL` | Honoured (IMODE 2, 5, 8) | Weights on the measurement mismatch (default 20) and on the model change (default 2). |
 | `MEAS_GAP` | Honoured (`EV_TYPE = 1`) | Dead band of half-width `MEAS_GAP / 2` around each measurement, default 1e-3. |
 | `FDELAY` | Honoured (IMODE 5, 8) | Measurement delay in steps (the measurement sits at `t_(N-FDELAY)`), default 0. |
 | `COST` | Honoured | See MV. |
+| `TIER` | Honoured (IMODE 3, 6) | DMC priority tier (`>= 1`, smaller = higher priority; `0` or `None` = hard). Lifts `LOWER`/`UPPER` and `[SPLO, SPHI]` into soft prioritized constraints across the control window (`k >= CV_WGT_START`) so infeasible upsets give up lower-priority CVs first instead of failing. See [Reliability and model manipulations](reliability-and-reductions.md#2-tiered-constraint-and-equation-give-up). |
 | `PRED`, `MODEL`, `LSTVAL` | Not computed | Output options, not written. |
-| `CRITICAL`, `TIER`, `VDVL`, `VLACTION`, `VLHI`, `VLLO` | Ignored | Not read. |
+| `CRITICAL`, `VDVL`, `VLACTION`, `VLHI`, `VLLO` | Ignored | Not read. |
 
 Every row is backed by tests listed in the [manifest](../compatibility/manifest.toml); the maths is
-in [mpc-option-semantics.md](../numerical/mpc-option-semantics.md) and
-[estimation.md](../numerical/estimation.md).
+in [mpc-option-semantics.md](../numerical/mpc-option-semantics.md),
+[estimation.md](../numerical/estimation.md) and
+[dmc-mpc-reliability.md](../numerical/dmc-mpc-reliability.md).
 
 ---
 
@@ -249,7 +251,7 @@ GEKKO's `m.solver_options` is a list of strings such as `"minlp_gap_tol 0.01"` (
 into `"key value"` strings). The Rust path reads a small fixed vocabulary, and the vocabulary
 depends on the IMODE:
 
-* IMODE 1 to 6: the NLP and branch-and-bound keys (first two tables).
+* IMODE 1 to 6: the NLP, reliability/reduction, and branch-and-bound keys (first two tables).
 * IMODE 7, 8 and 9: the shooting keys (third table).
 
 **Any other entry is rejected before solving**, in either group, including entries that are valid
@@ -263,12 +265,20 @@ UnsupportedFeature: m.solver_options entry "max_iter 10": not an option the Rust
 are separated by white space and are case-sensitive. Entries are only checked when you solve, not
 by `gekko_rust.check(m)` with its default purpose.
 
-### IMODE 1 to 6: NLP options
+### IMODE 1 to 6: NLP, reliability, and model-manipulation options
 
 | Entry | Accepted values | Default | Meaning |
 |---|---|---|---|
 | `hessian_approximation <mode>` | `exact`, `limited-memory`, `bfgs` | `exact` | Lagrangian Hessian used by the filter interior-point solver. `exact` uses exact second derivatives; `limited-memory` uses compact L-BFGS solved via Sherman–Morrison–Woodbury (scales to large sparse models without evaluating second derivatives); `bfgs` uses full dense damped BFGS. See [filter-line-search.md](../numerical/filter-line-search.md#31-optional-quasi-newton-hessian-approximations-bfgsrs). |
 | `limited_memory_max_history N` | whole number >= 1 | 6 | Number of recent curvature pairs stored when `hessian_approximation limited-memory` is active. |
+| `domain_guard <mode>` | `on`, `off`, `1`, `0`, `true`, `false` | `on` | Automatically protects `log`, `log10`, `sqrt`, `asin`, `acos`, fractional/variable `pow`, and `exp`/`sinh`/`cosh` overflow by tightening free variable bounds or inserting deduplicated bounded auxiliary guard variables. Pass `domain_guard off` to disable. See [Reliability and model manipulations](reliability-and-reductions.md#3-numerical-domain-protection). |
+| `sqrt_reformulation <mode>` | `guard`, `smooth` | `guard` | `guard`: keeps `sqrt(g)` with `g >= 0`. `smooth`: replaces `sqrt(expr)` with `s >= 0` and smooth polynomial equality `s^2 - expr = 0` to eliminate the `sqrt'(0) = +inf` derivative singularity. |
+| `model_reduce <mode>` | `on`, `off`, `1`, `0`, `true`, `false` | `on` | Enables or disables provably equivalent mathematical tape reductions (zero/one/sign identities, linear merging, constant reassociation, power/division strength reductions, function identities, commutative CSE and dead-slot compaction). Pass `model_reduce off` to emit the raw unreduced tape. See [Reliability and model manipulations](reliability-and-reductions.md#4-mathematical-tape-reductions). |
+| `tier_strategy <mode>` | `auto`, `iterative-release`, `lexicographic`, `exact-penalty` | `auto` | Strategy used when the model has prioritized constraints (`m.Equation(..., tier=k)` or `cv.TIER = k`). `auto` / `iterative-release` tries the hard solve first and releases tiers top-down only on failure; `lexicographic` cascades bottom-up from Tier 1; `exact-penalty` uses one augmented NLP with geometrically separated weights. |
+| `equation_give_up <policy>` | `off`, `0`, `false`, `inequalities`, `equations`, `on`, `1`, `true`, `all` | `off` | Automatic conflict-directed fallback when un-tiered constraints are infeasible. `inequalities` releases violated user/control inequalities; `equations` / `on` also allows user algebraic equalities (keeping ODE dynamics hard); `all` also allows ODE dynamics as a last resort. Domain guards, collocation equations, and `DMAX` move limits are never released. |
+| `control_horizon M` | whole number >= 1 | none (full horizon) | DMC control horizon applied to piecewise MVs in IMODE 6: MVs move for the first `M` steps and are held constant thereafter by sharing variables. |
+| `move_blocking b1,b2,...` | comma-separated positive integers | none | Non-uniform DMC move-blocking schedule in IMODE 6 (for example `move_blocking 1,1,2,4`). |
+| `warm_start_mu x` | positive finite number | none (cold start `0.1`) | Initial barrier parameter `μ₀` (and small initial bound push `1e-9`) for fast receding-horizon warm-started MPC cycles. |
 | `nlp_starts N` | whole number >= 1 | 1 | Rust only. Solve the model from your start and from N − 1 more points (the middle of each variable's bounds, then fixed-seed points in them; a side without a bound uses your value ± 10·max(1, \|value\|)), and return your start's answer unless another start converges to an objective lower by more than 1e-6·max(1, \|f\|). The answer is still a local optimum. Costs up to N solves; `m.options.ITERATIONS` is the total, `m._rust_result.multistart` lists each start's objective. A model with integer variables refuses N > 1: use `minlp_root_starts`. See [multistart.md](../numerical/multistart.md). |
 
 ### IMODE 1 to 6: integer variables (branch and bound)
@@ -293,15 +303,21 @@ Error texts (all `UnsupportedFeature`, feature `model.solver_options`):
 
 | Bad entry | Message |
 |---|---|
-| `minlp_maximum_iterations 0` (or 1.5, `nlp_maximum_iterations 0`, `limited_memory_max_history 0`, `minlp_root_starts 0`, `minlp_node_starts 0`, `nlp_starts 0`, ...) | `m.solver_options entry "minlp_maximum_iterations 0": expected a whole number ≥ 1` |
+| `minlp_maximum_iterations 0` (or 1.5, `nlp_maximum_iterations 0`, `limited_memory_max_history 0`, `control_horizon 0`, `minlp_root_starts 0`, `minlp_node_starts 0`, `nlp_starts 0`, ...) | `m.solver_options entry "minlp_maximum_iterations 0": expected a whole number ≥ 1` |
 | `hessian_approximation sr1` | `... expected 'exact', 'limited-memory' or 'bfgs'` |
+| `domain_guard maybe` / `model_reduce maybe` | `... expected 'on' or 'off'` |
+| `sqrt_reformulation cubic` | `... expected 'guard' or 'smooth'` |
+| `tier_strategy greedy` | `... expected 'auto', 'iterative-release', 'lexicographic' or 'exact-penalty'` |
+| `equation_give_up random` | `... expected 'off', 'inequalities', 'equations', 'on' or 'all'` |
+| `move_blocking 1,0,2` | `... expected comma-separated positive integers, e.g. 1,1,2,4` |
+| `warm_start_mu -1` | `... expected a positive number` |
 | `minlp_branch_method 9` | `... expected 1 (depth first), 2 (breadth first), 3 (lowest leaf) or 4 (highest leaf)` |
 | `minlp_integer_tol 0.7` | `... expected a number in (0, 0.5)` |
 | `minlp_gap_tol -1` | `... expected a positive number` |
 | `nlp_starts 3` on a model with integer variables | `... a model with integer variables is searched by branch and bound; use minlp_root_starts and minlp_node_starts` |
 | anything else (also a wrong word count, `minlp_as_nlp 2`) | `... not an option the Rust solver reads` |
 
-The hint printed with them lists the thirteen accepted keys.
+The hint printed with them lists all accepted keys.
 
 ### IMODE 7, 8 and 9: shooting
 

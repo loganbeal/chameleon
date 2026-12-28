@@ -1230,6 +1230,25 @@ impl PyCompiledModel {
     fn tape_len(&self) -> usize {
         self.diff.compiled().tape_len()
     }
+    /// Statistics from the mathematical tape reduction pass (`ops_before`, `ops_after`,
+    /// `ops_removed`, `algebraic_rewrites`, `constant_folds`, `strength_reductions`,
+    /// `function_rewrites`, `cse_hits`, `dead_slots_removed`, `enabled`).
+    #[getter]
+    fn reduction_stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let st = self.diff.compiled().reduction_stats();
+        let d = PyDict::new(py);
+        d.set_item("enabled", self.diff.compiled().reduction_options().enabled)?;
+        d.set_item("ops_before", st.ops_before)?;
+        d.set_item("ops_after", st.ops_after)?;
+        d.set_item("ops_removed", st.ops_removed())?;
+        d.set_item("algebraic_rewrites", st.algebraic_rewrites)?;
+        d.set_item("constant_folds", st.constant_folds)?;
+        d.set_item("strength_reductions", st.strength_reductions)?;
+        d.set_item("function_rewrites", st.function_rewrites)?;
+        d.set_item("cse_hits", st.cse_hits)?;
+        d.set_item("dead_slots_removed", st.dead_slots_removed)?;
+        Ok(d)
+    }
     /// Fully parenthesized text of each compiled constraint residual (diagnostics).
     fn constraint_texts(&self) -> Vec<String> {
         let m = self.diff.compiled().model();
@@ -1525,6 +1544,7 @@ impl PyCompiledModel {
                 hessian_approximation,
                 domain_guard: self.dmc.domain_guard,
                 domain_guard_options: self.dmc.domain_guard_options,
+                reduction_options: self.dmc.model_reduce,
                 warm_start_mu: self.dmc.warm_start_mu,
                 tier_options: self.dmc.tier_options.clone(),
             };
@@ -1612,6 +1632,7 @@ impl PyCompiledModel {
             d.set_item("scaled_error", r.scaled_error)?;
             d.set_item("solve_time", r.solve_time)?;
             d.set_item("domain_guards", r.domain_guards)?;
+            d.set_item("reduction_stats", self.reduction_stats(py)?)?;
             let released = PyList::empty(py);
             for eq in &r.released_equations {
                 let item = PyDict::new(py);
@@ -1725,11 +1746,12 @@ impl PyCompiledModel {
 
 /// Compile a raw model dict (from `model_adapter.extract`).
 #[pyfunction]
-#[pyo3(signature = (raw, purpose="evaluate"))]
+#[pyo3(signature = (raw, purpose="evaluate", reduce=None))]
 fn compile_raw(
     py: Python<'_>,
     raw: &Bound<'_, PyDict>,
     purpose: &str,
+    reduce: Option<bool>,
 ) -> PyResult<PyCompiledModel> {
     guarded(|| {
         let raw = raw_from_py(raw)?;
@@ -1737,7 +1759,14 @@ fn compile_raw(
         let minlp = minlp_settings(&raw, &mut Vec::new());
         let nlp_starts = crate::lower::nlp_starts(&raw);
         let hessian_approximation = crate::lower::hessian_approximation(&raw);
-        let dmc = crate::lower::dmc_solver_settings(&raw);
+        let mut dmc = crate::lower::dmc_solver_settings(&raw);
+        if let Some(enabled) = reduce {
+            dmc.model_reduce = if enabled {
+                gekko_rs_core::ReductionOptions::default()
+            } else {
+                gekko_rs_core::ReductionOptions::disabled()
+            };
+        }
         let purpose = self::purpose(purpose)?;
         // IMODE 8 and 9 build the IMODE 5 and 6 problems on the grid points (NODES = 2) and
         // solve them by shooting (shooting.md §5, A-36).
@@ -2046,7 +2075,8 @@ fn compile_raw(
         let p0 = model
             .parameter_point()
             .ok_or_else(|| InternalError::new_err("non-scalar parameters"))?;
-        let inner = CompiledModel::new(model).map_err(|e| model_error_to_py(py, &e))?;
+        let inner = CompiledModel::new_with_options(model, dmc.model_reduce)
+            .map_err(|e| model_error_to_py(py, &e))?;
         Ok(PyCompiledModel {
             diff: DiffModel::new(inner),
             x0,

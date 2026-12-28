@@ -1,11 +1,11 @@
-# Industrial DMC/MPC Reliability, Tiered Give-Up Order, and Standard Numerical Domain Protection
+# Industrial DMC/MPC Reliability, Tiered Give-Up Order, Domain Protection, and Tape Reductions
 
-**Status:** Exploration branch (`dmc-mpc-reliability`) · **Code:**
-`crates/gekko-rs-core/src/{domain_guard.rs,dmc.rs,model.rs,builder.rs,transcribe.rs}`,
+**Status:** Merged onto `main` (from `dmc-mpc-reliability`) · **Code:**
+`crates/gekko-rs-core/src/{domain_guard.rs,reduce.rs,dmc.rs,model.rs,builder.rs,compile.rs,transcribe.rs}`,
 `crates/gekko-rs-autodiff/src/lib.rs`,
 `crates/gekko-rs-solvers/src/{tiered.rs,nlp.rs,ipm.rs,filter.rs}`,
 `crates/gekko-rs-gekko/src/{raw.rs,lower.rs,python.rs}`,
-`python/gekko/gekko.py`, `python/gekko_rust/{model_adapter.py,solve.py}`.
+`python/gekko/gekko.py`, `python/gekko_rust/{__init__.py,model_adapter.py,solve.py}`.
 
 **Provenance (public-domain / textbook algorithms only — no proprietary IP):**
 
@@ -44,7 +44,7 @@ on polynomial/linear/quadratic models:
 | `sqrt(a)` | `a >= 0` (`a > 0` for finite `sqrt'`) | `a >= 0` |
 | `asin(a)`, `acos(a)` | `-1 <= a <= 1` | `-1 <= a <= 1` |
 | `a ^ b` (non-integer or variable `b`) | `a >= 0` | `a >= 0` |
-| `exp(a)` (overflow guard) | finite `exp(a)` & squared products | `a <= 300.0` |
+| `exp(a)` (overflow/underflow guard) | finite `exp(a)` & balanced barrier | `-300.0 <= a <= 300.0` |
 | `sinh(a)`, `cosh(a)` (overflow guard) | finite values & squared products | `-300.0 <= a <= 300.0` |
 
 - **Direct variable operand** (`log(x)`, `sqrt(x)`): tightens `x`'s variable bounds in-place when
@@ -171,7 +171,41 @@ optimizing the original objective. Every equation that remains relaxed is disclo
 
 ---
 
-## 4. Measured Release Benchmarks (`examples/rust/dmc_tiered_mpc.rs`)
+## 4. Provably Equivalent Mathematical Tape Reductions (`reduce.rs`)
+
+Before automatic differentiation and solving, `CompiledModel::new` runs a linear-time,
+bottom-up tape condensation pass (`crates/gekko-rs-core/src/reduce.rs`, default enabled; disable
+with `model_reduce off` in `m.solver_options`, `gekko_rust.compile_model(m, reduce=False)`, or
+`CompiledModel::new_unreduced` / `ReductionOptions::disabled()` in Rust):
+
+- **Domain-totality tracking (`is_total`, `is_strictly_pos`, `is_nonneg`):** Proves which tape
+  slots cannot raise a `DomainEvaluationError` on finite real inputs so zero annihilators and
+  self-cancellations (`0 * a → 0`, `a - a → 0`, `a ^ 0 → 1`, `1 ^ b → 1`, `(a + b) - b → a`,
+  `log(exp(a)) → a`) never silently erase domain checks (`0 * log(x)`, `0 * sqrt(x)`, `x / x`,
+  `sqrt(x)^2`, and `exp(log(x))` are intentionally preserved).
+- **Algebraic identities, linear merging & associative constant folding:** Sign normalization
+  (`--a → a`, `-(a - b) → b - a`, `(-a)*(-b) → a*b`, `a * (1/b) → a / b`), linear term merging
+  (`c1*a ± c2*a → (c1 ± c2)*a`, `a + a → 2*a`), normal reciprocal conversion
+  (`a / c → (1/c) * a`), and associative constant collapsing across `+`/`-`/`*`/`/` chains.
+- **Power strength reduction:** Replaces transcendental `powf` instructions for small integer
+  and half-integer exponents (`2, 3, 4, 5, 6, -1, -2, 0.5, -0.5`) with exact hardware `Mul`,
+  `Div`, and `Sqrt` sequences, plus `(-a)^(2k) → a^(2k)` and `(a^n)^m → a^(n*m)`.
+- **Elementary function symmetries:** Even-function sign absorption (`abs`, `cos`, `cosh`),
+  redundant `abs` elimination on provably nonnegative slots (`a*a`, `exp`, `cosh`, `sigmd`,
+  `sqrt`, `abs`), odd-function sign hoisting (`sin`, `tan`, `asin`, `atan`, `sinh`, `tanh`,
+  `erf`), and `log(exp(a)) → a` / `log10(exp(a)) → log10(e) * a`.
+- **Commutative canonicalization, global tape CSE & dead-slot compaction (DCE):** Orders `Add`
+  and `Mul` operands (`Const` first, then slot id), hash-conses duplicate tape slots, and
+  compacts unreachable slots while preserving first-owner diagnostic attribution. Beyond direct
+  evaluation/AD speedups, canceling redundant nonlinearities shrinks Jacobian/Hessian sparsity
+  and allows `DiffModel::is_qp()` to unlock exact constant-matrix caching.
+
+See the user-facing syntax and opt-out table in
+[MPC reliability, tiered give-up, and automatic model manipulations](../guide/reliability-and-reductions.md).
+
+---
+
+## 5. Measured Release Benchmarks (`examples/rust/dmc_tiered_mpc.rs`)
 
 Measured on `cargo run --release -p gekko-rs-solvers --example dmc_tiered_mpc` (12 CVs × 6 MVs ×
 60-step horizon, 3 priority tiers with an infeasible Tier 3 economic upset):
@@ -185,7 +219,7 @@ Measured on `cargo run --release -p gekko-rs-solvers --example dmc_tiered_mpc` (
 
 ---
 
-## 5. Known Limitations & Future Exploration
+## 6. Known Limitations & Future Exploration
 
 - In `ExactPenalty` mode, very large tier counts (> 4 tiers) can produce large weight ratios
   (`penalty_ratio^(L-1)`); prefer `Auto` or `Lexicographic` when strict separation across many
