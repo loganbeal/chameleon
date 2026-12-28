@@ -22,6 +22,7 @@
 
 pub mod bfgs;
 pub mod filter;
+pub mod halley;
 pub mod integrate;
 pub mod ipm;
 mod kkt;
@@ -34,6 +35,9 @@ pub mod shooting_ocp;
 pub mod tiered;
 
 pub use bfgs::{HessianApproximation, DEFAULT_LBFGS_HISTORY};
+pub use halley::{
+    HigherOrderGate, HigherOrderStats, StepMethod, ThirdOrderSource, DEFAULT_THIRD_ORDER_HISTORY,
+};
 pub use ipm::{
     solve, solve_from, Algorithm, IterationRecord, LinearSolver, MuStrategy, SolveOptions,
     SolveReport, SolveStatus,

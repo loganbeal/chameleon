@@ -41,7 +41,7 @@ pub use expr::{BinaryOp, ExprArena, Func, Node, UnaryOp};
 pub use ids::*;
 pub use model::Model;
 pub use reduce::{ReductionOptions, ReductionStats};
-pub use table::{Partials2, Table, TableId};
+pub use table::{Partials2, Partials3, Table, TableId};
 
 /// IR schema version (see ADR-0006).
 pub const IR_SCHEMA_VERSION: &str = "ir/0";

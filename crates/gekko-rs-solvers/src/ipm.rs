@@ -19,6 +19,7 @@ use gekko_rs_core::{CompiledModel, ReductionOptions};
 use gekko_rs_linalg::{DenseMatrix, Ldlt, LinalgError};
 
 use crate::bfgs::HessianApproximation;
+use crate::halley::{HigherOrderGate, HigherOrderStats, StepMethod, ThirdOrderSource};
 
 /// Solver options (GEKKO option names in parentheses).
 #[derive(Clone, Debug)]
@@ -55,6 +56,12 @@ pub struct SolveOptions {
     /// Options for DMC tiered constraint priorities ("give-up order") when the model contains
     /// soft constraints (`Constraint::priority >= Some(1)`).
     pub tier_options: crate::tiered::TierOptions,
+    /// Step method of the filter solver (default: 4th-order Halley–Shamanskii).
+    pub step_method: StepMethod,
+    /// Third-order derivative source for Chebyshev / Halley / Halley–Shamanskii steps (default: exact AD).
+    pub third_order: ThirdOrderSource,
+    /// Heuristic gate controlling when higher-order steps are attempted (default: adaptive).
+    pub higher_order_gate: HigherOrderGate,
 }
 
 /// Barrier parameter update of the filter method (IPOPT option `mu_strategy`;
@@ -113,6 +120,9 @@ impl Default for SolveOptions {
             reduction_options: ReductionOptions::default(),
             warm_start_mu: None,
             tier_options: crate::tiered::TierOptions::default(),
+            step_method: StepMethod::default(),
+            third_order: ThirdOrderSource::default(),
+            higher_order_gate: HigherOrderGate::default(),
         }
     }
 }
@@ -182,6 +192,8 @@ pub struct IterationRecord {
     pub ls_trials: usize,
     /// True for an iteration of the feasibility restoration phase.
     pub restoration: bool,
+    /// True when the preceding step was an accepted higher-order (Chebyshev / Halley) step.
+    pub higher_order: bool,
 }
 
 /// Result of a solve. Values are always those of the last accepted iterate.
@@ -217,6 +229,8 @@ pub struct SolveReport {
     pub solve_time: f64,
     /// Per-iteration log (if requested).
     pub log: Vec<IterationRecord>,
+    /// Higher-order step counters (attempted / accepted).
+    pub halley_stats: HigherOrderStats,
     /// Human-readable note on the termination.
     pub message: String,
     /// Number of automatic numerical domain guards (bound tightenings or auxiliary guard
@@ -560,6 +574,8 @@ fn solve_impl(
         .feature("solver.interim_hessian_approximation")
         .into());
     }
+    // Note: Algorithm::Interim is an independent monotone-μ Newton oracle (just as it ignores
+    // opts.mu_strategy, it always takes standard Newton steps regardless of opts.step_method).
     let start = Instant::now();
     let mut pb = Problem::new(d, p.to_vec());
     if let Some(x0) = x0 {
@@ -671,6 +687,7 @@ fn solve_impl(
                 alpha_du: last_alpha.1,
                 ls_trials: last_alpha.2,
                 restoration: false,
+                higher_order: false,
             });
         }
         let e0 = err(0.0);
@@ -1118,6 +1135,7 @@ fn finish(
         mu,
         solve_time: start.elapsed().as_secs_f64(),
         log,
+        halley_stats: HigherOrderStats::default(),
         message,
         domain_guards: 0,
         released_equations: Vec::new(),

@@ -155,6 +155,18 @@ zero curvature):
 
 Both approximations reset on feasibility-restoration return and watchdog rollback.
 
+### 3.2 Higher-order Halley-family steps (`halley.rs`)
+
+By default (`StepMethod::HalleyShamanskii` + `ThirdOrderSource::Exact` + `HigherOrderGate::Adaptive`,
+automatically falling back to first-order-only `ThirdOrderSource::SchnabelFrank` under BFGS/L-BFGS),
+the filter solver augments each primal-dual Newton step with a Rational Halley corrector and one
+Shamanskii refinement backsolve reusing the already-factored Newton KKT matrix, with automatic
+filter-safeguarded fallback to Halley and Newton. Optional configurations include standard Newton
+(`StepMethod::Newton`), Chebyshev corrector (`StepMethod::Chebyshev`), Rational Halley
+(`StepMethod::Halley`), and Full Matrix / Midpoint Halley (`StepMethod::FullHalley`), paired with
+exact directional third-order AD, Schnabel–Frank (1984), limited-memory PSB-HOSU (Welzel 2024), or
+finite differences; see [halley.md](halley.md).
+
 ## 4. Filter line search (W&B §2.3–2.4)
 
 θ(z) = ‖g(z)‖₁, φ_μ(z) = f(z) − μ Σ ln(bound distances) + κ_d μ Σ (distance to the one finite

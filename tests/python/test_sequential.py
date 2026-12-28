@@ -42,6 +42,7 @@ def test_lobatto_imode7_equals_simultaneous_imode4(isolated_solve, ext, nodes, s
     # The same collocation as the simultaneous IMODE 4 solve, stepped through time.
     m4, x4, y4 = _decay(nodes, 50.0 if stiff else 1.0)
     m4.options.IMODE = 4
+    m4.options.RTOL = 1e-12
     m4.solve(disp=False)
     assert np.allclose(x.value, x4.value, rtol=1e-9, atol=1e-14)
     assert np.allclose(y.value, y4.value, rtol=1e-9, atol=1e-11)
@@ -658,6 +659,8 @@ def _solve_free(kind, imode, options=()):
     v, x = _free_var(m, kind)
     m.options.IMODE = imode
     m.options.NODES = 2
+    m.options.OTOL = 1e-8
+    m.options.RTOL = 1e-8
     m.options.SOLVER_EXTENSION = "RUST"
     m.solver_options = list(options)
     m.solve(disp=False)

@@ -434,7 +434,17 @@ fn constraint_derivative_error_at_the_start_is_an_evaluation_error() {
     assert!(e.to_string().contains("non-finite derivative"), "{e}");
 
     // With standard domain protection (default), the model converges cleanly to u = 1.
-    let rg = solve(&d, &[], &SolveOptions::default()).unwrap();
+    // Because (u - 1)^2 has zero gradient at the active bound u = 1, the barrier offset scales as
+    // sqrt(mu / 2); requesting tol = 1e-10 guarantees |u - 1| < 1e-5 without relying on overshoot.
+    let rg = solve(
+        &d,
+        &[],
+        &SolveOptions {
+            tol: 1e-10,
+            ..SolveOptions::default()
+        },
+    )
+    .unwrap();
     assert_eq!(rg.status, SolveStatus::Converged, "{}", rg.message);
     assert!((rg.x[0] - 1.0).abs() < 1e-5, "{:?}", rg.x);
     assert_eq!(rg.domain_guards, 1);
