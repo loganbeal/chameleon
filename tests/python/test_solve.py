@@ -579,8 +579,11 @@ def test_unused_one_sided_variable_does_not_diverge(no_apmonitor, ext):
 @pytest.mark.parametrize(
     "step_method, third_order, gate",
     [
+        ("newton", "schnabel-frank", "adaptive"),
         ("chebyshev", "exact", "adaptive"),
         ("halley", "exact", "adaptive"),
+        ("halley-shamanskii", "exact", "adaptive"),
+        ("halley-shamanskii", "schnabel-frank", "adaptive"),
         ("full-halley", "exact", "adaptive"),
         ("halley", "hosu", "always"),
         ("halley", "schnabel-frank", "residual"),
@@ -600,11 +603,23 @@ def test_higher_order_step_methods_on_hs071(no_apmonitor, step_method, third_ord
     assert res.success
     assert res.options["step_method"] == step_method
     assert res.options["third_order"] == third_order
-    assert res.halley_accepted > 0
+    if step_method != "newton":
+        assert res.halley_accepted > 0
     assert res.objective == pytest.approx(17.0140172891, rel=1e-5)
     assert [v.value[0] for v in x] == pytest.approx(
         [1.0, 4.742999637, 3.821149984, 1.379408291], rel=1e-4
     )
+    no_apmonitor.assert_clean(m)
+
+
+def test_default_step_method_is_halley_shamanskii_exact(no_apmonitor):
+    m = _m()
+    _hs071(m)
+    res = gekko_rust.solve(m, disp=False)
+    assert res.success
+    assert res.options["step_method"] == "halley-shamanskii"
+    assert res.options["third_order"] == "exact"
+    assert res.halley_accepted > 0
     no_apmonitor.assert_clean(m)
 
 
@@ -645,4 +660,6 @@ def test_higher_order_invalid_options_raise(no_apmonitor):
             step_method="halley",
             third_order="hosu",
         )
+    with pytest.raises(gekko_rust.UnsupportedFeatureError):
+        gekko_rust.solve(m, disp=False, algorithm="interim", step_method="halley")
     no_apmonitor.assert_clean(m)

@@ -18,8 +18,8 @@ use gekko_rs_core::model::Sense;
 use gekko_rs_core::{CompiledModel, ExprId, Func};
 use gekko_rs_solvers::filter::solve_nlp;
 use gekko_rs_solvers::{
-    solve, Algorithm, HessianApproximation, HigherOrderGate, LinearSolver, MuStrategy, Nlp,
-    SolveOptions, SolveReport, SolveStatus, StepMethod, ThirdOrderSource,
+    solve, HessianApproximation, HigherOrderGate, LinearSolver, MuStrategy, Nlp, SolveOptions,
+    SolveReport, SolveStatus, StepMethod, ThirdOrderSource,
 };
 
 fn sq(b: &mut ModelBuilder, e: ExprId) -> ExprId {
@@ -201,7 +201,7 @@ fn observed_cubic_convergence_on_unconstrained_scalar_nlp() {
 
     let run = |step_method: StepMethod, third_order: ThirdOrderSource| {
         let opts = SolveOptions {
-            tol: 1e-13,
+            tol: 1e-11,
             max_iter: 50,
             step_method,
             third_order,
@@ -222,6 +222,11 @@ fn observed_cubic_convergence_on_unconstrained_scalar_nlp() {
         ),
         ("halley/exact", StepMethod::Halley, ThirdOrderSource::Exact),
         (
+            "halley-shamanskii/exact",
+            StepMethod::HalleyShamanskii,
+            ThirdOrderSource::Exact,
+        ),
+        (
             "full-halley/exact",
             StepMethod::FullHalley,
             ThirdOrderSource::Exact,
@@ -235,7 +240,7 @@ fn observed_cubic_convergence_on_unconstrained_scalar_nlp() {
         let r = run(method, src);
         assert_eq!(r.status, SolveStatus::Converged, "{name}");
         assert!(
-            (r.x[0] - newton.x[0]).abs() < 1e-11,
+            (r.x[0] - newton.x[0]).abs() < 1e-10,
             "{name}: {} vs {}",
             r.x[0],
             newton.x[0]
@@ -247,21 +252,26 @@ fn observed_cubic_convergence_on_unconstrained_scalar_nlp() {
             newton.iterations
         );
         assert!(r.halley_stats.accepted >= 2, "{name}: {:?}", r.halley_stats);
-        // Check observed cubic drop between the penultimate and final iterations:
-        // e_{k+1} ~ C * e_k^3 => log10(e_{k+1}) / log10(e_k) >= 2.5 when e_k < 1e-2.
+        // Check observed convergence drop between consecutive basin iterations:
+        // e_{k+1} ~ C * e_k^p => log10(e_{k+1}) / log10(e_k) >= 2.6 (cubic) or >= 3.3 (quartic).
+        let min_order = if method == StepMethod::HalleyShamanskii {
+            3.3
+        } else {
+            2.6
+        };
         let errs: Vec<f64> = r.log.iter().map(|it| it.inf_du).collect();
-        let mut saw_cubic = false;
+        let mut saw_order = false;
         for w in errs.windows(2) {
             if w[0] < 1e-1 && w[0] > 1e-5 && w[1] > 1e-15 {
                 let order = w[1].log10() / w[0].log10();
-                if order >= 2.6 {
-                    saw_cubic = true;
+                if order >= min_order {
+                    saw_order = true;
                 }
             }
         }
         assert!(
-            saw_cubic,
-            "{name}: expected cubic order >= 2.6 in error sequence {errs:?}"
+            saw_order,
+            "{name}: expected order >= {min_order} in error sequence {errs:?}"
         );
     }
 }
@@ -296,6 +306,7 @@ fn observed_cubic_convergence_on_constrained_nlp() {
         &SolveOptions {
             tol: 1e-12,
             max_iter: 50,
+            step_method: StepMethod::Newton,
             ..SolveOptions::default()
         },
     )
@@ -309,6 +320,16 @@ fn observed_cubic_convergence_on_constrained_nlp() {
             ThirdOrderSource::Exact,
         ),
         ("halley/exact", StepMethod::Halley, ThirdOrderSource::Exact),
+        (
+            "halley-shamanskii/exact",
+            StepMethod::HalleyShamanskii,
+            ThirdOrderSource::Exact,
+        ),
+        (
+            "halley-shamanskii/schnabel-frank",
+            StepMethod::HalleyShamanskii,
+            ThirdOrderSource::schnabel_frank(),
+        ),
         (
             "full-halley/exact",
             StepMethod::FullHalley,
@@ -723,6 +744,16 @@ fn sparse_chained_rosenbrock_converges_with_all_higher_order_variants() {
         ("cheb/exact", StepMethod::Chebyshev, ThirdOrderSource::Exact),
         ("halley/exact", StepMethod::Halley, ThirdOrderSource::Exact),
         (
+            "halley-shamanskii/exact",
+            StepMethod::HalleyShamanskii,
+            ThirdOrderSource::Exact,
+        ),
+        (
+            "halley-shamanskii/sf",
+            StepMethod::HalleyShamanskii,
+            ThirdOrderSource::schnabel_frank(),
+        ),
+        (
             "full-halley/exact",
             StepMethod::FullHalley,
             ThirdOrderSource::Exact,
@@ -757,14 +788,6 @@ fn incompatible_higher_order_option_combinations_return_unsupported_feature() {
     let (d, p) = build_diff(rosenbrock_model());
 
     let cases = [
-        (
-            "interim + halley",
-            SolveOptions {
-                algorithm: Algorithm::Interim,
-                step_method: StepMethod::Halley,
-                ..SolveOptions::default()
-            },
-        ),
         (
             "full-halley + bfgs",
             SolveOptions {

@@ -306,7 +306,10 @@ def test_sensitivity_files_match_apmonitor(no_apmonitor, ext):
     r = m.FV(0.5)
     u = m.MV(1)
     q = m.Param(3)
-    x = m.Var(1)
+    # x**2 == 7 has two isolated roots (±√7); APMonitor's recorded sensitivity table is on the
+    # negative branch (-√7), while higher-order steps from x = 1 converge directly to the nearer
+    # positive branch (+√7).
+    x = m.Var(-1)
     y = m.Var(1)
     z = m.Var(0)
     m.Equation(x**2 == p * q + u)

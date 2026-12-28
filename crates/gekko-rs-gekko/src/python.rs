@@ -1539,15 +1539,21 @@ impl PyCompiledModel {
                     ));
                 }
             }
+            if algorithm == Algorithm::Interim && step_method.is_some_and(|s| s != "newton") {
+                return Err(UnsupportedFeatureError::new_err(
+                    "higher-order (Chebyshev / Halley) steps need algorithm='filter'; 'interim' is a Newton-only oracle",
+                ));
+            }
             let step_method = match step_method {
                 None => self.higher_order.step_method,
                 Some("newton") => StepMethod::Newton,
                 Some("chebyshev") => StepMethod::Chebyshev,
                 Some("halley") => StepMethod::Halley,
+                Some("halley-shamanskii") => StepMethod::HalleyShamanskii,
                 Some("full-halley") => StepMethod::FullHalley,
                 Some(other) => {
                     return Err(PyValueError::new_err(format!(
-                        "step_method must be 'newton', 'chebyshev', 'halley' or 'full-halley', got {other:?}"
+                        "step_method must be 'newton', 'chebyshev', 'halley', 'halley-shamanskii' or 'full-halley', got {other:?}"
                     )))
                 }
             };
@@ -1557,6 +1563,13 @@ impl PyCompiledModel {
                 _ => DEFAULT_THIRD_ORDER_HISTORY,
             };
             let third_order = match third_order {
+                None if hessian_approximation != HessianApproximation::Exact
+                    && self.higher_order.third_order == ThirdOrderSource::Exact =>
+                {
+                    ThirdOrderSource::SchnabelFrank {
+                        history: third_order_history.unwrap_or(default_ho_hist),
+                    }
+                }
                 None => match self.higher_order.third_order {
                     ThirdOrderSource::Hosu { history } => ThirdOrderSource::Hosu {
                         history: third_order_history.unwrap_or(history),
@@ -1719,6 +1732,7 @@ impl PyCompiledModel {
                 StepMethod::Newton => "newton",
                 StepMethod::Chebyshev => "chebyshev",
                 StepMethod::Halley => "halley",
+                StepMethod::HalleyShamanskii => "halley-shamanskii",
                 StepMethod::FullHalley => "full-halley",
             };
             let third_label = match opts.third_order {

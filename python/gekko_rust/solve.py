@@ -365,11 +365,13 @@ def solve(
     ``hessian_approximation`` is ``"exact"`` (default), ``"limited-memory"`` (compact L-BFGS)
     or ``"bfgs"`` (dense damped BFGS); ``None`` honours ``m.solver_options`` (default ``"exact"``).
     ``limited_memory_max_history`` sets the L-BFGS memory length (default 6).
-    ``step_method`` is ``"newton"`` (default), ``"chebyshev"``, ``"halley"`` (rational/subspace
-    Halley) or ``"full-halley"`` (midpoint matrix Halley); ``third_order`` is ``"exact"``
-    (default), ``"hosu"``, ``"schnabel-frank"`` or ``"fd"``; ``higher_order_gate`` is
-    ``"adaptive"`` (default), ``"always"``, ``"residual"`` or ``"ratio"``. ``None`` honours
-    ``m.solver_options``.
+    ``step_method`` is ``"halley-shamanskii"`` (default, 4th-order Halley + Shamanskii
+    refinement reusing the Newton KKT factorization), ``"halley"`` (rational/subspace Halley),
+    ``"chebyshev"`` (3rd-order Chebyshev corrector), ``"full-halley"`` (midpoint matrix Halley),
+    or ``"newton"`` (classic 2nd-order Newton); ``third_order`` is ``"exact"`` (default,
+    directional 3rd-order AD), ``"schnabel-frank"`` (zero extra AD sweeps), ``"hosu"``
+    (limited-memory PSB-HOSU), or ``"fd"``; ``higher_order_gate`` is ``"adaptive"`` (default),
+    ``"always"``, ``"residual"`` or ``"ratio"``. ``None`` honours ``m.solver_options``.
     """
     raw = extract(m)
     compiled = _native.compile_raw(raw, "solve")
@@ -403,7 +405,7 @@ def solve(
         **extra_kw,
     )
     options["hessian_approximation"] = report.get("hessian_approximation", "exact")
-    options["step_method"] = report.get("step_method", "newton")
+    options["step_method"] = report.get("step_method", "halley-shamanskii")
     options["third_order"] = report.get("third_order", "exact")
     retry = None
     if algorithm == "filter" and not report["success"]:

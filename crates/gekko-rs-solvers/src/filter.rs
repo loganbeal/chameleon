@@ -23,8 +23,8 @@ use gekko_rs_linalg::{DenseMatrix, Ldlt, LinalgError, SparseLdlt};
 use crate::bfgs::{CompactLbfgs, DenseBfgs, HessianApproximation, LowRankHessian};
 use crate::halley::{
     chebyshev_rhs, combine_corrector, full_halley_rhs, midpoint_state, recover_chebyshev_bounds,
-    recover_full_halley_bounds, sym_spmv, GateState, HigherOrderStats, HigherOrderStep,
-    LimitedHosu, SchnabelFrank, StepMethod, ThirdOrderSource,
+    recover_full_halley_bounds, recover_shamanskii_bounds, shamanskii_rhs, sym_spmv, GateState,
+    HigherOrderStats, HigherOrderStep, LimitedHosu, SchnabelFrank, StepMethod, ThirdOrderSource,
 };
 use crate::kkt::{Kkt, RESIDUAL_RATIO_MAX, RESIDUAL_RATIO_SINGULAR};
 
@@ -887,7 +887,7 @@ fn validate_higher_order(opts: &SolveOptions) -> Result<(), ModelError> {
         if opts.hessian_approximation != HessianApproximation::Exact {
             return Err(Diagnostic::new(
                 ErrorKind::UnsupportedFeature,
-                "full-matrix Halley requires exact Hessians; use step_method = chebyshev or halley with third_order = schnabel-frank for BFGS / L-BFGS",
+                "full-matrix Halley requires exact Hessians; use step_method = chebyshev, halley, or halley-shamanskii with third_order = schnabel-frank for BFGS / L-BFGS",
             )
             .feature("solver.full_halley_hessian")
             .into());
@@ -895,7 +895,7 @@ fn validate_higher_order(opts: &SolveOptions) -> Result<(), ModelError> {
         if opts.third_order != ThirdOrderSource::Exact {
             return Err(Diagnostic::new(
                 ErrorKind::UnsupportedFeature,
-                "full-matrix Halley uses exact midpoint second derivatives (third_order = exact); use step_method = chebyshev or halley with hosu, schnabel-frank, or fd",
+                "full-matrix Halley uses exact midpoint second derivatives (third_order = exact); use step_method = chebyshev, halley, or halley-shamanskii with hosu, schnabel-frank, or fd",
             )
             .feature("solver.full_halley_third_order")
             .into());
@@ -922,6 +922,19 @@ fn validate_higher_order(opts: &SolveOptions) -> Result<(), ModelError> {
         .into());
     }
     Ok(())
+}
+
+/// Effective third-order source for a solve: when BFGS / L-BFGS is selected without an explicit
+/// third-order source (default `Exact`), fall back to first-order-only Schnabel–Frank so the
+/// solver never invokes exact Hessian or third-order AD oracles.
+fn effective_third_order(opts: &SolveOptions) -> ThirdOrderSource {
+    if opts.hessian_approximation != HessianApproximation::Exact
+        && opts.third_order == ThirdOrderSource::Exact
+    {
+        ThirdOrderSource::schnabel_frank()
+    } else {
+        opts.third_order
+    }
 }
 
 /// Per-run higher-order step state (HOSU tensor, Schnabel–Frank point history, midpoint KKT
@@ -956,23 +969,33 @@ impl HigherOrderState {
                 kkt_mid: None,
             });
         }
-        let hosu = match opts.third_order {
+        let third_order = effective_third_order(opts);
+        let hosu = match third_order {
             ThirdOrderSource::Hosu { history }
-                if matches!(opts.step_method, StepMethod::Chebyshev | StepMethod::Halley) =>
+                if matches!(
+                    opts.step_method,
+                    StepMethod::Chebyshev | StepMethod::Halley | StepMethod::HalleyShamanskii
+                ) =>
             {
                 Some(LimitedHosu::new(n, history, hess_struct.to_vec()))
             }
             _ => None,
         };
-        let sf = match opts.third_order {
+        let sf = match third_order {
             ThirdOrderSource::SchnabelFrank { history }
-                if matches!(opts.step_method, StepMethod::Chebyshev | StepMethod::Halley) =>
+                if matches!(
+                    opts.step_method,
+                    StepMethod::Chebyshev | StepMethod::Halley | StepMethod::HalleyShamanskii
+                ) =>
             {
                 Some(SchnabelFrank::new(n, m, history, jac_struct.to_vec()))
             }
             ThirdOrderSource::Hosu { history }
                 if m > 0
-                    && matches!(opts.step_method, StepMethod::Chebyshev | StepMethod::Halley) =>
+                    && matches!(
+                        opts.step_method,
+                        StepMethod::Chebyshev | StepMethod::Halley | StepMethod::HalleyShamanskii
+                    ) =>
             {
                 Some(SchnabelFrank::new(n, m, history, jac_struct.to_vec()))
             }
@@ -1011,15 +1034,17 @@ impl HigherOrderState {
         match opts.step_method {
             StepMethod::Newton => false,
             StepMethod::FullHalley => self.kkt_mid.is_some(),
-            StepMethod::Chebyshev | StepMethod::Halley => match opts.third_order {
-                ThirdOrderSource::Exact | ThirdOrderSource::FiniteDifference => true,
-                ThirdOrderSource::Hosu { .. } => {
-                    self.hosu.as_ref().is_some_and(LimitedHosu::is_ready)
+            StepMethod::Chebyshev | StepMethod::Halley | StepMethod::HalleyShamanskii => {
+                match effective_third_order(opts) {
+                    ThirdOrderSource::Exact | ThirdOrderSource::FiniteDifference => true,
+                    ThirdOrderSource::Hosu { .. } => {
+                        self.hosu.as_ref().is_some_and(LimitedHosu::is_ready)
+                    }
+                    ThirdOrderSource::SchnabelFrank { .. } => {
+                        self.sf.as_ref().is_some_and(SchnabelFrank::is_ready)
+                    }
                 }
-                ThirdOrderSource::SchnabelFrank { .. } => {
-                    self.sf.as_ref().is_some_and(SchnabelFrank::is_ready)
-                }
-            },
+            }
         }
     }
 
@@ -1234,10 +1259,10 @@ fn try_higher_order_step(
 
     let step: HigherOrderStep = match opts.step_method {
         StepMethod::Newton => return None,
-        StepMethod::Chebyshev | StepMethod::Halley => {
+        StepMethod::Chebyshev | StepMethod::Halley | StepMethod::HalleyShamanskii => {
             let mut c_dd = vec![0.0; m];
             let mut tvvp = vec![0.0; n];
-            let ok = match opts.third_order {
+            let ok = match effective_third_order(opts) {
                 ThirdOrderSource::Exact => match nlp
                     .third_order_directional(z, 1.0, lambda, dz, dl, &mut c_dd, &mut tvvp)
                 {
@@ -1468,6 +1493,135 @@ fn try_higher_order_step(
         ho.gate.record_rejected();
         return None;
     };
+
+    // Halley–Shamanskii refinement (Kchouk & Dussault 2013/2014): reuse the already-factored
+    // Newton KKT matrix F'_μ(w_k) for one additional backsolve F'_μ(w_k) Δw_S = −F_μ(w_H).
+    // Falls back seamlessly to the already-accepted Halley step `(zt, ftype, ev)` whenever the
+    // Halley point is already converged, heavily bound-clipped, or Shamanskii does not improve
+    // on it.
+    if opts.step_method == StepMethod::HalleyShamanskii && a_max_h >= 0.5 {
+        let lambda_h: Vec<f64> = lambda
+            .iter()
+            .zip(&step.dl)
+            .map(|(l, d)| l + a_max_h * d)
+            .collect();
+        let mut vl_h = vec![0.0; n];
+        let mut vu_h = vec![0.0; n];
+        let mut comp_h0 = 0.0f64;
+        for k in 0..n {
+            if has_lo[k] {
+                let s = zt[k] - lo[k];
+                vl_h[k] = (vl[k] + a_du_h * step.dvl[k])
+                    .clamp(mu / (KAPPA_SIGMA * s), KAPPA_SIGMA * mu / s);
+                comp_h0 = comp_h0.max((s * vl_h[k]).abs());
+            }
+            if has_hi[k] {
+                let s = hi[k] - zt[k];
+                vu_h[k] = (vu[k] + a_du_h * step.dvu[k])
+                    .clamp(mu / (KAPPA_SIGMA * s), KAPPA_SIGMA * mu / s);
+                comp_h0 = comp_h0.max((s * vu_h[k]).abs());
+            }
+        }
+        let jt_lh = jt_mul(nlp, &ev.jac, &lambda_h);
+        let dual_h: Vec<f64> = (0..n)
+            .map(|k| ev.grad[k] + jt_lh[k] - vl_h[k] + vu_h[k])
+            .collect();
+        let already_converged =
+            inf_norm(&dual_h) <= opts.tol && inf_norm(&ev.g) <= opts.tol && comp_h0 <= opts.tol;
+        if !already_converged {
+            let dual_damped_h: Vec<f64> = (0..n)
+                .map(|k| dual_h[k] + damping(lo[k], hi[k], mu))
+                .collect();
+            let mut sol_s = shamanskii_rhs(z, lo, hi, &zt, &vl_h, &vu_h, &dual_damped_h, &ev.g, mu);
+            if sol_s.iter().all(|v| v.is_finite())
+                && matches!(kkt.solve(&mut sol_s), Ok(r) if r < RESIDUAL_RATIO_SINGULAR)
+            {
+                let (dz_s, dl_s) = sol_s.split_at(n);
+                let (dvl_s, dvu_s) =
+                    recover_shamanskii_bounds(z, lo, hi, vl, vu, &zt, &vl_h, &vu_h, mu, dz_s);
+                let mut s_norm2 = 0.0;
+                let mut h_norm2 = 0.0;
+                for k in 0..n {
+                    let sc = 1.0 + zt[k].abs();
+                    let w = 1.0 / (sc * sc);
+                    s_norm2 += w * dz_s[k] * dz_s[k];
+                    let hd = a_max_h * step.dz[k];
+                    h_norm2 += w * hd * hd;
+                }
+                let finite_s = dz_s.iter().all(|v| v.is_finite())
+                    && dl_s.iter().all(|v| v.is_finite())
+                    && dvl_s.iter().all(|v| v.is_finite())
+                    && dvu_s.iter().all(|v| v.is_finite());
+                if finite_s && s_norm2 <= h_norm2.max(1e-30) {
+                    let mut a_s: f64 = 1.0;
+                    let mut a_du_s: f64 = 1.0;
+                    for k in 0..n {
+                        if has_lo[k] {
+                            if dz_s[k] < 0.0 {
+                                a_s = a_s.min(-tau * (zt[k] - lo[k]) / dz_s[k]);
+                            }
+                            if dvl_s[k] < 0.0 {
+                                a_du_s = a_du_s.min(-tau * vl_h[k] / dvl_s[k]);
+                            }
+                        }
+                        if has_hi[k] {
+                            if dz_s[k] > 0.0 {
+                                a_s = a_s.min(tau * (hi[k] - zt[k]) / dz_s[k]);
+                            }
+                            if dvu_s[k] < 0.0 {
+                                a_du_s = a_du_s.min(-tau * vu_h[k] / dvu_s[k]);
+                            }
+                        }
+                    }
+                    if a_s.is_finite() && a_du_s.is_finite() && a_s >= 0.5 {
+                        let zt_s: Vec<f64> =
+                            zt.iter().zip(dz_s).map(|(a, b)| a + a_s * b).collect();
+                        if let Some((ft_s, gt_s)) = trial(nlp, &zt_s) {
+                            let th_s = one_norm(&gt_s);
+                            let ph_s = barrier(&zt_s, ft_s, lo, hi, mu);
+                            if th_s <= th.max(opts.tol) && (th_s < th || ph_s < ph) {
+                                if let Some(ftype_s) = rf.accept(a_s, th_s, ph_s, filter) {
+                                    if let Ok(ev_s) = eval(nlp, &zt_s) {
+                                        let dl_tot: Vec<f64> = lambda_h
+                                            .iter()
+                                            .zip(dl_s)
+                                            .zip(lambda)
+                                            .map(|((lh, ds), l0)| (lh + a_s * ds) - l0)
+                                            .collect();
+                                        let dvl_tot: Vec<f64> = vl_h
+                                            .iter()
+                                            .zip(&dvl_s)
+                                            .zip(vl)
+                                            .map(|((vh, ds), v0)| (vh + a_du_s * ds) - v0)
+                                            .collect();
+                                        let dvu_tot: Vec<f64> = vu_h
+                                            .iter()
+                                            .zip(&dvu_s)
+                                            .zip(vu)
+                                            .map(|((vh, ds), v0)| (vh + a_du_s * ds) - v0)
+                                            .collect();
+                                        ctx.halley_stats.accepted += 1;
+                                        ho.gate.record_accepted();
+                                        return Some(AcceptedHigherOrder {
+                                            zt: zt_s,
+                                            ftype: ftype_s,
+                                            ev: ev_s,
+                                            alpha: 1.0,
+                                            dl: dl_tot,
+                                            dvl: dvl_tot,
+                                            dvu: dvu_tot,
+                                            a_du: 1.0,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     ctx.halley_stats.accepted += 1;
     ho.gate.record_accepted();
     Some(AcceptedHigherOrder {

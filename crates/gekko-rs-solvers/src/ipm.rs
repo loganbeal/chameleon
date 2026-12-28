@@ -38,9 +38,9 @@ pub struct SolveOptions {
     pub mu_strategy: MuStrategy,
     /// Lagrangian Hessian approximation of the filter method (default: exact second derivatives).
     pub hessian_approximation: HessianApproximation,
-    /// Step method of the filter solver (default: second-order Newton).
+    /// Step method of the filter solver (default: 4th-order Halley–Shamanskii).
     pub step_method: StepMethod,
-    /// Third-order derivative source for Chebyshev / Halley steps (default: exact AD).
+    /// Third-order derivative source for Chebyshev / Halley / Halley–Shamanskii steps (default: exact AD).
     pub third_order: ThirdOrderSource,
     /// Heuristic gate controlling when higher-order steps are attempted (default: adaptive).
     pub higher_order_gate: HigherOrderGate,
@@ -97,9 +97,9 @@ impl Default for SolveOptions {
             linear_solver: LinearSolver::Auto,
             mu_strategy: MuStrategy::Adaptive,
             hessian_approximation: HessianApproximation::Exact,
-            step_method: StepMethod::Newton,
-            third_order: ThirdOrderSource::Exact,
-            higher_order_gate: HigherOrderGate::Adaptive,
+            step_method: StepMethod::default(),
+            third_order: ThirdOrderSource::default(),
+            higher_order_gate: HigherOrderGate::default(),
         }
     }
 }
@@ -473,14 +473,8 @@ fn solve_impl(
         .feature("solver.interim_hessian_approximation")
         .into());
     }
-    if opts.step_method != StepMethod::Newton {
-        return Err(Diagnostic::new(
-            ErrorKind::UnsupportedFeature,
-            "higher-order (Chebyshev / Halley) steps need the filter method; the interim method is an oracle with Newton steps only",
-        )
-        .feature("solver.interim_step_method")
-        .into());
-    }
+    // Note: Algorithm::Interim is an independent monotone-μ Newton oracle (just as it ignores
+    // opts.mu_strategy, it always takes standard Newton steps regardless of opts.step_method).
     let start = Instant::now();
     let mut pb = Problem::new(d, p.to_vec());
     if let Some(x0) = x0 {

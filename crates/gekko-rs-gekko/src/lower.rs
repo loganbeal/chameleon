@@ -1992,29 +1992,20 @@ pub fn hessian_approximation(raw: &RawModel) -> HessianApproximation {
 }
 
 /// Higher-order step settings from `m.solver_options`.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct HigherOrderSettings {
     pub step_method: StepMethod,
     pub third_order: ThirdOrderSource,
     pub gate: HigherOrderGate,
 }
 
-impl Default for HigherOrderSettings {
-    fn default() -> Self {
-        Self {
-            step_method: StepMethod::Newton,
-            third_order: ThirdOrderSource::Exact,
-            gate: HigherOrderGate::Adaptive,
-        }
-    }
-}
-
-/// Higher-order (Chebyshev / Halley) step settings from `m.solver_options`:
-/// `step_method newton|chebyshev|halley|full-halley`, `third_order exact|hosu|schnabel-frank|fd`,
-/// `third_order_history N`, `higher_order_gate always|residual|ratio|adaptive`,
+/// Higher-order (Chebyshev / Halley / Halley–Shamanskii) step settings from `m.solver_options`:
+/// `step_method newton|chebyshev|halley|halley-shamanskii|full-halley`,
+/// `third_order exact|hosu|schnabel-frank|fd`, `third_order_history N`,
+/// `higher_order_gate always|residual|ratio|adaptive`,
 /// `higher_order_tol X`, `higher_order_ratio X`, `higher_order_warmup N`.
 pub fn higher_order_settings(raw: &RawModel) -> HigherOrderSettings {
-    let mut step_method = StepMethod::Newton;
+    let mut step_method = StepMethod::default();
     let mut third_mode: Option<&str> = None;
     let mut history = DEFAULT_THIRD_ORDER_HISTORY;
     let mut gate_mode: Option<&str> = None;
@@ -2027,6 +2018,7 @@ pub fn higher_order_settings(raw: &RawModel) -> HigherOrderSettings {
             ["step_method", "newton"] => step_method = StepMethod::Newton,
             ["step_method", "chebyshev"] => step_method = StepMethod::Chebyshev,
             ["step_method", "halley"] => step_method = StepMethod::Halley,
+            ["step_method", "halley-shamanskii"] => step_method = StepMethod::HalleyShamanskii,
             ["step_method", "full-halley"] => step_method = StepMethod::FullHalley,
             ["third_order", v @ ("exact" | "hosu" | "schnabel-frank" | "fd")] => {
                 third_mode = Some(*v);
@@ -2066,6 +2058,7 @@ pub fn higher_order_settings(raw: &RawModel) -> HigherOrderSettings {
         }
     }
     let third_order = match third_mode {
+        Some("exact") | None => ThirdOrderSource::Exact,
         Some("hosu") => ThirdOrderSource::Hosu { history },
         Some("schnabel-frank") => ThirdOrderSource::SchnabelFrank { history },
         Some("fd") => ThirdOrderSource::FiniteDifference,
@@ -2155,9 +2148,9 @@ pub fn minlp_settings(raw: &RawModel, diags: &mut Vec<Diagnostic>) -> MinlpOptio
                 None => diags.push(bad("expected a whole number ≥ 1")),
             },
             // Higher-order step method, third-order source and gate (read by `higher_order_settings`).
-            ["step_method", "newton" | "chebyshev" | "halley" | "full-halley"] => {}
+            ["step_method", "newton" | "chebyshev" | "halley" | "halley-shamanskii" | "full-halley"] => {}
             ["step_method", _] => {
-                diags.push(bad("expected 'newton', 'chebyshev', 'halley' or 'full-halley'"))
+                diags.push(bad("expected 'newton', 'chebyshev', 'halley', 'halley-shamanskii' or 'full-halley'"))
             }
             ["third_order", "exact" | "hosu" | "schnabel-frank" | "fd"] => {}
             ["third_order", _] => {
@@ -6502,6 +6495,21 @@ mod tests {
         );
 
         r.solver_options = vec![
+            "step_method halley-shamanskii".into(),
+            "third_order exact".into(),
+        ];
+        minlp_settings(&r, &mut diags);
+        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(
+            higher_order_settings(&r),
+            HigherOrderSettings {
+                step_method: StepMethod::HalleyShamanskii,
+                third_order: ThirdOrderSource::Exact,
+                gate: HigherOrderGate::Adaptive,
+            }
+        );
+
+        r.solver_options = vec![
             "step_method full-halley".into(),
             "third_order fd".into(),
             "higher_order_gate always".into(),
@@ -6520,7 +6528,7 @@ mod tests {
         for (opt, text) in [
             (
                 "step_method householder",
-                "expected 'newton', 'chebyshev', 'halley' or 'full-halley'",
+                "expected 'newton', 'chebyshev', 'halley', 'halley-shamanskii' or 'full-halley'",
             ),
             (
                 "third_order magic",

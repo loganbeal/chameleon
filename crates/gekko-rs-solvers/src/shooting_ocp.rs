@@ -2295,7 +2295,12 @@ fn solve_once(
     let z0 = nlp.initial()?;
     nlp.scale_objective(&z0);
     nlp.set_penalty_weight(penalty_weight);
-    let rep: NlpReport = solve_nlp(&mut nlp, &z0, opts)?;
+    // ShootingOcp supplies its own partitioned/dense BFGS or FD Hessian over adaptive ODE
+    // integrations, where extra higher-order trial evaluations are costly and BFGS Hessian error
+    // dominates third-order curvature; keep Newton steps here.
+    let mut shoot_opts = opts.clone();
+    shoot_opts.step_method = crate::halley::StepMethod::Newton;
+    let rep: NlpReport = solve_nlp(&mut nlp, &z0, &shoot_opts)?;
     nlp.stats.total_secs = started.elapsed().as_secs_f64();
     nlp.stats.n_cols = nlp.n();
     nlp.stats.n_nonlinear = nlp.nb;

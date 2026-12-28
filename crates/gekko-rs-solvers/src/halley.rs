@@ -61,8 +61,7 @@ const ADAPTIVE_MAX_DW: f64 = 1e2;
 /// Step computation method of the filter interior-point solver (`SolveOptions::step_method`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StepMethod {
-    /// Standard second-order primal-dual Newton step (default).
-    #[default]
+    /// Standard second-order primal-dual Newton step.
     Newton,
     /// Third-order Chebyshev corrector `Δw = Δw_N + Δw_C` reusing the Newton KKT factorization
     /// with one extra backsolve.
@@ -70,29 +69,37 @@ pub enum StepMethod {
     /// Third-order Rational / Subspace Halley step `Δw = Δw_N + (1 / (1 − ρ)) Δw_C` reusing the
     /// Newton KKT factorization with one extra backsolve (exact Halley in 1D, cubic in ℝⁿ).
     Halley,
+    /// Fourth-order Halley–Shamanskii step (Kchouk & Dussault 2013/2014; default): computes a
+    /// Rational Halley trial point `w_H`, evaluates `F_μ(w_H)`, and solves one additional
+    /// Shamanskii refinement backsolve `F'_μ(w_k) Δw_S = −F_μ(w_H)` reusing the same Newton KKT
+    /// factorization (falling back cleanly to the accepted Halley step if Shamanskii does not
+    /// improve on it).
+    #[default]
+    HalleyShamanskii,
     /// Full matrix (midpoint) Halley step solving `F'_μ(w + ½ Δw_N) Δw_H = −F_μ(w)` on a
     /// dedicated midpoint KKT factorization with the same sparsity pattern as Newton.
     FullHalley,
 }
 
-/// How third-order curvature is obtained for [`StepMethod::Chebyshev`] and [`StepMethod::Halley`]
-/// (`SolveOptions::third_order`).
+/// How third-order curvature is obtained for [`StepMethod::Chebyshev`], [`StepMethod::Halley`],
+/// and [`StepMethod::HalleyShamanskii`] (`SolveOptions::third_order`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ThirdOrderSource {
-    /// Exact directional third-order AD (`DiffModel::third_order_directional`) for Chebyshev /
-    /// Halley, or exact midpoint `(J, H)` evaluation for [`StepMethod::FullHalley`].
+    /// Exact directional third-order AD (`DiffModel::third_order_directional`, default) for
+    /// Chebyshev / Halley / Halley–Shamanskii, or exact midpoint `(J, H)` evaluation for
+    /// [`StepMethod::FullHalley`].
     #[default]
     Exact,
     /// Limited-memory PSB Higher-Order Secant Update (Welzel 2024) from the last `history` sparse
-    /// Hessian differences `H(z_k, λ_k) − H(z_{k−1}, λ_k)`, combined with second-order constraint
-    /// curvature and HVP cross term. Requires exact Hessians.
+    /// Hessian differences `H(z_k, λ_k) − H(z_{k−1}, λ_{k−1})`, combined with zero-AD secant
+    /// constraint curvature. Requires exact Hessians.
     Hosu {
         /// Number of recent `(s_k, Y_k)` Hessian-difference pairs kept (clamped to `>= 1`).
         history: usize,
     },
-    /// Schnabel–Frank (1984) low-rank tensor model fitted to the last `history` iterates
-    /// `(z, ∇f, g, J)` with zero extra derivative evaluations. Compatible with exact, BFGS, and
-    /// L-BFGS Hessians.
+    /// Schnabel–Frank (1984) low-rank tensor model (`history = 5` by default) fitted to the last
+    /// `history` iterates `(z, ∇f, g, J)` with zero extra derivative evaluations. Compatible with
+    /// exact, BFGS, and L-BFGS Hessians.
     SchnabelFrank {
         /// Number of past iterates kept (clamped to `>= 1`).
         history: usize,
@@ -1038,7 +1045,7 @@ pub(crate) fn combine_corrector(
         f64::INFINITY
     };
     let beta = match method {
-        StepMethod::Halley => {
+        StepMethod::Halley | StepMethod::HalleyShamanskii => {
             let rho = if den > 1e-30 {
                 (num / den).clamp(RATIONAL_RHO_MIN, RATIONAL_RHO_MAX)
             } else {
@@ -1218,6 +1225,84 @@ pub(crate) fn recover_full_halley_bounds(
         }
     }
     (dvl_h, dvu_h)
+}
+
+/// Assemble the reduced `(n + m)` Shamanskii refinement right-hand side for the already-factored
+/// Newton KKT matrix `F'_μ(w_k)` evaluated at the Halley trial state `w_H = (z_H, λ_H, v_{L,H},
+/// v_{U,H})`:
+///
+/// ```text
+/// rhs_z = −F_z(w_H) − ((z_H − lo) v_{L,H} − μ) / (z_k − lo)
+///                   + ((hi − z_H) v_{U,H} − μ) / (hi − z_k)
+/// rhs_λ = −g(z_H)
+/// ```
+///
+/// where `dual_damped_h[k] = (∇f(z_H) + d_damp + J(z_H)ᵀ λ_H − v_{L,H} + v_{U,H})_k`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn shamanskii_rhs(
+    z_k: &[f64],
+    lo: &[f64],
+    hi: &[f64],
+    z_h: &[f64],
+    vl_h: &[f64],
+    vu_h: &[f64],
+    dual_damped_h: &[f64],
+    g_h: &[f64],
+    mu: f64,
+) -> Vec<f64> {
+    let n = z_k.len();
+    let m = g_h.len();
+    let mut rhs = Vec::with_capacity(n + m);
+    for k in 0..n {
+        let mut r = -dual_damped_h[k];
+        if lo[k].is_finite() {
+            let r_lo = (z_h[k] - lo[k]) * vl_h[k] - mu;
+            r -= r_lo / (z_k[k] - lo[k]);
+        }
+        if hi[k].is_finite() {
+            let r_hi = (hi[k] - z_h[k]) * vu_h[k] - mu;
+            r += r_hi / (hi[k] - z_k[k]);
+        }
+        rhs.push(r);
+    }
+    for &gr in g_h {
+        rhs.push(-gr);
+    }
+    rhs
+}
+
+/// Recover bound-multiplier refinements `(Δv_{L,S}, Δv_{U,S})` from the primal Shamanskii
+/// refinement `Δz_S` solved on the already-factored Newton KKT matrix `F'_μ(w_k)`:
+///
+/// ```text
+/// Δv_{L,S} = (μ − (z_H − lo) v_{L,H} − v_{L,k} Δz_S) / (z_k − lo)
+/// Δv_{U,S} = (μ − (hi − z_H) v_{U,H} + v_{U,k} Δz_S) / (hi − z_k)
+/// ```
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn recover_shamanskii_bounds(
+    z_k: &[f64],
+    lo: &[f64],
+    hi: &[f64],
+    vl_k: &[f64],
+    vu_k: &[f64],
+    z_h: &[f64],
+    vl_h: &[f64],
+    vu_h: &[f64],
+    mu: f64,
+    dz_s: &[f64],
+) -> (Vec<f64>, Vec<f64>) {
+    let n = z_k.len();
+    let mut dvl_s = vec![0.0; n];
+    let mut dvu_s = vec![0.0; n];
+    for k in 0..n {
+        if lo[k].is_finite() {
+            dvl_s[k] = (mu - (z_h[k] - lo[k]) * vl_h[k] - vl_k[k] * dz_s[k]) / (z_k[k] - lo[k]);
+        }
+        if hi[k].is_finite() {
+            dvu_s[k] = (mu - (hi[k] - z_h[k]) * vu_h[k] + vu_k[k] * dz_s[k]) / (hi[k] - z_k[k]);
+        }
+    }
+    (dvl_s, dvu_s)
 }
 
 #[cfg(test)]

@@ -61,6 +61,7 @@ def test_lobatto_reproduces_apmonitor_imode7(no_apmonitor, ext, nodes, stiff):
     # The same collocation as the simultaneous IMODE 4 solve, stepped through time.
     m4, x4, _ = _decay(nodes, 50.0 if stiff else 1.0)
     m4.options.IMODE = 4
+    m4.options.RTOL = 1e-12
     m4.solve(disp=False)
     assert np.allclose(x.value, x4.value, rtol=1e-9, atol=1e-14)
     no_apmonitor.assert_clean(m)
@@ -727,6 +728,8 @@ def _solve_free(kind, imode, options=()):
     v, x = _free_var(m, kind)
     m.options.IMODE = imode
     m.options.NODES = 2
+    m.options.OTOL = 1e-8
+    m.options.RTOL = 1e-8
     m.options.SOLVER_EXTENSION = "RUST"
     m.solver_options = list(options)
     m.solve(disp=False)

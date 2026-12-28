@@ -1,7 +1,9 @@
 # Higher-order Halley-family steps and third-order tensor approximations
 
-**Status:** implemented (opt-in on branch `Haley`; default remains `StepMethod::Newton`) · **Code:**
-`crates/gekko-rs-core/src/table.rs`, `crates/gekko-rs-autodiff/src/{local.rs,lib.rs}`,
+**Status:** implemented and **enabled by default** (`StepMethod::HalleyShamanskii` +
+`ThirdOrderSource::Exact` + `HigherOrderGate::Adaptive`, automatically using
+`ThirdOrderSource::SchnabelFrank` when `hessian_approximation` is `bfgs` or `limited-memory`) ·
+**Code:** `crates/gekko-rs-core/src/table.rs`, `crates/gekko-rs-autodiff/src/{local.rs,lib.rs}`,
 `crates/gekko-rs-solvers/src/{halley.rs,filter.rs,nlp.rs,ipm.rs}`,
 `crates/gekko-rs-gekko/src/{lower.rs,python.rs}`, `python/gekko_rust/solve.py`
 
@@ -12,9 +14,13 @@
 - **Schnabel–Frank Low-Rank Tensor Model:** R. B. Schnabel and P. D. Frank, "Tensor methods for
   nonlinear equations", *SIAM J. Numer. Anal.* 21(5) (1984) 815–843; A. Bouaricha and R. B.
   Schnabel, "Algorithm 768: TENSOLVE", *ACM Trans. Math. Softw.* 23(2) (1997) 174–195.
-- **Chebyshev / Halley methods in Banach spaces and interior-point systems:** classical third-order
-  corrector and rational/midpoint Halley steps applied to the full four-block primal-dual barrier
-  KKT equations `F_μ(z, λ, v_L, v_U) = 0` of Wächter & Biegler (2006)
+- **Halley–Shamanskii refinement:** B. Kchouk and J.-P. Dussault, "The Chebyshev–Shamanskii method
+  for solving systems of nonlinear equations", *J. Optim. Theory Appl.* 157 (2013) 148–167; "A new
+  family of high-order directions for unconstrained optimization inspired by Chebyshev and
+  Shamanskii methods", *Optim. Methods Softw.* 29(1) (2014) 68–87.
+- **Chebyshev / Halley methods in Banach spaces and interior-point systems:** classical third- and
+  fourth-order corrector and rational/midpoint Halley steps applied to the full four-block
+  primal-dual barrier KKT equations `F_μ(z, λ, v_L, v_U) = 0` of Wächter & Biegler (2006)
   ([filter-line-search.md](filter-line-search.md)). No code was copied from any external solver.
 
 ---
@@ -44,14 +50,13 @@ $$
 
 Because the Lagrangian Hessian, Jacobian, and KKT factorization $K(\delta_w, \delta_c)$ are
 already computed for the Newton step $\Delta w_N$, a third-order correction can be obtained with
-**one extra backsolve** (for Chebyshev and Rational Halley) or **one midpoint KKT factorization**
-(for Full Matrix Halley), giving local **cubic convergence (order 3)** when the third-order
-curvature is exact, and superlinear/accelerated convergence with derivative-free tensor models.
+**one extra backsolve** (Chebyshev and Rational Halley), a **fourth-order refinement** with one
+additional backsolve at the Halley trial point (Halley–Shamanskii), or a coupled full-matrix
+Halley step with **one midpoint KKT factorization** (Full Matrix Halley).
 
 Every higher-order candidate step is tested by the exact same Wächter–Biegler filter acceptance
-criterion (anchored to the Newton descent reference) and falls back cleanly to the standard Newton
-step whenever rejected. Global convergence guarantees and the default `StepMethod::Newton` path
-are unchanged.
+criterion (anchored to the Newton descent reference) and falls back cleanly to Halley / standard
+Newton whenever rejected, preserving global convergence guarantees.
 
 ---
 
@@ -69,9 +74,9 @@ The solver provides four interchangeable sources (`SolveOptions::third_order`):
 
 | Source | `m.solver_options` / Python | Cost per step | Hessian compatibility | Notes |
 |---|---|---|---|---|
-| `ThirdOrderSource::Exact` | `"exact"` (default) | 1 $O(\text{tape})$ forward+reverse sweep | Exact | Exact directional 3rd-order AD (`DiffModel::third_order_directional`) for all 17 scalar `Func`s plus cubic/bicubic spline tables (`Table::eval1_d3`, `eval2_d3`). |
+| `ThirdOrderSource::Exact` | `"exact"` (**default**) | 1 $O(\text{tape})$ forward+reverse sweep | Exact *(auto-falls back to Schnabel–Frank under BFGS/L-BFGS)* | Exact directional 3rd-order AD (`DiffModel::third_order_directional`) for all 17 scalar `Func`s plus cubic/bicubic spline tables (`Table::eval1_d3`, `eval2_d3`). Active from iteration 1 with no secant warm-up lag. |
+| `ThirdOrderSource::SchnabelFrank { history }` | `"schnabel-frank"` (default `history = 5`) | $O(p^3 + p \cdot \text{nnz}_J + p \cdot \text{nnz}_H)$, **0 extra AD evaluations** | Exact, BFGS, L-BFGS | Schnabel–Frank (1984) low-rank tensor model fitted to the last $p \le L$ iterates $(z, \nabla f, g, J)$. Avoids extra AD sweeps on memory-bandwidth-bound 100k-var problems. |
 | `ThirdOrderSource::Hosu { history }` | `"hosu"` (default `history = 5`) | $O(L \cdot \text{nnz}_H + L^2 n)$, **0 extra AD/Hessian evaluations** (fallback AD only if secant Gram is singular) | Exact | Welzel (2024) limited-memory symmetric PSB Higher-Order Secant Update from the last $L$ sparse Hessian differences, paired with secant constraint curvature & cross-term. |
-| `ThirdOrderSource::SchnabelFrank { history }` | `"schnabel-frank"` (default `history = 5`) | $O(p^3 + p \cdot \text{nnz}_J + p \cdot \text{nnz}_H)$, **0 extra AD evaluations** | Exact, BFGS, L-BFGS | Schnabel–Frank (1984) low-rank tensor model fitted to the last $p \le L$ iterates $(z, \nabla f, g, J)$. |
 | `ThirdOrderSource::FiniteDifference` | `"fd"` | 2 HVPs + 2 JVPs | Exact | Central directional finite difference of exact second-order HVP and JVP along $\Delta w_N$ (reference oracle). |
 
 ### 2.1 Exact directional third-order AD (`gekko-rs-autodiff`)
@@ -189,7 +194,28 @@ in a single step where Newton overshoots and Chebyshev stalls). In $\mathbb{R}^n
 cubic convergence while naturally self-damping ($\beta < 1$) whenever $\Delta z_C$ opposes an
 overshooting Newton step ($\rho < 0$).
 
-### 3.3 Full Matrix / Midpoint Halley (`StepMethod::FullHalley`)
+### 3.3 Halley–Shamanskii (`StepMethod::HalleyShamanskii`, default)
+
+Follows Kchouk & Dussault (2013/2014): first computes the Rational Halley trial point
+$w_H = w + \alpha_H \Delta w_H$ using one extra backsolve, checks filter acceptance, and evaluates
+the barrier KKT residual $F_\mu(w_H)$ (which is already needed if the Halley step is taken). Unless
+$w_H$ already satisfies the KKT tolerance or was heavily bound-clipped ($\alpha_H < 0.5$), it solves
+one additional Shamanskii refinement backsolve reusing the **exact same factored Newton KKT matrix**
+$F'_\mu(w)$:
+
+$$
+F'_\mu(w)\,\Delta w_S = -F_\mu(w_H).
+$$
+
+With exact third derivatives (`ThirdOrderSource::Exact`, the default), this raises the local
+convergence order from **3 (cubic) to 4 (quartic)** without an additional KKT factorization or
+Hessian evaluation. The Shamanskii candidate $w_S = w_H + \alpha_S \Delta w_S$ is accepted only
+when $\|\Delta z_S\|_W \le \|\alpha_H \Delta z_H\|_W$, $\alpha_S \ge 0.5$, feasibility does not
+regress ($\theta_S \le \max(\theta_H, \text{tol})$ with strict improvement $\theta_S < \theta_H$ or
+$\varphi_S < \varphi_H$), and the filter accepts $(\alpha_S, \theta_S, \varphi_S)$; otherwise the
+solver seamlessly keeps the already-accepted Halley step $w_H$.
+
+### 3.4 Full Matrix / Midpoint Halley (`StepMethod::FullHalley`)
 
 Evaluates the exact Jacobian and Lagrangian Hessian at the strictly interior midpoint
 $w_{\text{mid}} = w + \tfrac{1}{2} \Delta w_N$ (falling back to Newton if any midpoint bound slack
@@ -351,48 +377,79 @@ the optimized zero-extra-Hessian / zero-AD-secant HOSU; `common = 187` for the I
 | `rust-halley-hosu` *(opt)* | 6/6 | **133** | **381.7 (0.74x)** | **59/68** | -6.6% | 5,903.3 (1.13x) |
 | `rust-halley-sf` | 6/6 | 150 | 386.5 (0.75x) | 56/68 | -10.6% | 5,594.4 (1.28x) |
 
+#### Complete 302-NLP Continuous Suite (`N1 + ILS1 + IE1 + IN1` + 6 Nonlinear MPC + `IE2 + IE3` ODEs)
+
+Head-to-head comparison of all Rust step rules and third-order sources (all with `Adaptive` gate;
+release build) across all 302 continuous NLPs:
+
+| Method (`step_method` / `third_order`) | 228 NLPs OK / ×Newt | 6 MPC OK / ×Newt | 68 ODEs OK / ×Newt | **All 302 OK (Fail)** | **All 302 ΔIt% (SGM)** | **All 302 Solve (ms / ×Newt)** |
+|---|---:|---:|---:|---:|---:|---:|
+| `newton` *(baseline)* | 203/228 / 1.00x | 6/6 / 1.00x | 58/68 / 1.00x | 267/302 (13 fail) | +0.0% (16.62) | 8,218.2 (1.00x) |
+| **`halley-shamanskii` / `exact`** *(default)* | **213/228 (4 fail) / 0.89x** | **6/6 / 0.74x** | 55/68 (0 fail) / **0.98x** | **274/302 (4 fail)** | **-23.3% (12.52)** | **7,407.0 (0.94x)** |
+| `halley` / `exact` | 210/228 / 0.90x | **6/6 / 0.72x** | 53/68 (0 fail) / **0.96x** | 269/302 (7 fail) | -19.5% (13.17) | **6,475.2 (0.92x)** |
+| `halley-shamanskii` / `schnabel-frank` | 210/228 / **0.87x** | 6/6 / 0.76x | 54/68 / 1.08x | 270/302 (7 fail) | -21.6% (12.81) | 7,241.8 (0.99x) |
+| `halley` / `schnabel-frank` | 210/228 / 0.91x | 6/6 / 0.75x | 56/68 / 1.05x | 272/302 (7 fail) | -14.7% (14.15) | 7,072.3 (0.99x) |
+| `chebyshev` / `exact` | 212/228 / 0.89x | 6/6 / 0.82x | 56/68 (0 fail) / 1.14x | **274/302** (7 fail) | -12.0% (14.23) | 7,968.2 (1.05x) |
+| `halley` / `hosu` *(optimized)* | 209/228 / 0.98x | 6/6 / 0.75x | **59/68 (0 fail)** / 1.15x | **274/302** (7 fail) | -8.7% (14.92) | 8,683.5 (1.08x) |
+| `halley-shamanskii` / `hosu` | 208/228 / 0.93x | 6/6 / 0.75x | 58/68 / 1.12x | 272/302 (11 fail) | -17.7% (13.87) | 8,328.2 (1.05x) |
+| `full-halley` / `exact` | 207/228 / 1.14x | 6/6 / 1.01x | **59/68** / **0.96x** | 272/302 (11 fail) | -21.6% (13.46) | 8,262.0 (1.01x) |
+
 #### Large-scale scaling up to 100,000 variables (release build)
 
-| Family & Size | `newton` | `halley-exact` | `halley-sf` | `halley-hosu` *(opt)* | `full-halley` |
-|---|---|---|---|---|---|
-| **Chained Rosenbrock** $n=100\text{k}$ | 11 it / 2,500 ms (241 MB) | **9 it / 2,116 ms (0.85x, 255 MB)** | 11 it / 2,964 ms (1.19x) | 10 it / 2,537 ms (1.01x) | 10 it / 2,975 ms (1.19x, 276 MB) |
-| **Exp-Cubic Chain** $n=100\text{k}$, $m=50\text{k}$ *(warm med-3)* | 6 it / 1,260 ms | 4 it / 1,264 ms (1.00x) | **5 it / 1,236 ms (0.98x)** | 6 it / 1,492 ms (1.18x) | 4 it / 1,474 ms (1.17x) |
-| **Arrhenius CSTR MPC** $n=100\text{k}$, $m=66.7\text{k}$ | 8 it / 3,892 ms (467 MB) | **4 it / 2,567 ms (0.66x, 482 MB)** | 8 it / 3,946 ms (1.01x, 502 MB) | 8 it / 4,081 ms (1.05x, 534 MB) | 4 it / 4,016 ms (1.03x, 596 MB) |
-| **2D Bratu PDE OCP** $n=24.2\text{k}$, $m=12.1\text{k}$ ($O(n^{1.5})$ fill-in) | 7 it / 11,947 ms (98.5% KKT) | 6 it / 11,437 ms (0.96x) | 6 it / 11,221 ms (0.94x) | **6 it / 11,107 ms (0.93x)** | 6 it / 24,915 ms (**2.09x**) |
+| Family & Size | `newton` | **`hs-exact`** *(default)* | `halley-exact` | `halley-sf` | `halley-hosu` *(opt)* | `full-halley` |
+|---|---|---|---|---|---|---|
+| **Chained Rosenbrock** $n=100\text{k}$ | 11 it / 2,427 ms | **8 it / 2,269 ms (0.93x)** | 9 it / 2,416 ms (1.00x) | 11 it / 2,678 ms (1.10x) | 10 it / 3,264 ms (1.34x) | 10 it / 4,254 ms (1.75x) |
+| **Exp-Cubic Chain** $n=100\text{k}$, $m=50\text{k}$ | 6 it / 2,105 ms | 4 it / 2,403 ms (1.14x) | **4 it / 1,543 ms (0.73x)** | **5 it / 1,423 ms (0.68x)** | 6 it / 1,873 ms (0.89x) | 4 it / 1,899 ms (0.90x) |
+| **Arrhenius CSTR MPC** $n=100\text{k}$, $m=66.7\text{k}$ | 8 it / 4,726 ms | **4 it / 2,989 ms (0.63x)** | **4 it / 2,744 ms (0.58x)** | 8 it / 3,970 ms (0.84x) | 8 it / 4,174 ms (0.88x) | 4 it / 4,408 ms (0.93x) |
+| **2D Bratu PDE OCP** $n=24.2\text{k}$, $m=12.1\text{k}$ ($O(n^{1.5})$ fill-in) | 7 it / 15,277 ms (98.6% KKT) | **4 it / 12,877 ms (0.84x)** | 6 it / 13,375 ms (0.88x) | 6 it / 13,897 ms (0.91x) | 6 it / 13,045 ms (0.85x) | 6 it / 25,557 ms (**1.67x**) |
 
-### 5.3 Practical guidance
+### 5.3 Practical guidance & optional presets
 
-- **Best all-around:** `step_method="halley"`, `third_order="exact"`, `higher_order_gate="adaptive"` —
-  gains +7 solved problems on the 228 continuous NLPs, cuts shifted-geomean iterations by **20.2%**,
-  runs **14% faster** (`0.86x`) than Rust Newton (**11× faster** than GEKKO+IPOPT), beats Newton at
-  **`0.66x`** on 100,002-variable CSTR MPC, and adds only `+15 MB` RSS at $n = 100\text{k}$.
-- **Zero extra AD sweeps (or quasi-Newton Hessians):** `step_method="halley"`,
-  `third_order="schnabel-frank"` (`0.90x` on 228 NLPs, `0.75x` on MPC, `0.63x` on $n=5000$ Powell
-  Singular) and optimized `third_order="hosu"` (`0.92x` on 228 NLPs, `0.74x` on MPC, `0.93x` on
-  24.2k-var 2D Bratu PDE). Under dense BFGS, Schnabel–Frank improves solve rate by +5 (`153 -> 158/198`),
-  while iteration savings are modest because an undamped BFGS update already absorbs the latest
-  secant step's residual ($r^{(L)}_1 = 0$).
-- **Where Newton overtakes higher-order methods:**
-  - `full-halley` on problems with heavy sparse KKT fill-in (e.g., 2D PDEs where KKT factorization
-    is `98.5%` of runtime → `full-halley` drops to **`2.09x`**, whereas 1-factorization Halley
-    methods all win at `0.93x–0.96x` because 3rd-order AD is only `0.7%` of runtime!).
-  - 1D banded problems at $n \ge 100\text{k}$ where iteration reduction is modest ($\le 33\%$) and
-    3rd-order tape / history arrays spill L3 cache into DRAM (e.g., `Exp-Cubic 100k` where
-    `halley-exact` ties Newton at `1.00x` and `hosu`/`full-halley` reach `1.17x–1.18x`).
-- **Zero-regression conservative mode:** `higher_order_gate="residual"` with
-  `higher_order_tol=1.0` matches Newton's solve rate identically with 87 wins vs 4 losses, `-7.3%`
-  iterations, and `0.97x` time.
+- **Default (tied #1 solves + fewest failures + faster than Newton across all suites & 2D PDEs):**
+  `step_method="halley-shamanskii"`, `third_order="exact"`, `higher_order_gate="adaptive"`.
+  Solves **274/302** continuous NLPs (tied #1 overall, **#1 on Suite 1 at 213/228**, **fewest
+  failures of any method: 4/302 vs Newton's 13/302**, 0 failures on `IE2+IE3` ODEs), beats Newton in
+  CPU time on every suite (`0.89x` on 228 NLPs, `0.74x` on 6 MPC, `0.98x` on 68 ODEs → **`0.94x`
+  overall**; **220 wins vs 26 losses**, `-23.3%` iterations, SGM `12.52`), achieves true **quartic
+  (order 4)** convergence from iteration 1, and leads at large scale (**`0.93x`** on 100k
+  Rosenbrock, **`0.63x`** on 100k Arrhenius CSTR MPC, **`0.84x`** on 24.2k 2D Bratu PDE). When
+  `hessian_approximation` is `bfgs` or `limited-memory`, an unset `third_order` automatically
+  resolves to first-order-only `schnabel-frank` so exact Hessians and 3rd-order AD are never called.
+- **Fastest on 100k-var 1D collocation MPC & memory-bandwidth-bound 1D chains:**
+  - `step_method="halley"`, `third_order="exact"` (**`0.58x`** on 100,002-var Arrhenius CSTR MPC,
+    **`0.73x`** on 100k Exp-Cubic, **`0.72x`** on 6 MPC, **`0.92x`** overall CPU across 302 NLPs,
+    only `+15 MB` RSS over Newton).
+  - `step_method="halley"`, `third_order="schnabel-frank"` (**`0.68x`** on 100k Exp-Cubic with zero
+    extra AD sweeps, avoiding 3rd-order tape cache pressure on thin tridiagonal chains).
+- **Zero-AD higher-order presets (BFGS / L-BFGS compatible or no 3rd-order AD):**
+  - `step_method="halley-shamanskii"`, `third_order="schnabel-frank"` (**`0.87x`** on 228 NLPs,
+    `0.76x` on 6 MPC, zero extra AD sweeps).
+  - `step_method="halley"`, `third_order="hosu"` (tied #1 **274/302** solved, **59/68 with 0
+    failures on `IE2+IE3` ODEs**).
+- **Alternative 3rd-order exact corrector (tied #1 solves):**
+  `step_method="chebyshev"`, `third_order="exact"` (tied #1 **274/302** solved, `212/228` on Suite 1).
+- **Chaotic / multi-modal dynamic ODE parameter estimation (`IE2+IE3`):**
+  `step_method="full-halley"` (**59/68**, `-29.1%` iters, `0.96x` CPU time). Avoid `full-halley` on
+  2D/3D PDEs with heavy sparse fill-in (`1.67x–1.91x` from doubling $O(n^{1.5})$ factorizations).
+- **Classic 2nd-order baseline or conservative local-endgame mode:**
+  `step_method="newton"` (lowest memory footprint, simple baseline) or
+  `higher_order_gate="residual"` with `higher_order_tol=1.0` (matches Newton's solve rate with 85
+  wins vs 4 losses).
 
 ---
 
 ## 6. Known limitations
 
-- Higher-order steps are implemented only in the robust filter interior-point method
-  (`Algorithm::Filter`); selecting a non-Newton `StepMethod` with `Algorithm::Interim` returns
-  `UnsupportedFeature` before solving.
+- Higher-order steps are implemented in the robust filter interior-point method
+  (`Algorithm::Filter`). `Algorithm::Interim` is kept as an independent monotone-$\mu$ Newton
+  oracle (and explicitly passing a higher-order `step_method` with `algorithm="interim"` in Python
+  raises `UnsupportedFeatureError`). `ShootingOcp` (IMODE 8–9) also retains Newton steps internally
+  since its evaluations perform full ODE horizon integrations with BFGS/FD Hessians.
 - `StepMethod::FullHalley` requires `HessianApproximation::Exact` and `ThirdOrderSource::Exact`;
-  `ThirdOrderSource::Exact`, `Hosu`, and `FiniteDifference` require `HessianApproximation::Exact`.
-  Incompatible combinations are rejected before solving.
+  `ThirdOrderSource::Hosu` and `FiniteDifference` require `HessianApproximation::Exact`.
+  Incompatible combinations are rejected before solving. (Under `bfgs` or `limited-memory`
+  Hessians, the default `ThirdOrderSource::Exact` automatically resolves to first-order-only
+  `ThirdOrderSource::SchnabelFrank`.)
 - Higher-order steps are disabled inside the feasibility restoration subproblem and reset history
   on watchdog rollback and restoration return.
 - Non-smooth functions (`abs` at 0, piecewise spline knot discontinuities in APMonitor's
