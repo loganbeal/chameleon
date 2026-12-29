@@ -72,83 +72,276 @@ class RustSolveResult:
     per variable, parameter or intermediate per collocation node (``name[k]``, ``name[k.j]``).
     """
 
-    def __init__(self, report: dict, compiled: Any, p: list, options: dict):
-        self.status: str = report["status"]
-        self.success: bool = bool(report["success"])
-        self.message: str = report["message"]
-        self.objective: float = report["objective"]
-        self.iterations: int = report["iterations"]
-        self.solve_time: float = report["solve_time"]
-        self.primal_infeasibility: float = report["primal_infeasibility"]
-        self.dual_infeasibility: float = report["dual_infeasibility"]
-        self.complementarity: float = report["complementarity"]
-        self.scaled_error: float = report["scaled_error"]
-        self.mu: float = float(report.get("mu", 0.0))
-        self.domain_guards: int = int(report.get("domain_guards", 0))
-        self.released_equations: list = list(report.get("released_equations", []))
-        self.reduction_stats: dict = dict(report.get("reduction_stats", {}))
-        self.x: list = list(report["x"])
-        self.variable_names: list = list(compiled.variable_names)
+    def __init__(self, report: Any, compiled: Any, p: list | None, options: dict):
+        is_native = isinstance(report, _native.NativeSolveResult) and isinstance(
+            compiled, _native.CompiledModel
+        )
+        self._native: Any = report if is_native else None
+        self._compiled = compiled
+        self._cache: dict[str, Any] = {}
+        if is_native:
+            self.status: str = report.status
+            self.success: bool = bool(report.success)
+            self.message: str = report.message
+            self.objective: float = report.objective
+            self.iterations: int = report.iterations
+            self.solve_time: float = report.solve_time
+            self.primal_infeasibility: float = report.primal_infeasibility
+            self.dual_infeasibility: float = report.dual_infeasibility
+            self.complementarity: float = report.complementarity
+            self.scaled_error: float = report.scaled_error
+            self.mu: float = float(report.mu)
+            self.domain_guards: int = int(report.domain_guards)
+            self.intermediates_error: str | None = report.intermediates_error
+            self.halley_attempted: int = int(report.halley_attempted)
+            self.halley_accepted: int = int(report.halley_accepted)
+            self.integrator: dict | None = report.integrator
+            self.costates: dict | None = report.costates
+            self.minlp: dict | None = report.minlp
+            self.multistart: dict | None = report.multistart
+        else:
+            self.status = report["status"]
+            self.success = bool(report["success"])
+            self.message = report["message"]
+            self.objective = report["objective"]
+            self.iterations = report["iterations"]
+            self.solve_time = report["solve_time"]
+            self.primal_infeasibility = report["primal_infeasibility"]
+            self.dual_infeasibility = report["dual_infeasibility"]
+            self.complementarity = report["complementarity"]
+            self.scaled_error = report["scaled_error"]
+            self.mu = float(report.get("mu", 0.0))
+            self.domain_guards = int(report.get("domain_guards", 0))
+            self.intermediates_error = report.get("intermediates_error")
+            self.halley_attempted = int(report.get("halley_attempted", 0))
+            self.halley_accepted = int(report.get("halley_accepted", 0))
+            self.integrator = report.get("integrator")
+            self.costates = report.get("costates")
+            self.minlp = report.get("minlp")
+            self.multistart = report.get("multistart")
+            self._cache["released_equations"] = list(report.get("released_equations", []))
+            self._cache["reduction_stats"] = dict(report.get("reduction_stats", {}))
+            self._cache["x"] = list(report["x"])
+            self._cache["parameters"] = (
+                list(p) if p is not None else list(compiled.parameter_values)
+            )
+            self._cache["intermediates"] = list(report["intermediates"])
+            self._cache["constraints"] = list(report["constraints"])
+            self._cache["lambda_"] = list(report["lambda"])
+            self._cache["z_lower"] = list(report["z_lower"])
+            self._cache["z_upper"] = list(report["z_upper"])
+            self._cache["log"] = [dict(zip(LOG_COLUMNS, row)) for row in report["log"]]
         self.aliases: list = [tuple(a) for a in compiled.aliases]
-        self.parameters: list = list(p)
-        self.parameter_names: list = list(compiled.parameter_names)
-        self.intermediates: list = list(report["intermediates"])
-        self.intermediates_error: str | None = report.get("intermediates_error")
-        self.intermediate_names: list = list(compiled.intermediate_names)
-        self.constraints: list = list(report["constraints"])
-        self.constraint_labels: list = list(compiled.constraint_labels)
-        self.lambda_: list = list(report["lambda"])
-        self.z_lower: list = list(report["z_lower"])
-        self.z_upper: list = list(report["z_upper"])
-        self.log: list = [dict(zip(LOG_COLUMNS, row)) for row in report["log"]]
         self.options: dict = dict(options)
-        self.halley_attempted: int = int(report.get("halley_attempted", 0))
-        self.halley_accepted: int = int(report.get("halley_accepted", 0))
         # Dynamic modes (IMODE 4): the time grid and each GEKKO entity's values on it.
         # COLDSTART = 2: (intervals solved one at a time, interval that failed), else None.
         self.cold_start = getattr(compiled, "cold_start", None)
         # Remarks of the transcription that do not change the problem, such as a tie between
         # two copies that are one variable, dropped (shooting-pins.md §3.3).
         self.notes: list = list(getattr(compiled, "notes", []))
-        # IMODE 7 (shooting.md): method, integrator steps, rejected steps and Newton iterations
-        # on the continuity conditions (multiple shooting); None for the other modes.
-        self.integrator: dict | None = report.get("integrator")
-        # IMODE 8/9 (shooting-pins.md §5): costates of the problem solved by shooting, GEKKO
-        # name of each differential variable → values on t_0 … t_N; None for the other modes.
-        self.costates: dict | None = report.get("costates")
-        # Integer variables (ADR-0017): nodes, NLP solves, incumbent, best bound and why the
-        # branch-and-bound search stopped; None for a model without integer variables.
-        self.minlp: dict | None = report.get("minlp")
-        # nlp_starts N > 1 (A-51): starts solved, how many converged, which one was kept (0 is
-        # the user's) and each start's objective (None where it failed); None otherwise.
-        self.multistart: dict | None = report.get("multistart")
         # IMODE 4 retry from the sequential start (A-31): the first attempt's status and
         # iterations, or None when there was no retry.
         self.retry: dict | None = None
-        self._compiled = compiled
         self.imode: int = int(getattr(compiled, "imode", 3))
         self.nodes: int | None = getattr(compiled, "nodes", None)
         self.cv_biases: dict[str, float] = dict(getattr(compiled, "cv_biases", ()))
-        self.collocation_time: list[float] | None = (
-            list(compiled.collocation_time)
-            if getattr(compiled, "collocation_time", None) is not None
-            else None
-        )
-        self._cache: dict[str, Any] = {}
-        self.time: list | None = None
-        self.trajectories: dict = {}
         time = compiled.time
-        if time is not None:
-            self.time = list(time)
-            for name, ix in compiled.trajectory_variables:
-                self.trajectories[name] = [self.x[i] for i in ix]
-            for name, ix in compiled.trajectory_parameters:
-                self.trajectories[name] = [self.parameters[i] for i in ix]
-            for name, ix in compiled.trajectory_intermediates:
-                self.trajectories[name] = [self.intermediates[i] for i in ix]
+        self.time: list | None = list(time) if time is not None else None
+
+    @property
+    def released_equations(self) -> list:
+        val = self._cache.get("released_equations")
+        if val is None:
+            val = list(self._native.released_equations)
+            self._cache["released_equations"] = val
+        return val
+
+    @property
+    def reduction_stats(self) -> dict:
+        val = self._cache.get("reduction_stats")
+        if val is None:
+            val = dict(self._native.reduction_stats)
+            self._cache["reduction_stats"] = val
+        return val
+
+    @property
+    def x(self) -> list[float]:
+        val = self._cache.get("x")
+        if val is None:
+            val = list(self._native.x)
+            self._cache["x"] = val
+        return val
+
+    @property
+    def variable_names(self) -> list[str]:
+        val = self._cache.get("variable_names")
+        if val is None:
+            val = list(self._compiled.variable_names)
+            self._cache["variable_names"] = val
+        return val
+
+    @property
+    def parameters(self) -> list[float]:
+        val = self._cache.get("parameters")
+        if val is None:
+            val = list(self._native.parameters)
+            self._cache["parameters"] = val
+        return val
+
+    @property
+    def parameter_names(self) -> list[str]:
+        val = self._cache.get("parameter_names")
+        if val is None:
+            val = list(self._compiled.parameter_names)
+            self._cache["parameter_names"] = val
+        return val
+
+    @property
+    def intermediates(self) -> list[float]:
+        val = self._cache.get("intermediates")
+        if val is None:
+            val = list(self._native.intermediates)
+            self._cache["intermediates"] = val
+        return val
+
+    @property
+    def intermediate_names(self) -> list[str]:
+        val = self._cache.get("intermediate_names")
+        if val is None:
+            val = list(self._compiled.intermediate_names)
+            self._cache["intermediate_names"] = val
+        return val
+
+    @property
+    def constraints(self) -> list[float]:
+        val = self._cache.get("constraints")
+        if val is None:
+            val = list(self._native.constraints)
+            self._cache["constraints"] = val
+        return val
+
+    @property
+    def constraint_labels(self) -> list[str]:
+        val = self._cache.get("constraint_labels")
+        if val is None:
+            val = list(self._compiled.constraint_labels)
+            self._cache["constraint_labels"] = val
+        return val
+
+    @property
+    def lambda_(self) -> list[float]:
+        val = self._cache.get("lambda_")
+        if val is None:
+            val = list(self._native.lambda_)
+            self._cache["lambda_"] = val
+        return val
+
+    @property
+    def z_lower(self) -> list[float]:
+        val = self._cache.get("z_lower")
+        if val is None:
+            val = list(self._native.z_lower)
+            self._cache["z_lower"] = val
+        return val
+
+    @property
+    def z_upper(self) -> list[float]:
+        val = self._cache.get("z_upper")
+        if val is None:
+            val = list(self._native.z_upper)
+            self._cache["z_upper"] = val
+        return val
+
+    @property
+    def log(self) -> list[dict[str, Any]]:
+        val = self._cache.get("log")
+        if val is None:
+            val = [dict(zip(LOG_COLUMNS, row)) for row in self._native.log]
+            self._cache["log"] = val
+        return val
+
+    @property
+    def collocation_time(self) -> list[float] | None:
+        if "collocation_time" not in self._cache:
+            ct = getattr(self._compiled, "collocation_time", None)
+            self._cache["collocation_time"] = list(ct) if ct is not None else None
+        return self._cache["collocation_time"]
+
+    @property
+    def trajectories(self) -> dict[str, list[float]]:
+        val = self._cache.get("trajectories")
+        if val is not None:
+            return val
+        if self.time is None:
+            val = {}
+        elif self._native is not None:
+            val = dict(self._native.grid_trajectories(self._compiled))
+        else:
+            val = {}
+            for name, ix in self._compiled.trajectory_variables:
+                val[name] = [self.x[i] for i in ix]
+            for name, ix in self._compiled.trajectory_parameters:
+                val[name] = [self.parameters[i] for i in ix]
+            for name, ix in self._compiled.trajectory_intermediates:
+                val[name] = [self.intermediates[i] for i in ix]
             # IMODE 6: an FV/MV chosen by the optimizer takes its values from the solution.
-            for name, ix in compiled.trajectory_decisions:
-                self.trajectories[name] = [self.x[i] for i in ix]
+            for name, ix in self._compiled.trajectory_decisions:
+                val[name] = [self.x[i] for i in ix]
+        self._cache["trajectories"] = val
+        return val
+
+    def _steady_values(self) -> tuple[dict[str, float], dict[str, float]]:
+        cached = self._cache.get("_steady_values")
+        if cached is not None:
+            return cached
+        if self._native is not None:
+            vals, inter = self._native.steady_values(self._compiled)
+            cached = (dict(vals), dict(inter))
+        else:
+            vals = dict(zip(self.variable_names, self.x))
+            vals.update(zip(self.parameter_names, self.parameters))
+            inter = dict(zip(self.intermediate_names, self.intermediates))
+            cached = (vals, inter)
+        self._cache["_steady_values"] = cached
+        return cached
+
+    def as_numpy(self, field: str) -> Any:
+        """Return a solver vector or entity trajectory as a ``float64`` NumPy array.
+
+        For solver vectors (``"x"``, ``"parameters"``, ``"intermediates"``, ``"constraints"``,
+        ``"lambda"`` / ``"lambda_"``, ``"z_lower"``, ``"z_upper"``), this reads directly from
+        Rust's contiguous IEEE-754 ``<f8`` byte buffer without boxing individual Python floats.
+        """
+        import numpy as np
+
+        buf_methods = {
+            "x": "x_bytes",
+            "parameters": "parameters_bytes",
+            "intermediates": "intermediates_bytes",
+            "constraints": "constraints_bytes",
+            "lambda": "lambda_bytes",
+            "lambda_": "lambda_bytes",
+            "z_lower": "z_lower_bytes",
+            "z_upper": "z_upper_bytes",
+        }
+        method = buf_methods.get(field)
+        if method is not None:
+            if self._native is not None:
+                raw = getattr(self._native, method)()
+                return np.frombuffer(raw, dtype="<f8").copy()
+            attr = "lambda_" if field == "lambda" else field
+            return np.asarray(getattr(self, attr), dtype=np.float64)
+        if field == "time":
+            if self.time is None:
+                raise KeyError("time")
+            return np.asarray(self.time, dtype=np.float64)
+        if field == "collocation_time":
+            if self.collocation_time is None:
+                raise KeyError("collocation_time")
+            return np.asarray(self.collocation_time, dtype=np.float64)
+        if field in self.trajectories:
+            return np.asarray(self.trajectories[field], dtype=np.float64)
+        raise KeyError(f"Unknown result field or trajectory {field!r}")
 
     @property
     def biased_trajectories(self) -> dict[str, list[float]]:
@@ -162,7 +355,7 @@ class RustSolveResult:
                 if name in self.trajectories:
                     out[name] = [v + bias for v in self.trajectories[name]]
         else:
-            vals = dict(zip(self.variable_names, self.x))
+            vals, _ = self._steady_values()
             for name, bias in self.cv_biases.items():
                 if name in vals:
                     out[name] = [vals[name] + bias]
@@ -381,7 +574,10 @@ class RustSolveResult:
         terms: list[dict[str, Any]] = []
         total = 0.0
         try:
-            raw_terms = self._compiled.evaluate_objective_terms(self.x, self.parameters)
+            if self._native is not None:
+                raw_terms = self._native.objective_terms(self._compiled)
+            else:
+                raw_terms = self._compiled.evaluate_objective_terms(self.x, self.parameters)
         except Exception:
             raw_terms = []
         for label, source, val in raw_terms:
@@ -450,7 +646,7 @@ def solver_options(m: Any) -> dict:
 
 
 def _print_log(res: RustSolveResult, compiled: Any) -> None:
-    n_free = len(res.variable_names)
+    n_free = compiled.num_variables
     print("-" * 74)
     print(f" gekko_rust: Rust interior-point solver ({res.options['algorithm']} method, ADR-0007)")
     print(f" Variables: {n_free}   Constraints: {compiled.num_constraints}")
@@ -582,8 +778,8 @@ def _write_entity_outputs(m: Any, res: RustSolveResult, pre_values: dict[str, fl
         traj = dict(res.trajectories)
         traj.update({alias: traj[target] for alias, target in res.aliases if target in traj})
     else:
-        scalars = dict(zip(res.variable_names, res.x))
-        scalars.update(zip(res.parameter_names, res.parameters))
+        scalars, _ = res._steady_values()
+        scalars = dict(scalars)
         scalars.update(
             {alias: scalars[target] for alias, target in res.aliases if target in scalars}
         )
@@ -633,8 +829,8 @@ def _write_back(m: Any, res: RustSolveResult) -> None:
     if res.time is not None:
         _write_back_dynamic(m, res)
         return
-    values = dict(zip(res.variable_names, res.x))
-    values.update(zip(res.parameter_names, res.parameters))
+    base_values, inter = res._steady_values()
+    values = dict(base_values)
     # A variable merged by Connection(a, b) takes its target's value (A-14).
     values.update({alias: values[target] for alias, target in res.aliases if target in values})
     for e in list(m._parameters) + list(m._variables):
@@ -642,7 +838,6 @@ def _write_back(m: Any, res: RustSolveResult) -> None:
         if name in values:
             e.VALUE = [values[name]]
             e.value.change = False
-    inter = dict(zip(res.intermediate_names, res.intermediates))
     for i in m._intermediates:
         name = i.__dict__["NAME"]
         if name in inter:
@@ -685,14 +880,17 @@ def _write_cycle_state(m: Any, compiled: Any, res: RustSolveResult) -> None:
         name = v.__dict__["NAME"]
         if name in biases:
             v.__dict__["BIAS"] = biases[name]
-    windows = {
-        name: {
-            "measurements": list(meas),
-            "prior": list(prior),
-            "solution": [res.x[i] for i in ix],
+    if res._native is not None:
+        windows = dict(res._native.measurement_windows_state(compiled))
+    else:
+        windows = {
+            name: {
+                "measurements": list(meas),
+                "prior": list(prior),
+                "solution": [res.x[i] for i in ix],
+            }
+            for name, meas, prior, ix in compiled.measurement_windows
         }
-        for name, meas, prior, ix in compiled.measurement_windows
-    }
     if windows:
         m.__dict__[MEAS_WINDOWS_ATTR] = windows
     else:
@@ -702,15 +900,18 @@ def _write_cycle_state(m: Any, compiled: Any, res: RustSolveResult) -> None:
         m.__dict__[REF_STARTS_ATTR] = starts
     else:
         m.__dict__.pop(REF_STARTS_ATTR, None)
-    m.__dict__[WARM_START_ATTR] = {
-        "collocation_nodes": dict(res.collocation_trajectories),
-        "collocation_derivatives": dict(res.collocation_derivatives),
-        "x": list(res.x),
-        "lambda": list(res.lambda_),
-        "z_lower": list(res.z_lower),
-        "z_upper": list(res.z_upper),
-        "mu": res.mu,
-    }
+    if res._native is not None:
+        m.__dict__[WARM_START_ATTR] = res._native.to_warm_start(compiled)
+    else:
+        m.__dict__[WARM_START_ATTR] = {
+            "collocation_nodes": dict(res.collocation_trajectories),
+            "collocation_derivatives": dict(res.collocation_derivatives),
+            "x": list(res.x),
+            "lambda": list(res.lambda_),
+            "z_lower": list(res.z_lower),
+            "z_upper": list(res.z_upper),
+            "mu": res.mu,
+        }
 
 
 def solve(
@@ -776,12 +977,11 @@ def solve(
             and int(m.options.__dict__.get("COLDSTART") or 0) == 0
         ):
             load_state(m, path=resolved_state_path, missing_ok=True, fmt=state_format)
-    raw = extract(m)
+    raw = extract(m, binary_arrays=True)
     compiled = _native.compile_raw(raw, "solve")
     _clear_dropped_meas(m)
     options = solver_options(m)
     options["algorithm"] = algorithm
-    p = compiled.parameter_values
     # COLDSTART = 2 ran its interval solves inside compile_raw: their time counts against
     # MAX_TIME and is reported in SOLVETIME (review S-11). Their iterations are per interval,
     # each under MAX_ITER, and are not added to ITERATIONS (they would exceed MAX_ITER).
@@ -798,7 +998,9 @@ def solve(
         higher_order_ratio=higher_order_ratio,
         higher_order_warmup=higher_order_warmup,
     )
-    report = compiled.solve(
+    use_native = isinstance(compiled, _native.CompiledModel)
+    solve_fn = compiled.solve_native if use_native else compiled.solve
+    report = solve_fn(
         tol=options["tol"],
         max_iter=options["max_iter"],
         max_time=max(options["max_time"] - cold_secs, 1e-9),
@@ -807,11 +1009,18 @@ def solve(
         linear_solver=linear_solver,
         **extra_kw,
     )
-    options["hessian_approximation"] = report.get("hessian_approximation", "exact")
-    options["step_method"] = report.get("step_method", "halley-shamanskii")
-    options["third_order"] = report.get("third_order", "exact")
+    if isinstance(report, dict):
+        options["hessian_approximation"] = report.get("hessian_approximation", "exact")
+        options["step_method"] = report.get("step_method", "halley-shamanskii")
+        options["third_order"] = report.get("third_order", "exact")
+        report_ok = bool(report["success"])
+    else:
+        options["hessian_approximation"] = report.hessian_approximation
+        options["step_method"] = report.step_method
+        options["third_order"] = report.third_order
+        report_ok = bool(report.success)
     retry = None
-    if algorithm == "filter" and not report["success"]:
+    if algorithm == "filter" and not report_ok:
         retried = _sequential_retry(
             raw,
             compiled,
@@ -822,7 +1031,7 @@ def solve(
         )
         if retried is not None:
             report, retry = retried
-    res = RustSolveResult(report, compiled, p, options)
+    res = RustSolveResult(report, compiled, None, options)
     res.retry = retry
     res.solve_time += cold_secs
     if retry is not None:
@@ -868,8 +1077,7 @@ def solve(
             # other modes before solving).
             from . import sensitivity
 
-            values = dict(zip(res.variable_names, res.x))
-            values.update(zip(res.parameter_names, res.parameters))
+            values, _ = res._steady_values()
             sensitivity.write(m, raw, values)
         _set_output(m, "OBJFCNVAL", res.objective)
         _set_output(m, "APPSTATUS", 1)
@@ -904,10 +1112,14 @@ def _global(raw: dict, name: str, default: float) -> float:
         return default
 
 
+def _rep_field(report: Any, key: str) -> Any:
+    return report[key] if isinstance(report, dict) else getattr(report, key)
+
+
 def _sequential_retry(
     raw: dict,
     compiled: Any,
-    report: dict,
+    report: Any,
     options: dict,
     linear_solver: str,
     **extra_kw: Any,
@@ -921,14 +1133,17 @@ def _sequential_retry(
     point. Returns ``(report, retry info)`` or None (no retry: other mode or status, COLDSTART
     already 2, or the COLDSTART = 2 compilation does not have the same variables).
     """
-    if report["status"] != "locally_infeasible":
+    rep_status = _rep_field(report, "status")
+    rep_iters = int(_rep_field(report, "iterations"))
+    rep_time = float(_rep_field(report, "solve_time"))
+    if rep_status != "locally_infeasible":
         return None
     if int(_global(raw, "IMODE", 3)) != 4 or _global(raw, "COLDSTART", 0) >= 2:
         return None
     # The retry shares the MAX_ITER / MAX_TIME budget with the first solve (review R-14): the
     # sequential start, its solve and the final solve together get what the first solve left.
-    iters_left = options["max_iter"] - int(report["iterations"])
-    time_left = options["max_time"] - float(report["solve_time"])
+    iters_left = options["max_iter"] - rep_iters
+    time_left = options["max_time"] - rep_time
     if iters_left <= 0 or not time_left > 0:
         return None
     raw2 = dict(raw, global_options=dict(raw["global_options"], COLDSTART=2, MAX_TIME=time_left))
@@ -939,8 +1154,8 @@ def _sequential_retry(
     if list(seq.variable_names) != list(compiled.variable_names):
         return None
     retry = {
-        "first_status": report["status"],
-        "first_iterations": report["iterations"],
+        "first_status": rep_status,
+        "first_iterations": rep_iters,
         "sequential": getattr(seq, "cold_start", None),
         "sequential_status": "time_limit",
         "extra_iterations": 0,
@@ -955,18 +1170,25 @@ def _sequential_retry(
         linear_solver=linear_solver,
         **extra_kw,
     )
-    start = seq.solve(log=False, **kw)
-    retry["sequential_status"] = start["status"]
-    retry["extra_iterations"] = start["iterations"]
-    retry["extra_solve_time"] += start["solve_time"]
-    kw["max_iter"] = iters_left - int(start["iterations"])
-    kw["max_time"] = time_left - float(start["solve_time"])
-    if not start["success"] or kw["max_iter"] <= 0 or not kw["max_time"] > 0:
+    seq_solve = seq.solve_native if isinstance(seq, _native.CompiledModel) else seq.solve
+    start = seq_solve(log=False, **kw)
+    start_status = _rep_field(start, "status")
+    start_iters = int(_rep_field(start, "iterations"))
+    start_time = float(_rep_field(start, "solve_time"))
+    start_ok = bool(_rep_field(start, "success"))
+    retry["sequential_status"] = start_status
+    retry["extra_iterations"] = start_iters
+    retry["extra_solve_time"] += start_time
+    kw["max_iter"] = iters_left - start_iters
+    kw["max_time"] = time_left - start_time
+    if not start_ok or kw["max_iter"] <= 0 or not kw["max_time"] > 0:
         # The retry failed or used up the budget: keep the first report and say so.
         return report, retry
-    second = compiled.solve(x=list(start["x"]), log=True, **kw)
-    retry["extra_iterations"] += report["iterations"]
-    retry["extra_solve_time"] += report["solve_time"]
+    want_native = not isinstance(report, dict) and isinstance(compiled, _native.CompiledModel)
+    compiled_solve = compiled.solve_native if want_native else compiled.solve
+    second = compiled_solve(x=list(_rep_field(start, "x")), log=True, **kw)
+    retry["extra_iterations"] += rep_iters
+    retry["extra_solve_time"] += rep_time
     return second, retry
 
 

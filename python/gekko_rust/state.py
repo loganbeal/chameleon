@@ -136,29 +136,36 @@ def _extract_cycle_state(m: Any) -> dict[str, Any]:
         for name, w in windows_raw.items()
     }
 
-    warm = m.__dict__.get(WARM_START_ATTR) or {}
-    collocation_nodes = {
-        name: [float(x) for x in vals] for name, vals in warm.get("collocation_nodes", {}).items()
-    }
-    collocation_derivatives = {
-        name: [float(x) for x in vals]
-        for name, vals in warm.get("collocation_derivatives", {}).items()
-    }
+    warm = m.__dict__.get(WARM_START_ATTR)
+    native_warm_start = None
+    collocation_nodes: dict[str, list[float]] = {}
+    collocation_derivatives: dict[str, list[float]] = {}
     solver_warm_start = None
-    if warm and ("x" in warm or "lambda" in warm):
-        x = [float(v) for v in warm.get("x", [])]
-        lam = [float(v) for v in warm.get("lambda", [])]
-        zl = [float(v) for v in warm.get("z_lower", [])]
-        zu = [float(v) for v in warm.get("z_upper", [])]
-        solver_warm_start = {
-            "n_vars": len(x),
-            "n_cons": len(lam),
-            "mu": float(warm.get("mu", 1e-4)),
-            "x": x,
-            "lambda": lam,
-            "z_lower": zl,
-            "z_upper": zu,
+    if isinstance(warm, _native.NativeWarmStart):
+        native_warm_start = warm
+    elif isinstance(warm, dict) and warm:
+        collocation_nodes = {
+            name: [float(x) for x in vals]
+            for name, vals in warm.get("collocation_nodes", {}).items()
         }
+        collocation_derivatives = {
+            name: [float(x) for x in vals]
+            for name, vals in warm.get("collocation_derivatives", {}).items()
+        }
+        if "x" in warm or "lambda" in warm:
+            x = [float(v) for v in warm.get("x", [])]
+            lam = [float(v) for v in warm.get("lambda", [])]
+            zl = [float(v) for v in warm.get("z_lower", [])]
+            zu = [float(v) for v in warm.get("z_upper", [])]
+            solver_warm_start = {
+                "n_vars": len(x),
+                "n_cons": len(lam),
+                "mu": float(warm.get("mu", 1e-4)),
+                "x": x,
+                "lambda": lam,
+                "z_lower": zl,
+                "z_upper": zu,
+            }
 
     return {
         "model_name": str(getattr(m, "_model_name", "") or ""),
@@ -172,6 +179,7 @@ def _extract_cycle_state(m: Any) -> dict[str, Any]:
         "collocation_derivatives": collocation_derivatives,
         "measurement_windows": measurement_windows,
         "solver_warm_start": solver_warm_start,
+        "native_warm_start": native_warm_start,
     }
 
 
@@ -243,10 +251,13 @@ def _apply_cycle_state(m: Any, state: dict[str, Any]) -> None:
     else:
         m.__dict__.pop(MEAS_WINDOWS_ATTR, None)
 
+    native_warm = state.get("native_warm_start")
     sws = state.get("solver_warm_start")
     coll_nodes = state.get("collocation_nodes") or {}
     coll_derivs = state.get("collocation_derivatives") or {}
-    if grid_compatible and (sws or coll_nodes or coll_derivs):
+    if grid_compatible and native_warm is not None:
+        m.__dict__[WARM_START_ATTR] = native_warm
+    elif grid_compatible and (sws or coll_nodes or coll_derivs):
         warm: dict[str, Any] = {
             "collocation_nodes": {k: list(v) for k, v in coll_nodes.items()},
             "collocation_derivatives": {k: list(v) for k, v in coll_derivs.items()},

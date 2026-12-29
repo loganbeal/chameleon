@@ -27,6 +27,8 @@ from ._native import (
     GekkoRustError,
     InternalError,
     ModelError,
+    NativeSolveResult,
+    NativeWarmStart,
     ParseError,
     UnsupportedFeatureError,
 )
@@ -55,6 +57,8 @@ __all__ = [
     "GekkoRustError",
     "InternalError",
     "ModelError",
+    "NativeSolveResult",
+    "NativeWarmStart",
     "ParseError",
     "RustSolveResult",
     "SolveError",

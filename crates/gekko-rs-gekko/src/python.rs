@@ -142,6 +142,37 @@ fn opt_f64(v: &Bound<'_, PyAny>) -> PyResult<Option<f64>> {
     }
 }
 
+/// Extract a `Vec<f64>` from either raw little-endian IEEE-754 `bytes` (zero Python float
+/// unboxing) or a regular Python sequence (`list`/`tuple`).
+fn f64_vec_from_py(v: &Bound<'_, PyAny>) -> PyResult<Vec<f64>> {
+    if let Ok(b) = v.downcast::<PyBytes>() {
+        let raw = b.as_bytes();
+        if raw.len() % 8 != 0 {
+            return Err(PyValueError::new_err(format!(
+                "f64 byte buffer length {} is not a multiple of 8",
+                raw.len()
+            )));
+        }
+        let mut out = Vec::with_capacity(raw.len() / 8);
+        for chunk in raw.chunks_exact(8) {
+            out.push(f64::from_le_bytes(chunk.try_into().expect("8 bytes")));
+        }
+        Ok(out)
+    } else {
+        v.extract()
+    }
+}
+
+/// Pack `&[f64]` into a contiguous little-endian IEEE-754 `bytes` object (no per-element Python
+/// float boxing; directly consumable via `numpy.frombuffer(..., dtype='<f8')`).
+fn f64_slice_to_pybytes<'py>(py: Python<'py>, xs: &[f64]) -> Bound<'py, PyBytes> {
+    let mut buf = Vec::with_capacity(xs.len() * 8);
+    for &x in xs {
+        buf.extend_from_slice(&x.to_le_bytes());
+    }
+    PyBytes::new(py, &buf)
+}
+
 fn option_value(v: &Bound<'_, PyAny>) -> PyResult<OptionValue> {
     if v.is_instance_of::<PyBool>() {
         Ok(OptionValue::Bool(v.extract()?))
@@ -359,8 +390,11 @@ fn entity(v: &Bound<'_, PyAny>) -> PyResult<RawEntity> {
     let val = item(d, "value")?;
     let value = if val.is_instance_of::<PyDict>() {
         RawValue::Symbolic(raw_expr_from_py(&val)?)
-    } else if val.is_instance_of::<PyList>() || val.is_instance_of::<PyTuple>() {
-        RawValue::Array(val.extract()?)
+    } else if val.is_instance_of::<PyBytes>()
+        || val.is_instance_of::<PyList>()
+        || val.is_instance_of::<PyTuple>()
+    {
+        RawValue::Array(f64_vec_from_py(&val)?)
     } else {
         RawValue::Scalar(val.extract()?)
     };
@@ -445,7 +479,7 @@ fn raw_from_py(d: &Bound<'_, PyDict>) -> PyResult<RawModel> {
         time: if time.is_none() {
             None
         } else {
-            Some(time.extract()?)
+            Some(f64_vec_from_py(&time)?)
         },
         compounds: str_list(&item(d, "compounds")?)?,
         global_options: options(&item(d, "global_options")?)?,
@@ -473,12 +507,440 @@ fn raw_from_py(d: &Bound<'_, PyDict>) -> PyResult<RawModel> {
     })
 }
 
-/// Optional previous-cycle collocation & dual warm-start dictionary.
+/// Rust-owned warm-start state carried between in-memory MPC/MHE cycles with zero Python boxing.
+#[pyclass(module = "gekko_rust._native", name = "NativeWarmStart", frozen)]
+pub struct PyNativeWarmStart {
+    inner: crate::raw::RawWarmStart,
+}
+
+#[pymethods]
+impl PyNativeWarmStart {
+    #[getter]
+    fn mu(&self) -> Option<f64> {
+        self.inner.mu
+    }
+
+    #[getter]
+    fn n_vars(&self) -> usize {
+        self.inner.x.len()
+    }
+
+    #[getter]
+    fn n_cons(&self) -> usize {
+        self.inner.lambda.len()
+    }
+}
+
+/// Rust-owned solve result keeping bulk `f64` vectors natively in Rust memory.
+///
+/// Avoids eagerly boxing `x`, `constraints`, `lambda`, `z_lower`, `z_upper`, and `intermediates`
+/// into Python `list[float]` objects on every solve; exposes both raw IEEE-754 `<f8` buffers
+/// (`*_bytes()`) for single-copy NumPy consumption and lazy list getters for compatibility.
+#[pyclass(module = "gekko_rust._native", name = "NativeSolveResult", frozen)]
+pub struct PyNativeSolveResult {
+    status: String,
+    success: bool,
+    message: String,
+    objective: f64,
+    x: Vec<f64>,
+    parameters: Vec<f64>,
+    intermediates: Vec<f64>,
+    intermediates_error: Option<String>,
+    constraints: Vec<f64>,
+    lambda: Vec<f64>,
+    z_lower: Vec<f64>,
+    z_upper: Vec<f64>,
+    iterations: usize,
+    primal_infeasibility: f64,
+    dual_infeasibility: f64,
+    complementarity: f64,
+    scaled_error: f64,
+    mu: f64,
+    solve_time: f64,
+    domain_guards: usize,
+    halley_attempted: usize,
+    halley_accepted: usize,
+    hessian_approximation: String,
+    step_method: String,
+    third_order: String,
+    released_equations: Vec<gekko_rs_solvers::ReleasedEquation>,
+    log: Vec<gekko_rs_solvers::IterationRecord>,
+    reduction_stats: Option<Py<PyAny>>,
+    integrator: Option<Py<PyAny>>,
+    costates: Option<Py<PyAny>>,
+    minlp: Option<Py<PyAny>>,
+    multistart: Option<Py<PyAny>>,
+}
+
+impl PyNativeSolveResult {
+    fn released_list<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let released = PyList::empty(py);
+        for eq in &self.released_equations {
+            let item = PyDict::new(py);
+            item.set_item("constraint_index", eq.constraint_index)?;
+            item.set_item("label", &eq.label)?;
+            item.set_item("tier", eq.tier)?;
+            item.set_item("release_step", eq.release_step)?;
+            item.set_item("violation", eq.violation)?;
+            released.append(item)?;
+        }
+        Ok(released)
+    }
+
+    fn log_rows<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let rows = PyList::empty(py);
+        for it in &self.log {
+            rows.append((
+                it.iter,
+                it.objective,
+                it.inf_pr,
+                it.inf_du,
+                it.mu,
+                it.delta_w,
+                it.alpha_pr,
+                it.alpha_du,
+                it.ls_trials,
+                it.restoration,
+            ))?;
+        }
+        Ok(rows)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("status", &self.status)?;
+        d.set_item("success", self.success)?;
+        d.set_item("message", &self.message)?;
+        d.set_item("x", &self.x)?;
+        d.set_item("objective", self.objective)?;
+        d.set_item("constraints", &self.constraints)?;
+        d.set_item("lambda", &self.lambda)?;
+        d.set_item("z_lower", &self.z_lower)?;
+        d.set_item("z_upper", &self.z_upper)?;
+        d.set_item("intermediates", &self.intermediates)?;
+        d.set_item("intermediates_error", &self.intermediates_error)?;
+        d.set_item("iterations", self.iterations)?;
+        d.set_item("primal_infeasibility", self.primal_infeasibility)?;
+        d.set_item("dual_infeasibility", self.dual_infeasibility)?;
+        d.set_item("complementarity", self.complementarity)?;
+        d.set_item("scaled_error", self.scaled_error)?;
+        d.set_item("mu", self.mu)?;
+        d.set_item("solve_time", self.solve_time)?;
+        d.set_item("domain_guards", self.domain_guards)?;
+        if let Some(rs) = &self.reduction_stats {
+            d.set_item("reduction_stats", rs.bind(py))?;
+        }
+        d.set_item("released_equations", self.released_list(py)?)?;
+        d.set_item("hessian_approximation", &self.hessian_approximation)?;
+        d.set_item("step_method", &self.step_method)?;
+        d.set_item("third_order", &self.third_order)?;
+        d.set_item("halley_attempted", self.halley_attempted)?;
+        d.set_item("halley_accepted", self.halley_accepted)?;
+        d.set_item("log", self.log_rows(py)?)?;
+        if let Some(info) = &self.minlp {
+            d.set_item("minlp", info.bind(py))?;
+        }
+        if let Some(info) = &self.multistart {
+            d.set_item("multistart", info.bind(py))?;
+        }
+        if let Some(info) = &self.integrator {
+            d.set_item("integrator", info.bind(py))?;
+        }
+        if let Some(cs) = &self.costates {
+            d.set_item("costates", cs.bind(py))?;
+        }
+        Ok(d)
+    }
+}
+
+#[pymethods]
+impl PyNativeSolveResult {
+    #[getter]
+    fn status(&self) -> &str {
+        &self.status
+    }
+    #[getter]
+    fn success(&self) -> bool {
+        self.success
+    }
+    #[getter]
+    fn message(&self) -> &str {
+        &self.message
+    }
+    #[getter]
+    fn objective(&self) -> f64 {
+        self.objective
+    }
+    #[getter]
+    fn iterations(&self) -> usize {
+        self.iterations
+    }
+    #[getter]
+    fn solve_time(&self) -> f64 {
+        self.solve_time
+    }
+    #[getter]
+    fn primal_infeasibility(&self) -> f64 {
+        self.primal_infeasibility
+    }
+    #[getter]
+    fn dual_infeasibility(&self) -> f64 {
+        self.dual_infeasibility
+    }
+    #[getter]
+    fn complementarity(&self) -> f64 {
+        self.complementarity
+    }
+    #[getter]
+    fn scaled_error(&self) -> f64 {
+        self.scaled_error
+    }
+    #[getter]
+    fn mu(&self) -> f64 {
+        self.mu
+    }
+    #[getter]
+    fn domain_guards(&self) -> usize {
+        self.domain_guards
+    }
+    #[getter]
+    fn halley_attempted(&self) -> usize {
+        self.halley_attempted
+    }
+    #[getter]
+    fn halley_accepted(&self) -> usize {
+        self.halley_accepted
+    }
+    #[getter]
+    fn intermediates_error(&self) -> Option<String> {
+        self.intermediates_error.clone()
+    }
+    #[getter]
+    fn hessian_approximation(&self) -> &str {
+        &self.hessian_approximation
+    }
+    #[getter]
+    fn step_method(&self) -> &str {
+        &self.step_method
+    }
+    #[getter]
+    fn third_order(&self) -> &str {
+        &self.third_order
+    }
+    #[getter]
+    fn reduction_stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        match &self.reduction_stats {
+            Some(rs) => Ok(rs.bind(py).clone()),
+            None => Ok(PyDict::new(py).into_any()),
+        }
+    }
+    #[getter]
+    fn released_equations<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        self.released_list(py)
+    }
+    #[getter]
+    fn log<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        self.log_rows(py)
+    }
+    #[getter]
+    fn integrator<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyAny>> {
+        self.integrator.as_ref().map(|v| v.bind(py).clone())
+    }
+    #[getter]
+    fn costates<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyAny>> {
+        self.costates.as_ref().map(|v| v.bind(py).clone())
+    }
+    #[getter]
+    fn minlp<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyAny>> {
+        self.minlp.as_ref().map(|v| v.bind(py).clone())
+    }
+    #[getter]
+    fn multistart<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyAny>> {
+        self.multistart.as_ref().map(|v| v.bind(py).clone())
+    }
+
+    // ---- Lazy list accessors (backward compatibility) ---------------------------------------
+    #[getter]
+    fn x(&self) -> Vec<f64> {
+        self.x.clone()
+    }
+    #[getter]
+    fn parameters(&self) -> Vec<f64> {
+        self.parameters.clone()
+    }
+    #[getter]
+    fn intermediates(&self) -> Vec<f64> {
+        self.intermediates.clone()
+    }
+    #[getter]
+    fn constraints(&self) -> Vec<f64> {
+        self.constraints.clone()
+    }
+    #[getter]
+    fn lambda_(&self) -> Vec<f64> {
+        self.lambda.clone()
+    }
+    #[getter]
+    fn z_lower(&self) -> Vec<f64> {
+        self.z_lower.clone()
+    }
+    #[getter]
+    fn z_upper(&self) -> Vec<f64> {
+        self.z_upper.clone()
+    }
+
+    // ---- Zero-boxing raw IEEE-754 little-endian `<f8` byte buffers --------------------------
+    fn x_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        f64_slice_to_pybytes(py, &self.x)
+    }
+    fn parameters_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        f64_slice_to_pybytes(py, &self.parameters)
+    }
+    fn intermediates_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        f64_slice_to_pybytes(py, &self.intermediates)
+    }
+    fn constraints_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        f64_slice_to_pybytes(py, &self.constraints)
+    }
+    fn lambda_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        f64_slice_to_pybytes(py, &self.lambda)
+    }
+    fn z_lower_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        f64_slice_to_pybytes(py, &self.z_lower)
+    }
+    fn z_upper_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        f64_slice_to_pybytes(py, &self.z_upper)
+    }
+
+    /// Extract grid-point trajectories for dynamic models directly in Rust (avoids boxing all
+    /// interior collocation nodes, derivatives, and slacks when writing back `VALUE`).
+    fn grid_trajectories<'py>(
+        &self,
+        py: Python<'py>,
+        compiled: &PyCompiledModel,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        let Some(dy) = &compiled.dynamic else {
+            return Ok(out);
+        };
+        for (name, ix) in &dy.variables {
+            let vals: Vec<f64> = ix.iter().map(|&i| self.x[i]).collect();
+            out.set_item(name, vals)?;
+        }
+        for (name, ix) in &dy.parameters {
+            let vals: Vec<f64> = ix.iter().map(|&i| self.parameters[i]).collect();
+            out.set_item(name, vals)?;
+        }
+        for (name, ix) in &dy.intermediates {
+            let vals: Vec<f64> = ix.iter().map(|&i| self.intermediates[i]).collect();
+            out.set_item(name, vals)?;
+        }
+        for (name, ix) in &dy.decisions {
+            let vals: Vec<f64> = ix.iter().map(|&i| self.x[i]).collect();
+            out.set_item(name, vals)?;
+        }
+        Ok(out)
+    }
+
+    /// Extract steady-state scalar values for variables, parameters, and intermediates directly.
+    fn steady_values<'py>(
+        &self,
+        py: Python<'py>,
+        compiled: &PyCompiledModel,
+    ) -> PyResult<(Bound<'py, PyDict>, Bound<'py, PyDict>)> {
+        let m = compiled.diff.compiled().model();
+        let vals = PyDict::new(py);
+        for (v, &val) in m.variables.values().zip(&self.x) {
+            vals.set_item(&v.name, val)?;
+        }
+        for (p, &val) in m.parameters.values().zip(&self.parameters) {
+            vals.set_item(&p.name, val)?;
+        }
+        let inter = PyDict::new(py);
+        for (it, &val) in m.intermediates.values().zip(&self.intermediates) {
+            inter.set_item(&it.name, val)?;
+        }
+        Ok((vals, inter))
+    }
+
+    /// Build IMODE 5 MHE measurement window state directly from Rust `self.x`.
+    fn measurement_windows_state<'py>(
+        &self,
+        py: Python<'py>,
+        compiled: &PyCompiledModel,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let out = PyDict::new(py);
+        let Some(dy) = &compiled.dynamic else {
+            return Ok(out);
+        };
+        for (name, meas, prior, ix) in &dy.windows {
+            let wd = PyDict::new(py);
+            wd.set_item("measurements", meas)?;
+            wd.set_item("prior", prior)?;
+            let sol: Vec<f64> = ix.iter().map(|&i| self.x[i]).collect();
+            wd.set_item("solution", sol)?;
+            out.set_item(name, wd)?;
+        }
+        Ok(out)
+    }
+
+    /// Build a Rust-owned `NativeWarmStart` directly in Rust memory (zero Python boxing!).
+    fn to_warm_start(&self, compiled: &PyCompiledModel) -> PyNativeWarmStart {
+        let mut collocation_nodes = BTreeMap::new();
+        let mut collocation_derivatives = BTreeMap::new();
+        if let Some(dy) = &compiled.dynamic {
+            for (name, ix) in &dy.collocation_variables {
+                collocation_nodes.insert(name.clone(), ix.iter().map(|&i| self.x[i]).collect());
+            }
+            for (name, ix) in &dy.derivative_nodes {
+                collocation_derivatives
+                    .insert(name.clone(), ix.iter().map(|&i| self.x[i]).collect());
+            }
+        }
+        PyNativeWarmStart {
+            inner: crate::raw::RawWarmStart {
+                collocation_nodes,
+                collocation_derivatives,
+                x: self.x.clone(),
+                lambda: self.lambda.clone(),
+                z_lower: self.z_lower.clone(),
+                z_upper: self.z_upper.clone(),
+                mu: Some(self.mu),
+            },
+        }
+    }
+
+    /// Evaluate objective term breakdown directly in Rust without converting `x` or `p`.
+    fn objective_terms(
+        &self,
+        py: Python<'_>,
+        compiled: &PyCompiledModel,
+    ) -> PyResult<Vec<(String, Option<String>, f64)>> {
+        guarded(|| {
+            compiled
+                .diff
+                .compiled()
+                .evaluate_objective_terms(&self.x, &self.parameters)
+                .map_err(|e| model_error_to_py(py, &e))
+        })
+    }
+
+    /// Convert to the legacy Python dictionary format.
+    fn as_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.to_dict(py)
+    }
+}
+
+/// Optional previous-cycle collocation & dual warm-start (either `NativeWarmStart` with zero
+/// Python unboxing or a plain Python dict).
 fn raw_warm_start(f: &Bound<'_, PyAny>) -> PyResult<crate::raw::RawWarmStart> {
+    if let Ok(native) = f.downcast::<PyNativeWarmStart>() {
+        return Ok(native.borrow().inner.clone());
+    }
     let d = f.downcast::<PyDict>()?;
     let opt_vec = |k: &str| -> PyResult<Vec<f64>> {
         match d.get_item(k)? {
-            Some(v) if !v.is_none() => v.extract(),
+            Some(v) if !v.is_none() => f64_vec_from_py(&v),
             _ => Ok(Vec::new()),
         }
     };
@@ -827,15 +1289,15 @@ impl PyCompiledModel {
     /// inputs in `p`, write the grid values into a copy of `x`, and check variable bounds and
     /// inequalities at every grid point after `t_0` to `tol`. A bound or inequality the
     /// trajectory crosses fails the solve: an integrator does not impose it.
-    fn shoot<'py>(
+    fn shoot(
         &self,
-        py: Python<'py>,
+        py: Python<'_>,
         plan: &ShootPlan,
         x: &[f64],
         p: &[f64],
         tol: f64,
         max_time: f64,
-    ) -> PyResult<Bound<'py, PyDict>> {
+    ) -> PyResult<PyNativeSolveResult> {
         let started = std::time::Instant::now();
         // MAX_TIME bounds the integration and the boundary-value Newton (review S-12).
         let mut iopts = plan.opts;
@@ -984,42 +1446,49 @@ impl PyCompiledModel {
         let (inter, inter_err) = compiled
             .evaluate_intermediates_lenient(&xo, p)
             .map_err(|e| model_error_to_py(py, &e))?;
-        let d = PyDict::new(py);
-        d.set_item("status", status)?;
-        d.set_item("success", status == "converged")?;
-        d.set_item("message", message)?;
-        // An objective that cannot be evaluated on the simulated trajectory is NaN, never a
-        // made-up 0 (the intermediates warning names the failing term).
-        d.set_item(
-            "objective",
-            compiled.evaluate_objective(&xo, p).unwrap_or(f64::NAN),
-        )?;
-        d.set_item(
-            "constraints",
-            compiled
-                .evaluate_constraints(&xo, p)
-                .unwrap_or_else(|_| vec![f64::NAN; ncon]),
-        )?;
-        d.set_item("x", xo)?;
-        d.set_item("lambda", vec![0.0; ncon])?;
-        d.set_item("z_lower", vec![0.0; nvar])?;
-        d.set_item("z_upper", vec![0.0; nvar])?;
-        d.set_item("intermediates", inter)?;
-        d.set_item("intermediates_error", inter_err.map(|e| e.to_string()))?;
-        d.set_item("iterations", newton)?;
-        d.set_item("primal_infeasibility", primal)?;
-        d.set_item("dual_infeasibility", 0.0)?;
-        d.set_item("complementarity", 0.0)?;
-        d.set_item("scaled_error", primal)?;
-        d.set_item("solve_time", started.elapsed().as_secs_f64())?;
-        d.set_item("log", PyList::empty(py))?;
+        let objective = compiled.evaluate_objective(&xo, p).unwrap_or(f64::NAN);
+        let constraints = compiled
+            .evaluate_constraints(&xo, p)
+            .unwrap_or_else(|_| vec![f64::NAN; ncon]);
         let info = PyDict::new(py);
         info.set_item("method", plan.label())?;
         info.set_item("steps", steps)?;
         info.set_item("rejected", rejected)?;
         info.set_item("newton_iterations", newton)?;
-        d.set_item("integrator", info)?;
-        Ok(d)
+        Ok(PyNativeSolveResult {
+            status: status.to_string(),
+            success: status == "converged",
+            message,
+            objective,
+            x: xo,
+            parameters: p.to_vec(),
+            intermediates: inter,
+            intermediates_error: inter_err.map(|e| e.to_string()),
+            constraints,
+            lambda: vec![0.0; ncon],
+            z_lower: vec![0.0; nvar],
+            z_upper: vec![0.0; nvar],
+            iterations: newton,
+            primal_infeasibility: primal,
+            dual_infeasibility: 0.0,
+            complementarity: 0.0,
+            scaled_error: primal,
+            mu: 0.0,
+            solve_time: started.elapsed().as_secs_f64(),
+            domain_guards: 0,
+            halley_attempted: 0,
+            halley_accepted: 0,
+            hessian_approximation: "exact".to_string(),
+            step_method: "newton".to_string(),
+            third_order: "exact".to_string(),
+            released_equations: Vec::new(),
+            log: Vec::new(),
+            reduction_stats: None,
+            integrator: Some(info.into_any().unbind()),
+            costates: None,
+            minlp: None,
+            multistart: None,
+        })
     }
 }
 
@@ -1328,6 +1797,11 @@ impl PyCompiledModel {
             .map(|c| c.origin.label.clone())
             .collect()
     }
+    /// Number of free variables.
+    #[getter]
+    fn num_variables(&self) -> usize {
+        self.x0.len()
+    }
     /// Number of constraints.
     #[getter]
     fn num_constraints(&self) -> usize {
@@ -1579,6 +2053,75 @@ impl PyCompiledModel {
         higher_order_ratio: Option<f64>,
         higher_order_warmup: Option<usize>,
     ) -> PyResult<Bound<'py, PyDict>> {
+        let native = self.solve_native(
+            py,
+            x,
+            p,
+            tol,
+            max_iter,
+            max_time,
+            log,
+            algorithm,
+            linear_solver,
+            mu_strategy,
+            hessian_approximation,
+            limited_memory_max_history,
+            step_method,
+            third_order,
+            third_order_history,
+            higher_order_gate,
+            higher_order_tol,
+            higher_order_ratio,
+            higher_order_warmup,
+        )?;
+        native.to_dict(py)
+    }
+
+    /// High-efficiency solve returning a Rust-owned `NativeSolveResult` without eagerly boxing
+    /// bulk `f64` arrays into Python lists.
+    #[pyo3(signature = (
+        x=None,
+        p=None,
+        tol=1e-6,
+        max_iter=250,
+        max_time=1e20,
+        log=true,
+        algorithm="filter",
+        linear_solver="auto",
+        mu_strategy="adaptive",
+        hessian_approximation=None,
+        limited_memory_max_history=None,
+        step_method=None,
+        third_order=None,
+        third_order_history=None,
+        higher_order_gate=None,
+        higher_order_tol=None,
+        higher_order_ratio=None,
+        higher_order_warmup=None
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn solve_native(
+        &self,
+        py: Python<'_>,
+        x: Option<Vec<f64>>,
+        p: Option<Vec<f64>>,
+        tol: f64,
+        max_iter: usize,
+        max_time: f64,
+        log: bool,
+        algorithm: &str,
+        linear_solver: &str,
+        mu_strategy: &str,
+        hessian_approximation: Option<&str>,
+        limited_memory_max_history: Option<usize>,
+        step_method: Option<&str>,
+        third_order: Option<&str>,
+        third_order_history: Option<usize>,
+        higher_order_gate: Option<&str>,
+        higher_order_tol: Option<f64>,
+        higher_order_ratio: Option<f64>,
+        higher_order_warmup: Option<usize>,
+    ) -> PyResult<PyNativeSolveResult> {
         guarded(|| {
             let x_override = x.is_some();
             let (x, p) = self.point(x, p);
@@ -1847,44 +2390,11 @@ impl PyCompiledModel {
                 .compiled()
                 .evaluate_intermediates_lenient(&r.x, &p)
                 .map_err(|e| model_error_to_py(py, &e))?;
-            let d = PyDict::new(py);
-            d.set_item("status", status)?;
-            d.set_item("success", r.status.is_success())?;
-            d.set_item("message", detail.unwrap_or_else(|| r.message.clone()))?;
-            d.set_item("x", r.x.clone())?;
-            d.set_item("objective", r.objective)?;
-            d.set_item("constraints", r.constraints.clone())?;
-            d.set_item("lambda", r.lambda.clone())?;
-            d.set_item("z_lower", r.z_lower.clone())?;
-            d.set_item("z_upper", r.z_upper.clone())?;
-            d.set_item("intermediates", inter)?;
-            d.set_item("intermediates_error", inter_err.map(|e| e.to_string()))?;
-            d.set_item("iterations", r.iterations)?;
-            d.set_item("primal_infeasibility", r.primal_infeasibility)?;
-            d.set_item("dual_infeasibility", r.dual_infeasibility)?;
-            d.set_item("complementarity", r.complementarity)?;
-            d.set_item("scaled_error", r.scaled_error)?;
-            d.set_item("mu", r.mu)?;
-            d.set_item("solve_time", r.solve_time)?;
-            d.set_item("domain_guards", r.domain_guards)?;
-            d.set_item("reduction_stats", self.reduction_stats(py)?)?;
-            let released = PyList::empty(py);
-            for eq in &r.released_equations {
-                let item = PyDict::new(py);
-                item.set_item("constraint_index", eq.constraint_index)?;
-                item.set_item("label", &eq.label)?;
-                item.set_item("tier", eq.tier)?;
-                item.set_item("release_step", eq.release_step)?;
-                item.set_item("violation", eq.violation)?;
-                released.append(item)?;
-            }
-            d.set_item("released_equations", released)?;
             let hess_label = match opts.hessian_approximation {
                 HessianApproximation::Exact => "exact",
                 HessianApproximation::LimitedMemory { .. } => "limited-memory",
                 HessianApproximation::Bfgs => "bfgs",
             };
-            d.set_item("hessian_approximation", hess_label)?;
             let step_label = match opts.step_method {
                 StepMethod::Newton => "newton",
                 StepMethod::Chebyshev => "chebyshev",
@@ -1898,27 +2408,8 @@ impl PyCompiledModel {
                 ThirdOrderSource::SchnabelFrank { .. } => "schnabel-frank",
                 ThirdOrderSource::FiniteDifference => "fd",
             };
-            d.set_item("step_method", step_label)?;
-            d.set_item("third_order", third_label)?;
-            d.set_item("halley_attempted", r.halley_stats.attempted)?;
-            d.set_item("halley_accepted", r.halley_stats.accepted)?;
-            let rows = PyList::empty(py);
-            for it in &r.log {
-                rows.append((
-                    it.iter,
-                    it.objective,
-                    it.inf_pr,
-                    it.inf_du,
-                    it.mu,
-                    it.delta_w,
-                    it.alpha_pr,
-                    it.alpha_du,
-                    it.ls_trials,
-                    it.restoration,
-                ))?;
-            }
-            d.set_item("log", rows)?;
-            if let Some(st) = minlp {
+            let reduction_stats = Some(self.reduction_stats(py)?.into_any().unbind());
+            let minlp_py = if let Some(st) = minlp {
                 let info = PyDict::new(py);
                 info.set_item("nodes", st.nodes)?;
                 info.set_item("nlp_solves", st.nlp_solves)?;
@@ -1927,16 +2418,22 @@ impl PyCompiledModel {
                 info.set_item("best_bound", st.best_bound)?;
                 info.set_item("stop", st.stop.name())?;
                 info.set_item("integers", st.integers.len())?;
-                d.set_item("minlp", info)?;
-            }
-            if let Some(st) = multistart {
+                Some(info.into_any().unbind())
+            } else {
+                None
+            };
+            let multistart_py = if let Some(st) = multistart {
                 let info = PyDict::new(py);
                 info.set_item("starts", st.starts)?;
                 info.set_item("converged", st.converged)?;
                 info.set_item("chosen", st.chosen)?;
                 info.set_item("objectives", st.objectives)?;
-                d.set_item("multistart", info)?;
-            }
+                Some(info.into_any().unbind())
+            } else {
+                None
+            };
+            let mut integrator_py = None;
+            let mut costates_py = None;
             if let (Some(plan), Some(st)) = (&self.ocp, stats) {
                 let info = PyDict::new(py);
                 info.set_item("imode", plan.imode)?;
@@ -1944,7 +2441,6 @@ impl PyCompiledModel {
                 info.set_item("steps", st.steps)?;
                 info.set_item("rejected", st.rejected)?;
                 info.set_item("integrations", st.integrations)?;
-                // Where the time went and how big the NLP was (shooting.md §5).
                 info.set_item("integrate_secs", st.integrate_secs)?;
                 info.set_item("hessian_secs", st.hessian_secs)?;
                 info.set_item("total_secs", st.total_secs)?;
@@ -1952,8 +2448,6 @@ impl PyCompiledModel {
                 info.set_item("n_nonlinear", st.n_nonlinear)?;
                 info.set_item("hess_nnz", st.hess_nnz)?;
                 info.set_item("jac_nnz", st.jac_nnz)?;
-                // Which Hessian produced the answer (shooting.md §5.6): the adaptive default
-                // reports whether its BFGS solve was retried with differences.
                 let used = match (plan.hessian, st.switched) {
                     (HessianMode::Adaptive, false) if plan.shooting == Shooting::Multiple => "bfgs",
                     (HessianMode::Adaptive, true) | (HessianMode::StructuredFd, _) => "fd",
@@ -1965,9 +2459,7 @@ impl PyCompiledModel {
                 info.set_item("switched", st.switched)?;
                 info.set_item("first_iterations", st.first_iterations)?;
                 info.set_item("first_secs", st.first_secs)?;
-                d.set_item("integrator", info)?;
-                // Costates of the problem solved (shooting-pins.md §5), per differential
-                // variable on t_0 … t_N.
+                integrator_py = Some(info.into_any().unbind());
                 if let Some(dy) = &self.dynamic {
                     if !costates.is_empty() {
                         let cs = PyDict::new(py);
@@ -1975,11 +2467,44 @@ impl PyCompiledModel {
                             let row: Vec<f64> = costates.iter().map(|c| c[a]).collect();
                             cs.set_item(&dy.variables[plan.dae.residual.var_of[i]].0, row)?;
                         }
-                        d.set_item("costates", cs)?;
+                        costates_py = Some(cs.into_any().unbind());
                     }
                 }
             }
-            Ok(d)
+            Ok(PyNativeSolveResult {
+                status: status.to_string(),
+                success: r.status.is_success(),
+                message: detail.unwrap_or(r.message),
+                objective: r.objective,
+                x: r.x,
+                parameters: p,
+                intermediates: inter,
+                intermediates_error: inter_err.map(|e| e.to_string()),
+                constraints: r.constraints,
+                lambda: r.lambda,
+                z_lower: r.z_lower,
+                z_upper: r.z_upper,
+                iterations: r.iterations,
+                primal_infeasibility: r.primal_infeasibility,
+                dual_infeasibility: r.dual_infeasibility,
+                complementarity: r.complementarity,
+                scaled_error: r.scaled_error,
+                mu: r.mu,
+                solve_time: r.solve_time,
+                domain_guards: r.domain_guards,
+                halley_attempted: r.halley_stats.attempted,
+                halley_accepted: r.halley_stats.accepted,
+                hessian_approximation: hess_label.to_string(),
+                step_method: step_label.to_string(),
+                third_order: third_label.to_string(),
+                released_equations: r.released_equations,
+                log: r.log,
+                reduction_stats,
+                integrator: integrator_py,
+                costates: costates_py,
+                minlp: minlp_py,
+                multistart: multistart_py,
+            })
         })
     }
 
@@ -2186,7 +2711,8 @@ fn compile_raw(
                 .derivatives
                 .iter()
                 .zip(&vars)
-                .filter_map(|(d, (name, _))| (!d.is_empty()).then(|| (name.clone(), index(d))))
+                .filter(|(d, _)| !d.is_empty())
+                .map(|(d, (name, _))| (name.clone(), index(d)))
                 .collect();
             let ref_trajs: Vec<(String, [Vec<f64>; 3])> = lowered
                 .controls
@@ -2675,6 +3201,32 @@ fn cycle_state_from_py(d: &Bound<'_, PyDict>) -> PyResult<gekko_rs_core::CycleSt
         _ => None,
     };
 
+    let mut collocation_nodes = opt_map(d, "collocation_nodes")?;
+    let mut collocation_derivatives = opt_map(d, "collocation_derivatives")?;
+    let mut final_sws = solver_warm_start;
+    if let Some(nws_any) = d.get_item("native_warm_start")? {
+        if let Ok(nws) = nws_any.downcast::<PyNativeWarmStart>() {
+            let inner = &nws.borrow().inner;
+            if collocation_nodes.is_empty() {
+                collocation_nodes = inner.collocation_nodes.clone();
+            }
+            if collocation_derivatives.is_empty() {
+                collocation_derivatives = inner.collocation_derivatives.clone();
+            }
+            if final_sws.is_none() && (!inner.x.is_empty() || !inner.lambda.is_empty()) {
+                final_sws = Some(gekko_rs_core::SolverWarmStart {
+                    n_vars: inner.x.len(),
+                    n_cons: inner.lambda.len(),
+                    mu: inner.mu.unwrap_or(1e-4),
+                    x: inner.x.clone(),
+                    lambda: inner.lambda.clone(),
+                    z_lower: inner.z_lower.clone(),
+                    z_upper: inner.z_upper.clone(),
+                });
+            }
+        }
+    }
+
     Ok(gekko_rs_core::CycleState {
         schema_version: gekko_rs_core::STATE_SCHEMA_VERSION,
         model_name: match d.get_item("model_name")? {
@@ -2696,10 +3248,10 @@ fn cycle_state_from_py(d: &Bound<'_, PyDict>) -> PyResult<gekko_rs_core::CycleSt
         time: opt_vec(d, "time")?,
         collocation_time: opt_vec(d, "collocation_time")?,
         entities,
-        collocation_nodes: opt_map(d, "collocation_nodes")?,
-        collocation_derivatives: opt_map(d, "collocation_derivatives")?,
+        collocation_nodes,
+        collocation_derivatives,
         measurement_windows,
-        solver_warm_start,
+        solver_warm_start: final_sws,
     })
 }
 
@@ -2731,8 +3283,6 @@ fn cycle_state_to_py<'py>(
         ents.set_item(name, ed)?;
     }
     out.set_item("entities", ents)?;
-    out.set_item("collocation_nodes", &st.collocation_nodes)?;
-    out.set_item("collocation_derivatives", &st.collocation_derivatives)?;
 
     let mws = PyDict::new(py);
     for (name, w) in &st.measurement_windows {
@@ -2744,18 +3294,39 @@ fn cycle_state_to_py<'py>(
     }
     out.set_item("measurement_windows", mws)?;
 
-    if let Some(ws) = &st.solver_warm_start {
-        let sd = PyDict::new(py);
-        sd.set_item("n_vars", ws.n_vars)?;
-        sd.set_item("n_cons", ws.n_cons)?;
-        sd.set_item("mu", ws.mu)?;
-        sd.set_item("x", &ws.x)?;
-        sd.set_item("lambda", &ws.lambda)?;
-        sd.set_item("z_lower", &ws.z_lower)?;
-        sd.set_item("z_upper", &ws.z_upper)?;
-        out.set_item("solver_warm_start", sd)?;
+    // Keep bulk collocation/dual warm-start arrays in a Rust-owned `NativeWarmStart` so loading
+    // a state file does not box `x`, `lambda`, `z_lower`, `z_upper` into Python float lists.
+    let has_warm = st.solver_warm_start.is_some()
+        || !st.collocation_nodes.is_empty()
+        || !st.collocation_derivatives.is_empty();
+    if has_warm {
+        let (x, lambda, z_lower, z_upper, mu) = match &st.solver_warm_start {
+            Some(ws) => (
+                ws.x.clone(),
+                ws.lambda.clone(),
+                ws.z_lower.clone(),
+                ws.z_upper.clone(),
+                Some(ws.mu),
+            ),
+            None => (Vec::new(), Vec::new(), Vec::new(), Vec::new(), None),
+        };
+        let nws = Py::new(
+            py,
+            PyNativeWarmStart {
+                inner: crate::raw::RawWarmStart {
+                    collocation_nodes: st.collocation_nodes.clone(),
+                    collocation_derivatives: st.collocation_derivatives.clone(),
+                    x,
+                    lambda,
+                    z_lower,
+                    z_upper,
+                    mu,
+                },
+            },
+        )?;
+        out.set_item("native_warm_start", nws)?;
     } else {
-        out.set_item("solver_warm_start", py.None())?;
+        out.set_item("native_warm_start", py.None())?;
     }
     Ok(out)
 }
@@ -2827,6 +3398,8 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?;
     m.add("InternalError", py.get_type::<InternalError>())?;
     m.add_class::<PyCompiledModel>()?;
+    m.add_class::<PyNativeSolveResult>()?;
+    m.add_class::<PyNativeWarmStart>()?;
     m.add_function(wrap_pyfunction!(compile_raw, m)?)?;
     m.add_function(wrap_pyfunction!(check_raw, m)?)?;
     m.add_function(wrap_pyfunction!(raw_to_json, m)?)?;

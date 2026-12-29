@@ -119,8 +119,27 @@ def _as_parse_error(exc: Any, entity: str) -> Exception:
     return err
 
 
-def _value(raw_value: Any, entity: str = "", errors: list[dict] | None = None) -> Any:
-    """GK_Value.value -> float | list[float] | dict (AST)."""
+def _try_f64_bytes(raw_value: Any) -> bytes | None:
+    """Fast-path large numeric NumPy arrays to contiguous little-endian IEEE-754 f64 bytes."""
+    if not (hasattr(raw_value, "dtype") and hasattr(raw_value, "tobytes")):
+        return None
+    if getattr(raw_value, "ndim", 0) != 1 or getattr(raw_value, "size", 0) < 32:
+        return None
+    kind = getattr(raw_value.dtype, "kind", "")
+    if kind not in ("f", "i", "u", "b"):
+        return None
+    import numpy as np
+
+    return np.ascontiguousarray(raw_value, dtype="<f8").tobytes()
+
+
+def _value(
+    raw_value: Any,
+    entity: str = "",
+    errors: list[dict] | None = None,
+    binary_arrays: bool = False,
+) -> Any:
+    """GK_Value.value -> float | list[float] | bytes (<f8) | dict (AST)."""
     to_ops = getattr(raw_value, "to_ops", None)
     if callable(to_ops):
         return to_ops()
@@ -130,6 +149,10 @@ def _value(raw_value: Any, entity: str = "", errors: list[dict] | None = None) -
         return _parse_legacy_expr(str(raw_value), entity, errors)
     if isinstance(raw_value, str):
         return _parse_legacy_expr(raw_value, entity, errors)
+    if binary_arrays:
+        buf = _try_f64_bytes(raw_value)
+        if buf is not None:
+            return buf
     if hasattr(raw_value, "tolist") and getattr(raw_value, "ndim", 0) > 0:
         return [_number(x) for x in raw_value.tolist()]
     if isinstance(raw_value, (list, tuple)):
@@ -231,7 +254,12 @@ def _bound(v: Any) -> Any:
         return float("nan")  # array/symbolic bounds: Rust rejects NaN bounds as invalid
 
 
-def _entity(e: Any, is_parameter: bool, errors: list[dict] | None = None) -> dict:
+def _entity(
+    e: Any,
+    is_parameter: bool,
+    errors: list[dict] | None = None,
+    binary_arrays: bool = False,
+) -> dict:
     from gekko.properties import parameter_options, variable_options
 
     d = e.__dict__
@@ -253,7 +281,7 @@ def _entity(e: Any, is_parameter: bool, errors: list[dict] | None = None) -> dic
         "name": name,
         "class": gtype if gtype is not None else ("Param" if is_parameter else "Var"),
         "integer": bool(d.get("integer", False)) or name.startswith("int_"),
-        "value": _value(gk_value.value, f"entity {name}", errors),
+        "value": _value(gk_value.value, f"entity {name}", errors, binary_arrays=binary_arrays),
         "change": _change(gk_value.__dict__.get("change", False)),
         "lower": _bound(d.get("LOWER")),
         "upper": _bound(d.get("UPPER")),
@@ -261,12 +289,14 @@ def _entity(e: Any, is_parameter: bool, errors: list[dict] | None = None) -> dic
     }
 
 
-def extract(m: Any, errors: list[dict] | None = None) -> dict:
+def extract(m: Any, errors: list[dict] | None = None, binary_arrays: bool = False) -> dict:
     """Read a GEKKO model into a ``raw-gekko/0`` dictionary without side effects.
 
     AST-enabled ``python/gekko`` models emit flat operation lists directly (no string parsing).
     Legacy string expressions are converted into the same AST form via ``_expr_compat``; when
     ``errors`` is provided, legacy parse errors are appended to it rather than raised.
+    Pass ``binary_arrays=True`` on the hot solve path to transfer large numeric NumPy arrays
+    as contiguous IEEE-754 ``<f8`` byte buffers without per-element Python float boxing.
     """
     from gekko.gk_global_options import global_options_inout, global_options_inputs
 
@@ -281,6 +311,13 @@ def extract(m: Any, errors: list[dict] | None = None) -> dict:
     if isinstance(solver_options, dict):
         solver_options = [f"{k} {v}" for k, v in solver_options.items()]
     time = m.time
+    if time is None:
+        time_out: Any = None
+    elif binary_arrays:
+        buf = _try_f64_bytes(time)
+        time_out = buf if buf is not None else [_number(t) for t in list(time)]
+    else:
+        time_out = [_number(t) for t in list(time)]
     return {
         "schema_version": RAW_SCHEMA_VERSION,
         "source": {
@@ -290,8 +327,10 @@ def extract(m: Any, errors: list[dict] | None = None) -> dict:
         },
         "remote": bool(m._remote),
         "constants": [_constant(c, errors) for c in m._constants],
-        "parameters": [_entity(p, True, errors) for p in m._parameters],
-        "variables": [_entity(v, False, errors) for v in m._variables],
+        "parameters": [
+            _entity(p, True, errors, binary_arrays=binary_arrays) for p in m._parameters
+        ],
+        "variables": [_entity(v, False, errors, binary_arrays=binary_arrays) for v in m._variables],
         "intermediates": [
             {
                 "name": i.__dict__["NAME"],
@@ -307,7 +346,7 @@ def extract(m: Any, errors: list[dict] | None = None) -> dict:
         ],
         "connections": [str(c) for c in m._connections],
         "objects": [str(o) for o in m._objects],
-        "time": None if time is None else [_number(t) for t in list(time)],
+        "time": time_out,
         "compounds": [str(c) for c in m._compounds],
         "global_options": global_options,
         "solver_options": [str(s) for s in (solver_options or [])],
