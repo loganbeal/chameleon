@@ -179,6 +179,59 @@ fn recovery(hess: &crate::pattern::CsrPattern, sym: &[Vec<u32>], color: &[u32]) 
     Some((cols, nnz))
 }
 
+/// Greedy CPR column coloring (Curtis, Powell & Reid 1974; Gebremedhin, Manne & Pothen 2005, §3.1)
+/// of a general rectangular Jacobian sparsity pattern `jac`.
+///
+/// Two columns conflict iff they both appear in at least one row of `jac`. Columns are colored in
+/// largest-row-degree-first order; every structurally nonzero entry `J[r][j]` is then read directly
+/// from row `r` of the forward tangent sweep seeded on `color(j)`.
+pub(crate) fn jacobian_column_seeds(jac: &crate::pattern::CsrPattern) -> Seeds {
+    let ncols = jac.ncols;
+    let mut col_rows: Vec<Vec<u32>> = vec![Vec::new(); ncols];
+    for r in 0..jac.nrows {
+        for &j in jac.row(r) {
+            col_rows[j as usize].push(r as u32);
+        }
+    }
+    let mut order: Vec<usize> = (0..ncols).filter(|&j| !col_rows[j].is_empty()).collect();
+    if order.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    order.sort_by(|&a, &b| col_rows[b].len().cmp(&col_rows[a].len()).then(a.cmp(&b)));
+
+    let mut color = vec![u32::MAX; ncols];
+    let mut forbidden = Vec::new();
+    for (step, &j) in order.iter().enumerate() {
+        for &r in &col_rows[j] {
+            for &k in jac.row(r as usize) {
+                let c = color[k as usize];
+                if c != u32::MAX {
+                    forbid(&mut forbidden, c, step);
+                }
+            }
+        }
+        color[j] = smallest_allowed(&forbidden, step);
+    }
+
+    let ncolors = colors(&color) as usize;
+    let mut cols: Vec<Vec<u32>> = vec![Vec::new(); ncolors];
+    for (j, &c) in color.iter().enumerate() {
+        if c != u32::MAX {
+            cols[c as usize].push(j as u32);
+        }
+    }
+    let mut nnz: Vec<Vec<(u32, u32)>> = vec![Vec::new(); ncolors];
+    for r in 0..jac.nrows {
+        for k in jac.row_ptr[r]..jac.row_ptr[r + 1] {
+            let j = jac.col_idx[k];
+            let c = color[j as usize];
+            debug_assert!(c != u32::MAX, "nonzero Jacobian column must be colored");
+            nnz[c as usize].push((k as u32, r as u32));
+        }
+    }
+    (cols, nnz)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

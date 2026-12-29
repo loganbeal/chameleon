@@ -166,6 +166,8 @@ are used.
 | `evaluate_gradient(x=None, p=None)` | Objective gradient with respect to the variables |
 | `jacobian_structure()` | `(rows, cols)` of the constraint Jacobian's nonzeros |
 | `evaluate_jacobian(x=None, p=None)` | Jacobian values, in the order of `jacobian_structure()` |
+| `intermediate_jacobian_structure()` | `(rows, cols)` of the intermediate Jacobian `dw/dx` nonzeros |
+| `evaluate_intermediate_jacobian(x=None, p=None)` | Exact total sensitivities `dw/dx` of all named intermediates in `intermediate_jacobian_structure()` order |
 | `jvp(d, x=None, p=None)` | Jacobian-vector product `J·d` |
 | `vjp(w, x=None, p=None)` | Vector-Jacobian product `wᵀ·J` |
 | `hessian_structure()` | `(rows, cols)` of the lower triangle of the Lagrangian Hessian |
@@ -181,7 +183,7 @@ are used.
 | `initial_point`, `parameter_values` | The model's current values |
 | `integer_variables` | Indices of integer variables |
 | `constraint_labels` | GEKKO label of each constraint, such as `"equation 1"` |
-| `num_constraints`, `jacobian_nnz`, `hessian_nnz`, `hessian_colors`, `tape_len` | Sizes |
+| `num_constraints`, `jacobian_nnz`, `jacobian_colors`, `jacobian_uses_forward_coloring`, `hessian_nnz`, `hessian_colors`, `tape_len` | Sizes and AD coloring metadata |
 | `reduction_stats` | Dict with tape reduction counts (`enabled`, `ops_before`, `ops_after`, `ops_removed`, `algebraic_rewrites`, `constant_folds`, `strength_reductions`, `function_rewrites`, `cse_hits`, `dead_slots_removed`) |
 | `aliases` | Variables merged by `m.Connection(a, b)`, as `(alias, target)` pairs |
 | `time` | The time grid of a dynamic model, else `None` |
@@ -217,6 +219,7 @@ Every solve stores one in `m._rust_result` (and [`solve`](#solve) returns it).
 | `iterations`, `solve_time` | Iteration count and solver time in seconds |
 | `primal_infeasibility`, `dual_infeasibility`, `complementarity`, `scaled_error` | Final optimality measures |
 | `domain_guards` | Number of automatic numerical domain guards applied before solving (`0` if none or `domain_guard off`) |
+| `eliminated_intermediates` | Number of explicit algebraic `(variable, equality)` pairs eliminated into explicit intermediates before solving (`m.options.REDUCE` / `intermediate_elimination`) |
 | `released_equations` | List of dicts describing constraints/equations relaxed by tiered give-up or `equation_give_up` (`constraint_index`, `label`, `tier`, `release_step`, `violation`); empty when all constraints were satisfied hard |
 | `reduction_stats` | Dict of mathematical tape reduction statistics from compilation (`enabled`, `ops_before`, `ops_after`, `ops_removed`, …) |
 | `x`, `variable_names` | Solution of the solved problem and its variable names |

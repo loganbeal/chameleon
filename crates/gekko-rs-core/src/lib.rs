@@ -21,6 +21,7 @@ pub mod dae;
 pub mod diag;
 pub mod dmc;
 pub mod domain_guard;
+pub mod eliminate;
 pub mod expr;
 pub mod grid_fit;
 pub mod ids;
@@ -36,6 +37,9 @@ pub use dmc::{fopdt_step_response, DmcCv, DmcModel, DmcMv, DmcSpec, DmcState};
 pub use domain_guard::{
     needs_domain_guard, protect_domains, DomainGuardKind, DomainGuardOptions, DomainGuardRecord,
     ProtectedModel, SqrtReformulation,
+};
+pub use eliminate::{
+    eliminate_explicit_intermediates, EliminatedModel, EliminatedVar, EliminationOptions,
 };
 pub use expr::{BinaryOp, ExprArena, Func, Node, UnaryOp};
 pub use ids::*;

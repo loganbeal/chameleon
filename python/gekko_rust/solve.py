@@ -77,6 +77,7 @@ class RustSolveResult:
         self.complementarity: float = report["complementarity"]
         self.scaled_error: float = report["scaled_error"]
         self.domain_guards: int = int(report.get("domain_guards", 0))
+        self.eliminated_intermediates: int = int(report.get("eliminated_intermediates", 0))
         self.released_equations: list = list(report.get("released_equations", []))
         self.reduction_stats: dict = dict(report.get("reduction_stats", {}))
         self.x: list = list(report["x"])

@@ -1287,6 +1287,19 @@ impl PyCompiledModel {
         self.diff.jacobian_pattern().coordinates()
     }
 
+    /// True when the constraint Jacobian uses CPR column-colored forward mode (chosen
+    /// automatically when shared intermediates make forward coloring cheaper than row-reverse).
+    #[getter]
+    fn jacobian_uses_forward_coloring(&self) -> bool {
+        self.diff.jacobian_uses_forward_coloring()
+    }
+
+    /// Number of CPR column colors for the constraint Jacobian.
+    #[getter]
+    fn jacobian_colors(&self) -> usize {
+        self.diff.jacobian_colors()
+    }
+
     /// Constraint Jacobian values in the order of `jacobian_structure()`.
     #[pyo3(signature = (x=None, p=None))]
     fn evaluate_jacobian(
@@ -1302,6 +1315,32 @@ impl PyCompiledModel {
             let mut jac = vec![0.0; self.diff.jacobian_pattern().nnz()];
             self.diff
                 .jacobian_values(&x, &p, &mut ws, &mut c, &mut jac)
+                .map_err(|e| model_error_to_py(py, &e))?;
+            Ok(jac)
+        })
+    }
+
+    /// Sparsity of the intermediate Jacobian `dw/dx` as `(rows, cols)` in stable nonzero order.
+    fn intermediate_jacobian_structure(&self) -> (Vec<u32>, Vec<u32>) {
+        self.diff.intermediate_jacobian_pattern().coordinates()
+    }
+
+    /// Exact total sensitivities `dw/dx` of all named intermediates in the order of
+    /// `intermediate_jacobian_structure()`.
+    #[pyo3(signature = (x=None, p=None))]
+    fn evaluate_intermediate_jacobian(
+        &self,
+        py: Python<'_>,
+        x: Option<Vec<f64>>,
+        p: Option<Vec<f64>>,
+    ) -> PyResult<Vec<f64>> {
+        guarded(|| {
+            let (x, p) = self.point(x, p);
+            let mut ws = self.diff.workspace();
+            let mut w = vec![0.0; self.diff.compiled().model().intermediates.len()];
+            let mut jac = vec![0.0; self.diff.intermediate_jacobian_pattern().nnz()];
+            self.diff
+                .intermediate_jacobian_values(&x, &p, &mut ws, &mut w, &mut jac)
                 .map_err(|e| model_error_to_py(py, &e))?;
             Ok(jac)
         })
@@ -1665,6 +1704,7 @@ impl PyCompiledModel {
                 domain_guard: self.dmc.domain_guard,
                 domain_guard_options: self.dmc.domain_guard_options,
                 reduction_options: self.dmc.model_reduce,
+                elimination_options: self.dmc.elimination_options,
                 warm_start_mu: self.dmc.warm_start_mu,
                 tier_options: self.dmc.tier_options.clone(),
                 step_method,
@@ -1755,6 +1795,7 @@ impl PyCompiledModel {
             d.set_item("scaled_error", r.scaled_error)?;
             d.set_item("solve_time", r.solve_time)?;
             d.set_item("domain_guards", r.domain_guards)?;
+            d.set_item("eliminated_intermediates", r.eliminated_intermediates)?;
             d.set_item("reduction_stats", self.reduction_stats(py)?)?;
             let released = PyList::empty(py);
             for eq in &r.released_equations {

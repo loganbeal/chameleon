@@ -791,3 +791,175 @@ fn infinite_table_slope_names_the_table_in_the_error() {
     assert_eq!(err.kind(), ErrorKind::DomainEvaluationError);
     assert!(err.to_string().contains("table0"), "{err}");
 }
+
+#[test]
+fn chained_intermediate_sensitivities_match_finite_differences() {
+    // w0 = exp(x0 * x1), w1 = sin(w0) + x1^2, w2 = log(w1 + 5.0) * w0
+    let mut b = ModelBuilder::new();
+    let x0 = b.variable("x0", 0.7, None, None);
+    let x1 = b.variable("x1", 1.1, None, None);
+    let (e0, e1) = (b.var(x0), b.var(x1));
+
+    let prod = b.mul(e0, e1);
+    let w0_expr = b.call(Func::Exp, prod);
+    let w0 = b.intermediate("w0", w0_expr);
+
+    let sw0 = b.call(Func::Sin, b.inter(w0));
+    let x1_sq = b.mul(e1, e1);
+    let w1_expr = b.add(sw0, x1_sq);
+    let w1 = b.intermediate("w1", w1_expr);
+
+    let five = b.num(5.0);
+    let w1_p5 = b.add(b.inter(w1), five);
+    let lw1 = b.call(Func::Log, w1_p5);
+    let w2_expr = b.mul(lw1, b.inter(w0));
+    let w2 = b.intermediate("w2", w2_expr);
+
+    // Unused pure-constant intermediate to ensure empty rows work cleanly.
+    let c42 = b.num(42.0);
+    let _w3 = b.intermediate("w3", c42);
+
+    b.objective(b.inter(w2), Sense::Minimize, origin("obj", None));
+    let d = DiffModel::new(CompiledModel::new(b.finish()).unwrap());
+    let mut ws = d.workspace();
+
+    let x = [0.7, 1.1];
+    let mut w = [0.0; 4];
+    let mut ijac = vec![0.0; d.intermediate_jacobian_pattern().nnz()];
+    d.intermediate_jacobian_values(&x, &[], &mut ws, &mut w, &mut ijac)
+        .unwrap();
+
+    // Check values against evaluate_intermediates on the same cached sweep.
+    let mut w_cached = [0.0; 4];
+    d.evaluate_intermediates(&x, &[], &mut ws, &mut w_cached)
+        .unwrap();
+    assert_eq!(w, w_cached);
+    assert_eq!(ws.sweeps(), 1);
+    assert_eq!(w[3], 42.0);
+
+    // Compare dw/dx against 4th-order central finite differences.
+    let pat = d.intermediate_jacobian_pattern();
+    assert_eq!(pat.nrows, 4);
+    assert_eq!(pat.row(3).len(), 0);
+    for col in 0..2 {
+        let h = 1e-4;
+        let eval_at = |delta: f64| {
+            let mut xp = x;
+            xp[col] += delta;
+            d.compiled().evaluate_intermediates(&xp, &[]).unwrap()
+        };
+        let fm2 = eval_at(-2.0 * h);
+        let fm1 = eval_at(-h);
+        let fp1 = eval_at(h);
+        let fp2 = eval_at(2.0 * h);
+        for row in 0..4 {
+            let fd = (fm2[row] - 8.0 * fm1[row] + 8.0 * fp1[row] - fp2[row]) / (12.0 * h);
+            let ad = pat.find(row, col as u32).map(|k| ijac[k]).unwrap_or(0.0);
+            assert!(
+                (ad - fd).abs() <= 1e-8 * fd.abs().max(1.0),
+                "dw[{row}]/dx[{col}]: ad={ad}, fd={fd}"
+            );
+        }
+    }
+
+    // Verify intermediate_jvp matches (dw/dx) * dir.
+    let dir = [0.35, -0.82];
+    let mut jvp = [0.0; 4];
+    d.intermediate_jvp(&x, &[], &dir, &mut ws, &mut jvp)
+        .unwrap();
+    for row in 0..4 {
+        let mut expected = 0.0;
+        for k in pat.row_ptr[row]..pat.row_ptr[row + 1] {
+            expected += ijac[k] * dir[pat.col_idx[k] as usize];
+        }
+        assert!((jvp[row] - expected).abs() <= 1e-13 * expected.abs().max(1.0));
+    }
+}
+
+#[test]
+fn shared_intermediates_trigger_cpr_forward_jacobian_and_match_fd() {
+    // 4 variables feeding a deep shared nonlinear intermediate chain used by 20 constraints.
+    // Row-reverse would traverse the intermediate chain 20 times; CPR forward coloring traverses
+    // the live tape only 4 times (1 per color)!
+    let mut b = ModelBuilder::new();
+    let xs: Vec<_> = (0..4)
+        .map(|i| b.variable(format!("x{i}"), 0.5 + 0.2 * i as f64, None, None))
+        .collect();
+    let xe: Vec<_> = xs.iter().map(|&v| b.var(v)).collect();
+
+    // Build a 12-stage shared nonlinear intermediate chain.
+    let mut acc = b.add(xe[0], xe[1]);
+    let mut prev = b.intermediate("w0", acc);
+    for stage in 1..12 {
+        let v = xe[stage % 4];
+        let prev_e = b.inter(prev);
+        let s = b.call(Func::Sin, prev_e);
+        let c01 = b.num(0.1);
+        let scaled = b.mul(c01, v);
+        let e = b.call(Func::Exp, scaled);
+        let prod = b.mul(e, prev_e);
+        let next = b.add(s, prod);
+        acc = next;
+        prev = b.intermediate(format!("w{stage}"), acc);
+    }
+    let shared = b.inter(prev);
+
+    // 20 constraints all referencing the deep shared intermediate.
+    for r in 0..20 {
+        let coeff = b.num(1.0 + 0.1 * r as f64);
+        let term = b.mul(coeff, shared);
+        let lin_c = b.num(0.25 * (r as f64 + 1.0));
+        let lin = b.mul(lin_c, xe[r % 4]);
+        let lhs = b.add(term, lin);
+        let rhs = b.num(r as f64);
+        b.equal(lhs, rhs, origin(format!("eq{r}"), None));
+    }
+
+    let d = DiffModel::new(CompiledModel::new(b.finish()).unwrap());
+    assert!(
+        d.jacobian_uses_forward_coloring(),
+        "shared intermediates across 20 rows over 4 vars should select CPR forward Jacobian"
+    );
+    assert_eq!(d.jacobian_colors(), 4);
+
+    let x = [0.6, 0.8, 1.0, 1.2];
+    let mut ws = d.workspace();
+    let mut c = vec![0.0; 20];
+    let mut jac = vec![0.0; d.jacobian_pattern().nnz()];
+    d.jacobian_values(&x, &[], &mut ws, &mut c, &mut jac)
+        .unwrap();
+
+    // Validate every CSR entry against 4th-order finite differences and JVP.
+    let pat = d.jacobian_pattern();
+    for col in 0..4 {
+        let h = 1e-4;
+        let eval_at = |delta: f64| {
+            let mut xp = x;
+            xp[col] += delta;
+            d.compiled().evaluate_constraints(&xp, &[]).unwrap()
+        };
+        let fm2 = eval_at(-2.0 * h);
+        let fm1 = eval_at(-h);
+        let fp1 = eval_at(h);
+        let fp2 = eval_at(2.0 * h);
+        for row in 0..20 {
+            let fd = (fm2[row] - 8.0 * fm1[row] + 8.0 * fp1[row] - fp2[row]) / (12.0 * h);
+            let ad = pat.find(row, col as u32).map(|k| jac[k]).unwrap_or(0.0);
+            assert!(
+                (ad - fd).abs() <= 1e-8 * fd.abs().max(1.0),
+                "J[{row},{col}]: ad={ad}, fd={fd}"
+            );
+        }
+    }
+
+    let dir = [0.3, -0.5, 0.7, -0.2];
+    let mut jvp = vec![0.0; 20];
+    d.jvp(&x, &[], &dir, &mut ws, &mut jvp).unwrap();
+    for row in 0..20 {
+        let mut expected = 0.0;
+        for k in pat.row_ptr[row]..pat.row_ptr[row + 1] {
+            expected += jac[k] * dir[pat.col_idx[k] as usize];
+        }
+        assert!((jvp[row] - expected).abs() <= 1e-12 * expected.abs().max(1.0));
+    }
+}

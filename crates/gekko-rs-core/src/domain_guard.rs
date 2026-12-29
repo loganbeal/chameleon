@@ -332,11 +332,216 @@ fn best_effort_eval(model: &Model, x: &[f64], p: &[f64]) -> Vec<Option<f64>> {
     vals
 }
 
+/// Conservative interval `[lo, hi]` for each expression node derived solely from variable bounds
+/// and fixed parameter values. Returns `(-inf, +inf)` whenever an endpoint cannot be proven
+/// finite. Because the interior-point solver keeps every primal variable strictly inside its
+/// bounds on every iteration, any operand whose conservative interval lies strictly inside a
+/// function's smooth domain needs no redundant implicit auxiliary variable.
+fn interval_bounds(model: &Model, p: Option<&[f64]>) -> Vec<(f64, f64)> {
+    const ALL: (f64, f64) = (f64::NEG_INFINITY, f64::INFINITY);
+    let nodes = model.exprs.nodes();
+    let mut iv = vec![ALL; nodes.len()];
+    let add_iv = |(a, b): (f64, f64), (c, d): (f64, f64)| -> (f64, f64) {
+        let lo = a + c;
+        let hi = b + d;
+        if lo.is_nan() || hi.is_nan() {
+            ALL
+        } else {
+            (lo, hi)
+        }
+    };
+    let sub_iv = |(a, b): (f64, f64), (c, d): (f64, f64)| -> (f64, f64) {
+        let lo = a - d;
+        let hi = b - c;
+        if lo.is_nan() || hi.is_nan() {
+            ALL
+        } else {
+            (lo, hi)
+        }
+    };
+    let sq_iv = |(a, b): (f64, f64)| -> (f64, f64) {
+        if a.is_finite() && b.is_finite() {
+            let (a2, b2) = (a * a, b * b);
+            if a <= 0.0 && b >= 0.0 {
+                (0.0, a2.max(b2))
+            } else {
+                (a2.min(b2), a2.max(b2))
+            }
+        } else {
+            (0.0, f64::INFINITY)
+        }
+    };
+    let mul_iv = |(a, b): (f64, f64), (c, d): (f64, f64)| -> (f64, f64) {
+        if a.is_finite() && b.is_finite() && c.is_finite() && d.is_finite() {
+            let prods = [a * c, a * d, b * c, b * d];
+            let lo = prods.iter().copied().fold(f64::INFINITY, f64::min);
+            let hi = prods.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            if lo.is_finite() && hi.is_finite() {
+                return (lo, hi);
+            }
+        }
+        ALL
+    };
+    let div_iv = |(a, b): (f64, f64), (c, d): (f64, f64)| -> (f64, f64) {
+        if a.is_finite() && b.is_finite() && c.is_finite() && d.is_finite() && (c > 0.0 || d < 0.0)
+        {
+            let quots = [a / c, a / d, b / c, b / d];
+            let lo = quots.iter().copied().fold(f64::INFINITY, f64::min);
+            let hi = quots.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            if lo.is_finite() && hi.is_finite() {
+                return (lo, hi);
+            }
+        }
+        ALL
+    };
+
+    for (i, node) in nodes.iter().enumerate() {
+        iv[i] = match *node {
+            Node::Const(c) => {
+                if c.is_finite() {
+                    (c, c)
+                } else {
+                    ALL
+                }
+            }
+            Node::Var(v) => {
+                let var = &model.variables[v];
+                if var.lower <= var.upper {
+                    (var.lower, var.upper)
+                } else {
+                    ALL
+                }
+            }
+            Node::Param(pid) => {
+                let param = &model.parameters[pid];
+                if matches!(param.role, ParameterRole::Fixed) {
+                    let v = p
+                        .and_then(|vals| vals.get(pid.index()).copied())
+                        .or_else(|| param.values.scalar());
+                    match v {
+                        Some(c) if c.is_finite() => (c, c),
+                        _ => ALL,
+                    }
+                } else if param.lower <= param.upper {
+                    (param.lower, param.upper)
+                } else {
+                    ALL
+                }
+            }
+            Node::Unary(UnaryOp::Neg, a) => {
+                let (lo, hi) = iv[a.index()];
+                (-hi, -lo)
+            }
+            Node::Binary(BinaryOp::Add, a, b) => add_iv(iv[a.index()], iv[b.index()]),
+            Node::Binary(BinaryOp::Sub, a, b) => sub_iv(iv[a.index()], iv[b.index()]),
+            Node::Binary(BinaryOp::Mul, a, b) => {
+                if a == b {
+                    sq_iv(iv[a.index()])
+                } else {
+                    mul_iv(iv[a.index()], iv[b.index()])
+                }
+            }
+            Node::Binary(BinaryOp::Div, a, b) => div_iv(iv[a.index()], iv[b.index()]),
+            Node::Binary(BinaryOp::Pow, a, b) => {
+                let (la, ha) = iv[a.index()];
+                if let Node::Const(e) = model.exprs.node(b) {
+                    if e.is_finite() && e.fract() == 0.0 && e > 0.0 && e <= 16.0 {
+                        let k = e as i32;
+                        if k % 2 == 0 {
+                            if la.is_finite() && ha.is_finite() {
+                                let (p1, p2) = (la.powi(k), ha.powi(k));
+                                if la <= 0.0 && ha >= 0.0 {
+                                    (0.0, p1.max(p2))
+                                } else {
+                                    (p1.min(p2), p1.max(p2))
+                                }
+                            } else {
+                                (0.0, f64::INFINITY)
+                            }
+                        } else if la.is_finite() && ha.is_finite() {
+                            let (p1, p2) = (la.powi(k), ha.powi(k));
+                            if p1.is_finite() && p2.is_finite() {
+                                (p1, p2)
+                            } else {
+                                ALL
+                            }
+                        } else {
+                            ALL
+                        }
+                    } else {
+                        ALL
+                    }
+                } else {
+                    ALL
+                }
+            }
+            Node::Call(f, a) => {
+                let (la, ha) = iv[a.index()];
+                match f {
+                    Func::Abs => {
+                        if la.is_finite() && ha.is_finite() {
+                            let lo = if la <= 0.0 && ha >= 0.0 {
+                                0.0
+                            } else {
+                                la.abs().min(ha.abs())
+                            };
+                            (lo, la.abs().max(ha.abs()))
+                        } else {
+                            (0.0, f64::INFINITY)
+                        }
+                    }
+                    Func::Exp => {
+                        if la.is_finite() && ha.is_finite() && ha <= 300.0 {
+                            (la.exp(), ha.exp())
+                        } else {
+                            (0.0, f64::INFINITY)
+                        }
+                    }
+                    Func::Log if la.is_finite() && la > 0.0 && ha.is_finite() => (la.ln(), ha.ln()),
+                    Func::Log10 if la.is_finite() && la > 0.0 && ha.is_finite() => {
+                        (la.log10(), ha.log10())
+                    }
+                    Func::Sqrt if la.is_finite() && la >= 0.0 && ha.is_finite() => {
+                        (la.sqrt(), ha.sqrt())
+                    }
+                    Func::Sin | Func::Cos | Func::Tanh => (-1.0, 1.0),
+                    Func::Sigmoid => (0.0, 1.0),
+                    Func::Cosh => (1.0, f64::INFINITY),
+                    _ => ALL,
+                }
+            }
+            Node::Deriv(_) | Node::Table1(..) | Node::Table2(..) => ALL,
+        };
+    }
+    iv
+}
+
+/// True iff conservative interval bounds `[lo, hi]` strictly guarantee that `operand` always
+/// stays inside the smooth safe domain of `req` for every feasible iterate, so an implicit
+/// auxiliary guard variable would be strictly redundant.
+fn is_provably_safe(req: &Requirement, (lo, hi): (f64, f64)) -> bool {
+    if req.smooth_sqrt {
+        return false;
+    }
+    let lo_ok = if req.lower.is_finite() {
+        lo.is_finite() && lo > req.lower
+    } else {
+        true
+    };
+    let hi_ok = if req.upper.is_finite() {
+        hi.is_finite() && hi < req.upper
+    } else {
+        true
+    };
+    lo_ok && hi_ok
+}
+
 /// Fast O(nodes) check: true iff [`protect_domains`] would tighten at least one variable bound or
 /// introduce at least one auxiliary guard variable on `model`.
 pub fn needs_domain_guard(model: &Model, p: Option<&[f64]>, opts: &DomainGuardOptions) -> bool {
     let reach = solver_reachable(model);
     let free_dep = free_variable_dependencies(model);
+    let iv = interval_bounds(model, p);
     for (i, &node) in model.exprs.nodes().iter().enumerate() {
         if !reach[i] {
             continue;
@@ -349,6 +554,9 @@ pub fn needs_domain_guard(model: &Model, p: Option<&[f64]>, opts: &DomainGuardOp
         }
         if req.smooth_sqrt {
             return true;
+        }
+        if is_provably_safe(&req, iv[req.operand.index()]) {
+            continue;
         }
         match model.exprs.node(req.operand) {
             Node::Var(v) => {
@@ -408,6 +616,7 @@ pub fn protect_domains(
 
     let reach = solver_reachable(model);
     let free_dep = free_variable_dependencies(model);
+    let iv = interval_bounds(model, Some(&param_vals));
     let node_vals = best_effort_eval(model, &init_x, &param_vals);
 
     // 1. Collect merged domain requirements per operand expression (and mark smooth-sqrt nodes).
@@ -427,6 +636,9 @@ pub fn protect_domains(
         }
         if req.smooth_sqrt {
             smooth_sqrt_nodes.insert(ExprId(i as u32), true);
+            continue;
+        }
+        if is_provably_safe(&req, iv[req.operand.index()]) {
             continue;
         }
         match model.exprs.node(req.operand) {
@@ -857,5 +1069,38 @@ mod tests {
         assert_eq!(pm.model.variables[x].lower, -1.0);
         assert_eq!(pm.model.variables[x].upper, 1.0);
         assert!(pm.initial_x[0] > -1.0 && pm.initial_x[0] < 1.0);
+    }
+
+    #[test]
+    fn bounded_arrhenius_intermediate_needs_no_implicit_domain_guard() {
+        // Arrhenius rate k = 1e6 * exp(-5000 / T) with T in [250, 600] -> exponent in [-20, -8.33]
+        // strictly inside (-300, 300), and log(T^2 + 1) strictly positive: zero implicit aux vars!
+        let mut b = ModelBuilder::new();
+        let t = b.variable("T", 350.0, Some(250.0), Some(600.0));
+        let te = b.var(t);
+        let neg_ea = b.num(-5000.0);
+        let arg = b.div(neg_ea, te);
+        let e_arg = b.call(Func::Exp, arg);
+        let k0 = b.num(1e6);
+        let k_expr = b.mul(k0, e_arg);
+        let k_id = b.intermediate("k", k_expr);
+
+        let t2 = b.mul(te, te);
+        let one = b.num(1.0);
+        let pos = b.add(t2, one);
+        let lg = b.call(Func::Log, pos);
+        let obj = b.add(b.inter(k_id), lg);
+        b.objective(obj, Sense::Minimize, origin("obj", None));
+        let m = b.finish();
+
+        assert!(!needs_domain_guard(
+            &m,
+            None,
+            &DomainGuardOptions::default()
+        ));
+        let pm = protect_domains(&m, None, None, &DomainGuardOptions::default());
+        assert!(!pm.was_modified());
+        assert_eq!(pm.model.variables.len(), 1);
+        assert_eq!(pm.model.constraints.len(), 0);
     }
 }

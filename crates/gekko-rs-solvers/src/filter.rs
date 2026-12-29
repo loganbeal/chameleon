@@ -3151,11 +3151,17 @@ fn solve_once(
             format!("feasibility restoration failed at iteration {iter} (primal infeasibility {inf_pr:.3e})")
         }
     };
+    let intermediates = d
+        .compiled()
+        .evaluate_intermediates_lenient(&x, p)
+        .map(|(v, _)| v)
+        .unwrap_or_default();
     Ok(SolveReport {
         status,
         x,
         objective: f,
         constraints: c,
+        intermediates,
         lambda: o.lambda.iter().map(|v| v / nlp.obj_scale).collect(),
         z_lower: z_lower.iter().map(|v| v / nlp.obj_scale).collect(),
         z_upper: z_upper.iter().map(|v| v / nlp.obj_scale).collect(),
@@ -3170,6 +3176,7 @@ fn solve_once(
         halley_stats: ctx.halley_stats,
         message,
         domain_guards: 0,
+        eliminated_intermediates: 0,
         released_equations: Vec::new(),
     })
 }

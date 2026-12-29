@@ -15,6 +15,7 @@ use std::time::Instant;
 use gekko_rs_autodiff::{AdWorkspace, DiffModel};
 use gekko_rs_core::diag::{Diagnostic, ErrorKind, ModelError};
 use gekko_rs_core::domain_guard::{needs_domain_guard, protect_domains, DomainGuardOptions};
+use gekko_rs_core::eliminate::{eliminate_explicit_intermediates, EliminationOptions};
 use gekko_rs_core::{CompiledModel, ReductionOptions};
 use gekko_rs_linalg::{DenseMatrix, Ldlt, LinalgError};
 
@@ -49,6 +50,10 @@ pub struct SolveOptions {
     /// Provably equivalent mathematical tape reduction options used when compiling transformed
     /// subproblems (domain guards, tiered stages, branch-and-bound nodes). Default: enabled.
     pub reduction_options: ReductionOptions,
+    /// Optional automatic elimination of explicit algebraic equations `s_k v_k + R(x) = c` into
+    /// explicit intermediates solved forward outside the Newton step (`m.options.REDUCE` /
+    /// `intermediate_elimination`; default disabled, `passes = 0`).
+    pub elimination_options: EliminationOptions,
     /// Optional warm-start initial barrier parameter `μ₀` (and small bound push `1e-9`) for
     /// receding-horizon MPC cycling and multi-stage solves. `None` uses the standard cold-start
     /// `μ₀ = 0.1`.
@@ -118,6 +123,7 @@ impl Default for SolveOptions {
             domain_guard: true,
             domain_guard_options: DomainGuardOptions::default(),
             reduction_options: ReductionOptions::default(),
+            elimination_options: EliminationOptions::default(),
             warm_start_mu: None,
             tier_options: crate::tiered::TierOptions::default(),
             step_method: StepMethod::default(),
@@ -207,6 +213,9 @@ pub struct SolveReport {
     pub objective: f64,
     /// Constraint values `c(x)`.
     pub constraints: Vec<f64>,
+    /// Named intermediate values `w(x, p)` in declaration order (NaN if an intermediate cannot
+    /// be evaluated at the final iterate).
+    pub intermediates: Vec<f64>,
     /// Constraint multipliers (Lagrangian `f + λᵀ c`; sign per row convention of the spec).
     pub lambda: Vec<f64>,
     /// Lower-bound multipliers for the variables (0 where unbounded or fixed).
@@ -236,6 +245,9 @@ pub struct SolveReport {
     /// Number of automatic numerical domain guards (bound tightenings or auxiliary guard
     /// variables) applied before solving.
     pub domain_guards: usize,
+    /// Number of explicit algebraic `(variable, equality)` pairs automatically eliminated into
+    /// explicit intermediates before solving (`SolveOptions::elimination_options` / `REDUCE`).
+    pub eliminated_intermediates: usize,
     /// Equations released from hard constraints to violation minimization during iterative
     /// give-up recovery (empty when all equations remained strictly hard).
     pub released_equations: Vec<crate::tiered::ReleasedEquation>,
@@ -469,6 +481,105 @@ fn solve_with_optional_guard(
         return crate::tiered::solve_tiered_from(model, x0, p, opts, &opts.tier_options)
             .map(|res| res.report);
     }
+    if opts.elimination_options.is_enabled() && dims_ok {
+        let em = eliminate_explicit_intermediates(model, x0, &opts.elimination_options);
+        if em.was_modified() {
+            let n_elim = em.num_eliminated();
+            let compiled = CompiledModel::new_with_options(em.model, opts.reduction_options)?;
+            let red_diff = DiffModel::new(compiled);
+            let inner_opts = SolveOptions {
+                elimination_options: EliminationOptions::disabled(),
+                ..opts.clone()
+            };
+            let mut red =
+                solve_with_optional_guard(&red_diff, Some(&em.initial_x), p, &inner_opts)?;
+
+            // 1. Reconstruct full primal vector x_full from kept variables and explicit
+            //    intermediates evaluated at the reduced solution.
+            let mut x_full = vec![0.0; em.original_vars];
+            let mut z_lower_full = vec![0.0; em.original_vars];
+            let mut z_upper_full = vec![0.0; em.original_vars];
+            for (k, &orig_v) in em.kept_vars.iter().enumerate() {
+                x_full[orig_v.index()] = red.x[k];
+                z_lower_full[orig_v.index()] = red.z_lower[k];
+                z_upper_full[orig_v.index()] = red.z_upper[k];
+            }
+            for ev in &em.eliminated {
+                let val = red
+                    .intermediates
+                    .get(ev.intermediate.index())
+                    .copied()
+                    .unwrap_or(f64::NAN);
+                x_full[ev.orig_var.index()] = val;
+            }
+
+            // 2. Reconstruct original intermediates prefix and full constraint residuals.
+            let orig_inter = red
+                .intermediates
+                .get(..em.original_intermediates)
+                .map(|s| s.to_vec())
+                .unwrap_or_else(|| {
+                    d.compiled()
+                        .evaluate_intermediates_lenient(&x_full, p)
+                        .map(|(v, _)| v)
+                        .unwrap_or_default()
+                });
+            let mut c_full = vec![f64::NAN; em.original_constraints];
+            if let Ok(cv) = d.compiled().evaluate_constraints(&x_full, p) {
+                c_full = cv;
+            }
+
+            // 3. Exact dual multiplier recovery via backward substitution in reverse topological
+            //    order: λ_{r_k} = −g_rem[v_k] / s_k on the original model.
+            let mut lambda_full = vec![0.0; em.original_constraints];
+            for (k, &orig_c) in em.kept_constraints.iter().enumerate() {
+                lambda_full[orig_c.index()] = red.lambda[k];
+            }
+            if x_full.iter().all(|v| v.is_finite()) {
+                let mut ws = d.workspace();
+                let mut g_rem = vec![0.0; em.original_vars];
+                let mut c_eval = vec![0.0; em.original_constraints];
+                let mut jac_vals = vec![0.0; d.jacobian_pattern().nnz()];
+                if d.objective_gradient(&x_full, p, &mut ws, &mut g_rem)
+                    .is_ok()
+                    && d.jacobian_values(&x_full, p, &mut ws, &mut c_eval, &mut jac_vals)
+                        .is_ok()
+                {
+                    c_full = c_eval;
+                    let pat = d.jacobian_pattern();
+                    for &orig_c in &em.kept_constraints {
+                        let r = orig_c.index();
+                        let lam = lambda_full[r];
+                        if lam != 0.0 {
+                            for k in pat.row_ptr[r]..pat.row_ptr[r + 1] {
+                                g_rem[pat.col_idx[k] as usize] += lam * jac_vals[k];
+                            }
+                        }
+                    }
+                    for ev in em.eliminated.iter().rev() {
+                        let vi = ev.orig_var.index();
+                        let ri = ev.orig_constraint.index();
+                        let lam = -g_rem[vi] / ev.coeff;
+                        lambda_full[ri] = lam;
+                        if lam != 0.0 {
+                            for k in pat.row_ptr[ri]..pat.row_ptr[ri + 1] {
+                                g_rem[pat.col_idx[k] as usize] += lam * jac_vals[k];
+                            }
+                        }
+                    }
+                }
+            }
+
+            red.x = x_full;
+            red.z_lower = z_lower_full;
+            red.z_upper = z_upper_full;
+            red.constraints = c_full;
+            red.lambda = lambda_full;
+            red.intermediates = orig_inter;
+            red.eliminated_intermediates = n_elim;
+            return Ok(red);
+        }
+    }
     let report = if opts.domain_guard
         && dims_ok
         && needs_domain_guard(model, Some(p), &opts.domain_guard_options)
@@ -488,6 +599,7 @@ fn solve_with_optional_guard(
             let diff = DiffModel::new(compiled);
             let inner_opts = SolveOptions {
                 domain_guard: false,
+                elimination_options: EliminationOptions::disabled(),
                 tier_options: crate::tiered::TierOptions {
                     auto_release: crate::tiered::EquationGiveUpPolicy::Off,
                     ..opts.tier_options.clone()
@@ -1119,11 +1231,17 @@ fn finish(
             unreachable!("the interim method has no restoration phase")
         }
     };
+    let intermediates =
+        pb.d.compiled()
+            .evaluate_intermediates_lenient(&x, &pb.p)
+            .map(|(v, _)| v)
+            .unwrap_or_default();
     SolveReport {
         status,
         x,
         objective: e.f,
         constraints: e.c.clone(),
+        intermediates,
         lambda: lambda.to_vec(),
         z_lower,
         z_upper,
@@ -1138,6 +1256,7 @@ fn finish(
         halley_stats: HigherOrderStats::default(),
         message,
         domain_guards: 0,
+        eliminated_intermediates: 0,
         released_equations: Vec::new(),
     }
 }

@@ -2014,7 +2014,8 @@ pub fn hessian_approximation(raw: &RawModel) -> HessianApproximation {
     }
 }
 
-/// DMC, domain-protection, tape-reduction, and tiered-priority settings parsed from `m.solver_options`.
+/// DMC, domain-protection, tape-reduction, explicit-elimination, and tiered-priority settings
+/// parsed from `m.options.REDUCE` and `m.solver_options`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DmcSolverSettings {
     /// Automatic numerical domain protection (`domain_guard on|off`; default `true`).
@@ -2023,6 +2024,9 @@ pub struct DmcSolverSettings {
     pub domain_guard_options: DomainGuardOptions,
     /// Mathematical tape reduction options (`model_reduce on|off`; default enabled).
     pub model_reduce: gekko_rs_core::ReductionOptions,
+    /// Explicit algebraic-equation-to-intermediate elimination (`m.options.REDUCE` /
+    /// `intermediate_elimination off|on|<passes>`, `intermediate_max_vars <n>`; default off).
+    pub elimination_options: gekko_rs_core::EliminationOptions,
     /// Tiered constraint / equation give-up options (`tier_strategy`, `equation_give_up`).
     pub tier_options: TierOptions,
     /// Optional DMC control horizon `M` (`control_horizon M`) applied to piecewise MVs.
@@ -2039,6 +2043,7 @@ impl Default for DmcSolverSettings {
             domain_guard: true,
             domain_guard_options: DomainGuardOptions::default(),
             model_reduce: gekko_rs_core::ReductionOptions::default(),
+            elimination_options: gekko_rs_core::EliminationOptions::default(),
             tier_options: TierOptions::default(),
             control_horizon: None,
             move_blocks: Vec::new(),
@@ -2059,9 +2064,19 @@ fn parse_move_blocks(spec: &str) -> Option<Vec<usize>> {
     (!blocks.is_empty()).then_some(blocks)
 }
 
-/// Parse DMC / domain-protection / tape-reduction / tiered-priority entries from `m.solver_options`.
+/// Parse DMC / domain-protection / tape-reduction / explicit-elimination / tiered-priority
+/// entries from `m.options.REDUCE` and `m.solver_options`.
 pub fn dmc_solver_settings(raw: &RawModel) -> DmcSolverSettings {
     let mut s = DmcSolverSettings::default();
+    if let Some(r) = raw
+        .global_options
+        .get("REDUCE")
+        .and_then(OptionValue::as_f64)
+    {
+        if r >= 1.0 && r.is_finite() {
+            s.elimination_options.passes = (r.floor() as usize).min(20);
+        }
+    }
     for opt in &raw.solver_options {
         let words: Vec<&str> = opt.split_whitespace().collect();
         match words.as_slice() {
@@ -2072,6 +2087,26 @@ pub fn dmc_solver_settings(raw: &RawModel) -> DmcSolverSettings {
             }
             ["model_reduce", "off" | "0" | "false"] => {
                 s.model_reduce = gekko_rs_core::ReductionOptions::disabled();
+            }
+            ["intermediate_elimination", "off" | "0" | "false"] => {
+                s.elimination_options.passes = 0;
+            }
+            ["intermediate_elimination", "on" | "true"] => {
+                s.elimination_options.passes = gekko_rs_core::eliminate::DEFAULT_ELIMINATION_PASSES;
+            }
+            ["intermediate_elimination", v] => {
+                if let Ok(n) = v.parse::<usize>() {
+                    if n >= 1 {
+                        s.elimination_options.passes = n.min(20);
+                    }
+                }
+            }
+            ["intermediate_max_vars", v] => {
+                if let Ok(n) = v.parse::<usize>() {
+                    if n >= 1 {
+                        s.elimination_options.max_rhs_vars = n;
+                    }
+                }
             }
             ["sqrt_reformulation", "guard"] => {
                 s.domain_guard_options.sqrt_reformulation = SqrtReformulation::BoundGuard;
@@ -2228,7 +2263,7 @@ pub fn minlp_settings(raw: &RawModel, diags: &mut Vec<Diagnostic>) -> MinlpOptio
                 "model.solver_options",
             )
             .entity("m.solver_options")
-            .remedy("the Rust solver reads only minlp_maximum_iterations, minlp_max_iter_with_int_sol, minlp_as_nlp, minlp_branch_method, minlp_integer_tol, minlp_gap_tol, minlp_print_level, nlp_maximum_iterations, hessian_approximation, limited_memory_max_history, step_method, third_order, third_order_history, higher_order_gate, higher_order_tol, higher_order_ratio, higher_order_warmup, domain_guard, sqrt_reformulation, model_reduce, tier_strategy, equation_give_up, control_horizon, move_blocking, warm_start_mu and the Rust-only minlp_root_starts, minlp_node_starts and nlp_starts")
+            .remedy("the Rust solver reads only minlp_maximum_iterations, minlp_max_iter_with_int_sol, minlp_as_nlp, minlp_branch_method, minlp_integer_tol, minlp_gap_tol, minlp_print_level, nlp_maximum_iterations, hessian_approximation, limited_memory_max_history, step_method, third_order, third_order_history, higher_order_gate, higher_order_tol, higher_order_ratio, higher_order_warmup, domain_guard, sqrt_reformulation, model_reduce, intermediate_elimination, intermediate_max_vars, tier_strategy, equation_give_up, control_horizon, move_blocking, warm_start_mu and the Rust-only minlp_root_starts, minlp_node_starts and nlp_starts")
         };
         let count = |v: &str| {
             v.parse::<f64>()
@@ -2282,11 +2317,20 @@ pub fn minlp_settings(raw: &RawModel, diags: &mut Vec<Diagnostic>) -> MinlpOptio
                 Some(_) => {}
                 None => diags.push(bad("expected a whole number ≥ 1")),
             },
-            // DMC / numerical domain protection / tape reduction / tiered priorities (read by `dmc_solver_settings`).
+            // DMC / numerical domain protection / tape reduction / explicit elimination / tiered priorities (read by `dmc_solver_settings`).
             ["domain_guard", "on" | "off" | "1" | "0" | "true" | "false"] => {}
             ["domain_guard", _] => diags.push(bad("expected 'on' or 'off'")),
             ["model_reduce", "on" | "off" | "1" | "0" | "true" | "false"] => {}
             ["model_reduce", _] => diags.push(bad("expected 'on' or 'off'")),
+            ["intermediate_elimination", "on" | "off" | "true" | "false"] => {}
+            ["intermediate_elimination", v] => match nonneg_count(v) {
+                Some(_) => {}
+                None => diags.push(bad("expected 'on', 'off', or a whole number ≥ 0")),
+            },
+            ["intermediate_max_vars", v] => match count(v) {
+                Some(_) => {}
+                None => diags.push(bad("expected a whole number ≥ 1")),
+            },
             ["sqrt_reformulation", "guard" | "smooth"] => {}
             ["sqrt_reformulation", _] => diags.push(bad("expected 'guard' or 'smooth'")),
             ["tier_strategy", "auto" | "iterative-release" | "lexicographic" | "exact-penalty"] => {}
@@ -8513,10 +8557,37 @@ mod tests {
             );
         }
 
+        // REDUCE global option enables explicit intermediate elimination; solver_options overrides it.
+        let mut r_red = base();
+        r_red
+            .global_options
+            .insert("REDUCE".into(), OptionValue::Int(4));
+        assert_eq!(dmc_solver_settings(&r_red).elimination_options.passes, 4);
+        r_red.solver_options = vec![
+            "intermediate_elimination off".into(),
+            "intermediate_max_vars 8".into(),
+        ];
+        let mut d_red = Vec::new();
+        minlp_settings(&r_red, &mut d_red);
+        assert!(d_red.is_empty(), "{d_red:?}");
+        let s_red = dmc_solver_settings(&r_red);
+        assert_eq!(s_red.elimination_options.passes, 0);
+        assert_eq!(s_red.elimination_options.max_rhs_vars, 8);
+        r_red.solver_options = vec!["intermediate_elimination 6".into()];
+        assert_eq!(dmc_solver_settings(&r_red).elimination_options.passes, 6);
+        r_red.solver_options = vec!["intermediate_elimination on".into()];
+        assert_eq!(
+            dmc_solver_settings(&r_red).elimination_options.passes,
+            gekko_rs_core::eliminate::DEFAULT_ELIMINATION_PASSES
+        );
+
         // Invalid values are rejected with diagnostics.
         for bad in [
             "domain_guard maybe",
             "model_reduce maybe",
+            "intermediate_elimination maybe",
+            "intermediate_elimination -1",
+            "intermediate_max_vars 0",
             "sqrt_reformulation cubic",
             "tier_strategy greedy",
             "equation_give_up random",

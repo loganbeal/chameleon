@@ -158,6 +158,14 @@ impl ModelBuilder {
         })
     }
 
+    /// Reference a previously declared intermediate's defining expression node.
+    ///
+    /// Because expressions live in a hash-consed DAG, referencing an intermediate shares its
+    /// sub-expression without duplicating nodes or adding an implicit decision variable.
+    pub fn inter(&self, id: IntermediateId) -> ExprId {
+        self.m.intermediates[id].expr
+    }
+
     // ---- expressions ----------------------------------------------------------------------
 
     /// Numeric constant node.

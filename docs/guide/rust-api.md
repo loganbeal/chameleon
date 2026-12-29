@@ -63,7 +63,8 @@ shared arena and are referred to by `ExprId`. Every constraint and objective car
 | `variable(name, initial, lower, upper) -> VariableId` | Decision variable. `lower` and `upper` are `Option<f64>`; `None` means unbounded. Setting `lower == upper` fixes the variable. |
 | `parameter(name, value, lower, upper) -> ParameterId` | Fixed parameter, passed to evaluation and solve calls as the `p` vector. |
 | `constant(name, value) -> (ConstantId, ExprId)` | Named constant, returned together with its expression node. |
-| `intermediate(name, expr) -> IntermediateId` | Named intermediate expression (reported, not a decision). |
+| `intermediate(name, expr) -> IntermediateId` | Named explicit intermediate expression (solved forward outside the Newton step, exact AD chain rule; see [intermediates.md](../numerical/intermediates.md)). |
+| `inter(id) -> ExprId` | Reference a previously declared intermediate's shared expression node. |
 | `set_variable_bounds(v, lower, upper)` | Change bounds later. |
 | `set_variable_values(v, Values)` / `set_parameter_values(p, Values)` | Set `Values::Scalar(x)` or `Values::Trajectory(vec)` (one value per time point, for dynamic models). |
 
@@ -176,13 +177,17 @@ workspace across calls.
 | Method | Computes |
 |---|---|
 | `jacobian_pattern() -> &CsrPattern` | Sparsity of the constraint Jacobian (rows = constraints, columns = variables) |
+| `intermediate_jacobian_pattern() -> &CsrPattern` | Sparsity of the intermediate Jacobian `dw/dx` (rows = intermediates, columns = variables) |
+| `jacobian_uses_forward_coloring() -> bool` / `jacobian_colors() -> usize` | Whether `jacobian_values` automatically uses CPR column-colored forward mode (shared intermediates) and its color count |
 | `hessian_pattern() -> &CsrPattern` | Lower triangle of the Lagrangian Hessian |
 | `hessian_colors() -> usize` | Number of Hessian-vector products one `hessian_values` call uses |
 | `objective_value(x, p, ws) -> Result<f64, _>` | Objective at `(x, p)` |
 | `constraint_values(x, p, ws, c)` | Constraint residuals into `c` |
+| `evaluate_intermediates(x, p, ws, out)` | Intermediate values into `out`, sharing the cached sweep |
 | `objective_gradient(x, p, ws, out) -> Result<f64, _>` | Objective value, and its gradient into `out` (length = number of variables) |
 | `jacobian_values(x, p, ws, c, jac)` | Residuals into `c` and Jacobian values into `jac`, in `jacobian_pattern()` order |
-| `jvp(x, p, d, ws, out)` | Jacobian times vector, `J d` (length = number of constraints) |
+| `intermediate_jacobian_values(x, p, ws, w, jac)` | Intermediate values into `w` and exact total `dw/dx` sensitivities into `jac` |
+| `jvp(x, p, d, ws, out)` / `intermediate_jvp(x, p, d, ws, out)` | Forward directional derivative `J d` / `(dw/dx) d` |
 | `vjp(x, p, w, ws, out)` | Transposed Jacobian times vector, `Jᵀ w` (length = number of variables) |
 | `hvp(x, p, sigma, lambda, d, ws, out)` | Hessian of the Lagrangian `σ f + Σ λᵢ cᵢ` times `d` |
 | `hessian_values(x, p, sigma, lambda, ws, out)` | Lower-triangle Lagrangian Hessian values in `hessian_pattern()` order |
@@ -256,6 +261,7 @@ is a non-success `SolveStatus` inside the report, so always check `status`.
 | `domain_guard` | `bool` | `true` | Automatically guard `log`, `log10`, `sqrt`, `asin`, `acos`, fractional/variable `pow`, and `exp`/`sinh`/`cosh` overflow via variable bounds |
 | `domain_guard_options` | `DomainGuardOptions` | `default()` | Controls `guard_overflow`, `overflow_limit`, and `sqrt_reformulation` (`BoundGuard` or `SmoothAux`) |
 | `reduction_options` | `ReductionOptions` | `default()` | Mathematical tape reduction options used when compiling transformed subproblems (set to `ReductionOptions::disabled()` to turn off) |
+| `elimination_options` | `EliminationOptions` | `disabled()` | Opt-in structural elimination of explicit algebraic equalities `s_k v_k + R(x) = c` into explicit intermediates (`EliminationOptions::enabled()` or `EliminationOptions::with_passes(k)`), with exact full-space primal and dual recovery ([intermediates.md](../numerical/intermediates.md)) |
 | `warm_start_mu` | `Option<f64>` | `None` | Optional warm-start initial barrier parameter `μ₀` for receding-horizon MPC |
 | `tier_options` | `TierOptions` | `default()` | Tiered constraint give-up strategy (`TierStrategy`) and automatic fallback policy (`EquationGiveUpPolicy`, default `Off`) |
 
@@ -267,12 +273,14 @@ is a non-success `SolveStatus` inside the report, so always check `status`.
 | `x: Vec<f64>` | Variable values at the last accepted iterate (all variables, fixed ones included) |
 | `objective: f64` | Total objective (maximize terms negated) |
 | `constraints: Vec<f64>` | Constraint values `c(x)` |
+| `intermediates: Vec<f64>` | Named intermediate values `w(x, p)` in declaration order |
 | `lambda: Vec<f64>` | Constraint multipliers |
 | `z_lower`, `z_upper` | Bound multipliers (0 where unbounded or fixed) |
 | `iterations: usize` | Iterations performed |
 | `primal_infeasibility`, `dual_infeasibility`, `complementarity`, `scaled_error`, `mu` | Final termination measures |
 | `solve_time: f64` | Wall-clock seconds |
 | `domain_guards: usize` | Number of automatic domain guards inserted for this solve |
+| `eliminated_intermediates: usize` | Number of explicit algebraic `(variable, equality)` pairs eliminated into explicit intermediates before solving |
 | `released_equations: Vec<ReleasedEquation>` | Constraints/equations relaxed via tiered give-up or `equation_give_up`, with their final violations |
 | `log: Vec<IterationRecord>` | Per-iteration records (if `log` was on) |
 | `message: String` | Human-readable note on the termination |

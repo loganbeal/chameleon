@@ -107,11 +107,12 @@ Option names below are the `m.options.*` attributes.
 | `SOLVER` | Not applicable | Ignored. There is one built-in NLP solver. A numeric `SOLVER` does not raise. |
 | `SOLVER_EXTENSION` | Supported | `'RUST'` (case-insensitive) via `gekko_rust.install_extension()`, or direct dispatch in the bundled `gekko` package. |
 | `SENSITIVITY` | Supported with limits | `SENSITIVITY=1` in IMODE 1 and 3 writes `sensitivity.txt`, `sens_fv.txt`, `sens_mv.txt` and `sens_obj.txt` to `m.path`. Other modes are rejected. |
-| `SCALING`, `REDUCE`, `SEQUENTIAL` | Supported with limits | Accepted, no effect. Objective scaling is automatic; provably equivalent mathematical tape reductions run automatically (disable with `model_reduce off` in `m.solver_options`). IMODE 7 to 9 are the sequential modes. |
+| `REDUCE` | Supported with limits | `REDUCE = k` (`k >= 1`) runs up to `k` passes of provably equivalent explicit-equation-to-intermediate elimination (unbounded acyclic algebraic equalities), with exact full-space primal and dual recovery ([intermediates.md](../numerical/intermediates.md)). Separate mathematical tape reductions run automatically (disable with `model_reduce off` in `m.solver_options`). |
+| `SCALING`, `SEQUENTIAL` | Supported with limits | Accepted, no effect. Objective scaling is automatic; IMODE 7 to 9 are the sequential modes. |
 | `DIAGLEVEL` | Supported with limits | Accepted. External diagnostic files are not written. |
 | `WEB`, `WEB_MENU`, `WEB_REFRESH`, `WEB_PLOT_FREQ`, `CSV_READ`, `CSV_WRITE`, `DBS_READ`, `DBS_WRITE`, `DBS_LEVEL`, `WSL_EXE`, `SPECS`, `STREAM_LEVEL` | Not applicable | Legacy file, web and platform options. |
 | `APPSTATUS`, `SOLVESTATUS`, `OBJFCNVAL`, `ITERATIONS`, `SOLVETIME` | Supported | Written after the solve. Status is 1 on success and 0 on failure. `SOLVETIME` is time in the Rust solver only. `CYCLECOUNT` is incremented on success. |
-| `m.solver_options` | Supported with limits | Reads the documented NLP, reliability/reduction (`domain_guard`, `sqrt_reformulation`, `model_reduce`, `tier_strategy`, `equation_give_up`, `control_horizon`, `move_blocking`, `warm_start_mu`), `minlp_*`, and shooting keys. Any other string is rejected by name. See [options](options.md) and [reliability and model manipulations](reliability-and-reductions.md). |
+| `m.solver_options` | Supported with limits | Reads the documented NLP, reliability/reduction (`domain_guard`, `sqrt_reformulation`, `model_reduce`, `intermediate_elimination`, `intermediate_max_vars`, `tier_strategy`, `equation_give_up`, `control_horizon`, `move_blocking`, `warm_start_mu`), `minlp_*`, and shooting keys. Any other string is rejected by name. See [options](options.md) and [reliability and model manipulations](reliability-and-reductions.md). |
 
 Per-variable options (MV, CV and FV attributes):
 

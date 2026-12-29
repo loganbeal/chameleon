@@ -2338,11 +2338,16 @@ fn solve_once(
             }
         }
     };
+    let intermediates = comp
+        .evaluate_intermediates_lenient(&x, p)
+        .map(|(v, _)| v)
+        .unwrap_or_default();
     let report = SolveReport {
         status: rep.status,
         x,
         objective,
         constraints,
+        intermediates,
         lambda: mult.lambda,
         z_lower: mult.z_lower,
         z_upper: mult.z_upper,
@@ -2357,6 +2362,7 @@ fn solve_once(
         halley_stats: rep.halley_stats,
         message,
         domain_guards: 0,
+        eliminated_intermediates: 0,
         released_equations: Vec::new(),
     };
     Ok(ShootingSolve {
