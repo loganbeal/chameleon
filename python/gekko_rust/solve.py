@@ -117,6 +117,16 @@ class RustSolveResult:
         # IMODE 4 retry from the sequential start (A-31): the first attempt's status and
         # iterations, or None when there was no retry.
         self.retry: dict | None = None
+        self._compiled = compiled
+        self.imode: int = int(getattr(compiled, "imode", 3))
+        self.nodes: int | None = getattr(compiled, "nodes", None)
+        self.cv_biases: dict[str, float] = dict(getattr(compiled, "cv_biases", ()))
+        self.collocation_time: list[float] | None = (
+            list(compiled.collocation_time)
+            if getattr(compiled, "collocation_time", None) is not None
+            else None
+        )
+        self._cache: dict[str, Any] = {}
         self.time: list | None = None
         self.trajectories: dict = {}
         time = compiled.time
@@ -131,6 +141,266 @@ class RustSolveResult:
             # IMODE 6: an FV/MV chosen by the optimizer takes its values from the solution.
             for name, ix in compiled.trajectory_decisions:
                 self.trajectories[name] = [self.x[i] for i in ix]
+
+    @property
+    def biased_trajectories(self) -> dict[str, list[float]]:
+        """Biased CV predictions ``y(t) + BIAS`` on ``self.time`` (matching ``CV.PRED``)."""
+        cached = self._cache.get("biased_trajectories")
+        if cached is not None:
+            return cached
+        out: dict[str, list[float]] = {}
+        if self.time is not None:
+            for name, bias in self.cv_biases.items():
+                if name in self.trajectories:
+                    out[name] = [v + bias for v in self.trajectories[name]]
+        else:
+            vals = dict(zip(self.variable_names, self.x))
+            for name, bias in self.cv_biases.items():
+                if name in vals:
+                    out[name] = [vals[name] + bias]
+        self._cache["biased_trajectories"] = out
+        return out
+
+    @property
+    def reference_trajectories(self) -> dict[str, dict[str, list[float]]]:
+        """Controlled CV reference trajectories ``{'sp', 'sphi', 'splo'}`` on ``self.time``.
+
+        Values are in the biased units of the objective (matching ``CV.PRED`` /
+        ``biased_trajectories``) so they can be plotted directly together.
+        """
+        cached = self._cache.get("reference_trajectories")
+        if cached is not None:
+            return cached
+        out: dict[str, dict[str, list[float]]] = {}
+        for name, refs in getattr(self._compiled, "reference_trajectories", ()):
+            sp, sphi, splo = refs
+            out[name] = {"sp": list(sp), "sphi": list(sphi), "splo": list(splo)}
+        self._cache["reference_trajectories"] = out
+        return out
+
+    @property
+    def tracking_errors(self) -> dict[str, dict[str, Any]]:
+        """Per-CV control tracking errors on ``self.time`` for plotting and tuning.
+
+        Each entry contains ``bias``, ``sp_error`` (``pred - sp``), ``upper_violation``
+        (``max(0, pred - sphi)``), and ``lower_violation`` (``max(0, splo - pred)``).
+        """
+        cached = self._cache.get("tracking_errors")
+        if cached is not None:
+            return cached
+        out: dict[str, dict[str, Any]] = {}
+        biased = self.biased_trajectories
+        for name, refs in self.reference_trajectories.items():
+            pred = biased.get(name)
+            if pred is None:
+                continue
+            sp, sphi, splo = refs["sp"], refs["sphi"], refs["splo"]
+            out[name] = {
+                "bias": self.cv_biases.get(name, 0.0),
+                "sp_error": [y - r for y, r in zip(pred, sp)],
+                "upper_violation": [max(0.0, y - hi) for y, hi in zip(pred, sphi)],
+                "lower_violation": [max(0.0, lo - y) for y, lo in zip(pred, splo)],
+            }
+        self._cache["tracking_errors"] = out
+        return out
+
+    @property
+    def mhe_windows(self) -> dict[str, dict[str, Any]]:
+        """IMODE 5/8 MHE estimation windows (measurements, priors, estimates, and errors).
+
+        Includes both full collocation-node arrays and grid-point arrays so measurement vs.
+        model fit and residuals can be plotted directly.
+        """
+        cached = self._cache.get("mhe_windows")
+        if cached is not None:
+            return cached
+        out: dict[str, dict[str, Any]] = {}
+        step = max((self.nodes or 2) - 1, 1)
+        for name, meas, prior, ix in getattr(self._compiled, "measurement_windows", ()):
+            m_list = list(meas)
+            p_list = list(prior)
+            s_list = [self.x[i] for i in ix]
+            m_err = [s - m if not math.isnan(m) else float("nan") for s, m in zip(s_list, m_list)]
+            p_err = [s - p if not math.isnan(p) else float("nan") for s, p in zip(s_list, p_list)]
+            out[name] = {
+                "collocation_time": list(self.collocation_time or []),
+                "measurements": m_list,
+                "prior": p_list,
+                "solution": s_list,
+                "measurement_error": m_err,
+                "model_error": p_err,
+                "grid_measurements": m_list[::step],
+                "grid_prior": p_list[::step],
+                "grid_solution": s_list[::step],
+                "grid_measurement_error": m_err[::step],
+                "grid_model_error": p_err[::step],
+            }
+        self._cache["mhe_windows"] = out
+        return out
+
+    @property
+    def collocation_trajectories(self) -> dict[str, list[float]]:
+        """Every variable's values at every collocation node (aligned with ``collocation_time``)."""
+        cached = self._cache.get("collocation_trajectories")
+        if cached is not None:
+            return cached
+        out: dict[str, list[float]] = {}
+        for name, ix in getattr(self._compiled, "collocation_variables", ()):
+            out[name] = [self.x[i] for i in ix]
+        self._cache["collocation_trajectories"] = out
+        return out
+
+    @property
+    def collocation_derivatives(self) -> dict[str, list[float]]:
+        """Time derivatives ``dx/dt`` at every collocation node after ``t_0`` (replaces ``.dxdt``)."""
+        cached = self._cache.get("collocation_derivatives")
+        if cached is not None:
+            return cached
+        out: dict[str, list[float]] = {}
+        for name, ix in getattr(self._compiled, "derivative_nodes", ()):
+            out[name] = [self.x[i] for i in ix]
+        self._cache["collocation_derivatives"] = out
+        return out
+
+    @property
+    def derivatives(self) -> dict[str, list[float]]:
+        """Grid-point time derivatives ``dx/dt`` on ``self.time`` (``NaN`` at ``t_0``)."""
+        cached = self._cache.get("derivatives")
+        if cached is not None:
+            return cached
+        out: dict[str, list[float]] = {}
+        step = max((self.nodes or 2) - 1, 1)
+        for name, vals in self.collocation_derivatives.items():
+            # Each interval k = 1..N has `step` nodes after t_{k-1}; the grid point t_k is last.
+            out[name] = [float("nan")] + vals[step - 1 :: step]
+        self._cache["derivatives"] = out
+        return out
+
+    @property
+    def entity_duals(self) -> dict[str, dict[str, list[float]]]:
+        """Per-entity bound multipliers (shadow prices / reduced costs) shaped like ``VALUE``."""
+        cached = self._cache.get("entity_duals")
+        if cached is not None:
+            return cached
+        out: dict[str, dict[str, list[float]]] = {}
+        if self.time is not None:
+            for name, ix in list(self._compiled.trajectory_variables) + list(
+                self._compiled.trajectory_decisions
+            ):
+                out[name] = {
+                    "z_lower": [self.z_lower[i] for i in ix],
+                    "z_upper": [self.z_upper[i] for i in ix],
+                }
+        else:
+            for i, name in enumerate(self.variable_names):
+                out[name] = {"z_lower": [self.z_lower[i]], "z_upper": [self.z_upper[i]]}
+        self._cache["entity_duals"] = out
+        return out
+
+    @property
+    def equation_multipliers(self) -> dict[str, float]:
+        """Constraint multipliers keyed by constraint label (replaces ``lam.txt``)."""
+        cached = self._cache.get("equation_multipliers")
+        if cached is not None:
+            return cached
+        out = dict(zip(self.constraint_labels, self.lambda_))
+        self._cache["equation_multipliers"] = out
+        return out
+
+    @property
+    def equation_residuals(self) -> dict[str, float]:
+        """Constraint values keyed by constraint label."""
+        cached = self._cache.get("equation_residuals")
+        if cached is not None:
+            return cached
+        out = dict(zip(self.constraint_labels, self.constraints))
+        self._cache["equation_residuals"] = out
+        return out
+
+    def infeasibilities(self, top: int = 20, tol: float = 1e-6) -> list[dict[str, Any]]:
+        """Worst violated constraints and variable bounds (replaces ``infeasibilities.txt``)."""
+        items: list[dict[str, Any]] = []
+        c_bounds = self._compiled.constraint_bounds
+        for idx, (label, val, (lo, hi)) in enumerate(
+            zip(self.constraint_labels, self.constraints, c_bounds)
+        ):
+            viol = 0.0
+            if math.isfinite(lo) and val < lo:
+                viol = max(viol, lo - val)
+            if math.isfinite(hi) and val > hi:
+                viol = max(viol, val - hi)
+            if math.isnan(val) or viol > tol:
+                items.append(
+                    {
+                        "kind": "constraint",
+                        "index": idx,
+                        "name": label,
+                        "value": val,
+                        "lower": lo,
+                        "upper": hi,
+                        "violation": float("inf") if math.isnan(val) else viol,
+                    }
+                )
+        v_bounds = self._compiled.variable_bounds
+        for idx, (name, val, (lo, hi)) in enumerate(zip(self.variable_names, self.x, v_bounds)):
+            viol = 0.0
+            if math.isfinite(lo) and val < lo:
+                viol = max(viol, lo - val)
+            if math.isfinite(hi) and val > hi:
+                viol = max(viol, val - hi)
+            if math.isnan(val) or viol > tol:
+                items.append(
+                    {
+                        "kind": "bound",
+                        "index": idx,
+                        "name": name,
+                        "value": val,
+                        "lower": lo,
+                        "upper": hi,
+                        "violation": float("inf") if math.isnan(val) else viol,
+                    }
+                )
+        items.sort(key=lambda r: r["violation"], reverse=True)
+        return items[:top] if top > 0 else items
+
+    @property
+    def objective_breakdown(self) -> dict[str, Any]:
+        """Exact breakdown of ``objective`` by category (CV, MV, estimation, user objectives)."""
+        cached = self._cache.get("objective_breakdown")
+        if cached is not None:
+            return cached
+        by_category: dict[str, float] = {}
+        terms: list[dict[str, Any]] = []
+        total = 0.0
+        try:
+            raw_terms = self._compiled.evaluate_objective_terms(self.x, self.parameters)
+        except Exception:
+            raw_terms = []
+        for label, source, val in raw_terms:
+            src = (source or "").upper()
+            if (
+                src in ("SP", "WSP", "SPHI", "SPLO", "WSPHI", "WSPLO", "CV_TYPE=1", "CV_TYPE=2")
+                or "SET POINT" in src
+            ):
+                cat = "cv_setpoint"
+            elif src in ("WMEAS", "WMODEL", "EV_TYPE=1", "EV_TYPE=2"):
+                cat = "cv_estimation"
+            elif src == "DCOST":
+                cat = "mv_dcost"
+            elif src == "IRV":
+                cat = "mv_irv"
+            elif src == "COST":
+                cat = "entity_cost"
+            elif label.startswith("objective"):
+                cat = "user_objective"
+            else:
+                cat = source or "other"
+            by_category[cat] = by_category.get(cat, 0.0) + val
+            terms.append({"label": label, "source": source, "category": cat, "value": val})
+            total += val
+        out = {"total": total, "by_category": by_category, "terms": terms}
+        self._cache["objective_breakdown"] = out
+        return out
 
     def __repr__(self) -> str:
         return (
@@ -254,6 +524,101 @@ def _print_log(res: RustSolveResult, compiled: Any) -> None:
 def _set_output(m: Any, name: str, value: Any) -> None:
     # Write solver outputs straight into m.options.__dict__ (contracts §9).
     m.options.__dict__[name] = value
+
+
+def _capture_pre_values(m: Any) -> dict[str, float]:
+    """First numeric value of each parameter/variable before write-back (for LSTVAL)."""
+    out: dict[str, float] = {}
+    for e in list(m._parameters) + list(m._variables):
+        name = e.__dict__["NAME"]
+        raw_v = e.__dict__["VALUE"].value
+        try:
+            if isinstance(raw_v, (list, tuple)):
+                if raw_v:
+                    out[name] = float(raw_v[0])
+            elif hasattr(raw_v, "tolist") and getattr(raw_v, "ndim", 0) > 0:
+                lst = raw_v.tolist()
+                if lst:
+                    out[name] = float(lst[0])
+            else:
+                out[name] = float(raw_v)
+        except (TypeError, ValueError):
+            pass
+    return out
+
+
+def _is_active_interior(val: float, lower: Any, upper: Any) -> int:
+    if lower is not None:
+        try:
+            lo = float(lower)
+            if math.isfinite(lo) and val <= lo + 1e-6 * max(1.0, abs(lo)):
+                return 0
+        except (TypeError, ValueError):
+            pass
+    if upper is not None:
+        try:
+            hi = float(upper)
+            if math.isfinite(hi) and val >= hi - 1e-6 * max(1.0, abs(hi)):
+                return 0
+        except (TypeError, ValueError):
+            pass
+    return 1
+
+
+def _write_entity_outputs(m: Any, res: RustSolveResult, pre_values: dict[str, float]) -> None:
+    """Populate GEKKO per-entity output attributes (NEWVAL, NXTVAL, LSTVAL, PRED, DPRED, AWS, MODEL)."""
+    is_dynamic = res.time is not None
+    is_mhe = res.imode in (5, 8)
+    is_control = res.imode in (3, 6, 9)
+    if is_dynamic:
+        traj = dict(res.trajectories)
+        traj.update({alias: traj[target] for alias, target in res.aliases if target in traj})
+    else:
+        scalars = dict(zip(res.variable_names, res.x))
+        scalars.update(zip(res.parameter_names, res.parameters))
+        scalars.update(
+            {alias: scalars[target] for alias, target in res.aliases if target in scalars}
+        )
+        traj = {k: [v] for k, v in scalars.items()}
+
+    for e in list(m._parameters) + list(m._variables):
+        d = e.__dict__
+        gtype = d.get("type")
+        if gtype not in ("FV", "MV", "SV", "CV"):
+            continue
+        name = d["NAME"]
+        vals = traj.get(name)
+        if not vals:
+            continue
+        if gtype == "FV":
+            newval = vals[-1] if is_mhe else (vals[1] if len(vals) > 1 else vals[0])
+            d["NEWVAL"] = newval
+            d["LSTVAL"] = pre_values.get(name, vals[0])
+        elif gtype == "MV":
+            lstval = vals[0] if is_dynamic else pre_values.get(name, vals[0])
+            newval = vals[-1] if is_mhe else (vals[1] if len(vals) > 1 else vals[0])
+            nxtval = vals[2] if len(vals) > 2 else vals[-1]
+            d["LSTVAL"] = lstval
+            d["NEWVAL"] = newval
+            d["NXTVAL"] = nxtval
+            d["PRED"] = list(vals) if is_dynamic else vals[0]
+            d["DPRED"] = (
+                [vals[k] - vals[k - 1] for k in range(1, len(vals))]
+                if len(vals) > 1
+                else [newval - lstval]
+            )
+            status_on = bool(d.get("STATUS") or 0)
+            d["AWS"] = (
+                _is_active_interior(newval, d.get("LOWER"), d.get("UPPER")) if status_on else 0
+            )
+        elif gtype == "SV":
+            d["MODEL"] = vals[-1] if is_mhe else vals[0]
+            d["PRED"] = list(vals) if is_dynamic else vals[0]
+        elif gtype == "CV":
+            bias = float(res.cv_biases.get(name, d.get("BIAS") or 0.0)) if is_control else 0.0
+            d["MODEL"] = vals[-1] if is_mhe else vals[0]
+            d["PRED"] = [v + bias for v in vals] if is_dynamic else (vals[0] + bias)
+            d["LSTVAL"] = vals[0]
 
 
 def _write_back(m: Any, res: RustSolveResult) -> None:
@@ -455,8 +820,10 @@ def solve(
             stacklevel=2,
         )
     if res.success:
+        pre_values = _capture_pre_values(m)
         _write_back(m, res)
         _write_cycle_state(m, compiled, res)
+        _write_entity_outputs(m, res, pre_values)
         if raw.get("cv_set_points"):
             m.__dict__[CV_SET_POINTS_ATTR] = dict(raw["cv_set_points"])
         if _global(raw, "SENSITIVITY", 0) != 0 and res.time is None:

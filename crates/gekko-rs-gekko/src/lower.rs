@@ -3710,13 +3710,22 @@ fn estimate_spec(raw: &RawModel, e: &RawEntity, imode: i64) -> Option<EstimateSp
     {
         return None;
     }
+    let f = opt(e, "FSTATUS").unwrap_or(1.0).clamp(0.0, 1.0);
+    let base_weight = opt(e, "WMEAS").unwrap_or(20.0);
     Some(EstimateSpec {
         norm: if global(raw, "EV_TYPE").unwrap_or(1.0) == 2.0 {
             2
         } else {
             1
         },
-        weight: opt(e, "WMEAS").unwrap_or(20.0),
+        // In IMODE 2 (row-wise regression with no prior cycle), fractional FSTATUS weights the
+        // measurement term linearly in [0, 1]. In IMODE 5, fractional FSTATUS blends incoming
+        // MEAS with the shifted model prior in `measurement_window`.
+        weight: if imode == 2 {
+            base_weight * f
+        } else {
+            base_weight
+        },
         // CV_options.rst lists 1.0e-3; tuning_params.rst says 1.0 (A-24).
         gap: opt(e, "MEAS_GAP").unwrap_or(1e-3),
         model_weight: opt(e, "WMODEL").unwrap_or(2.0),
@@ -3849,9 +3858,9 @@ fn cycled(
         }
     }
     if !is_param {
-        // IMODE 6: a measured CV without set-point terms (STATUS = 0) starts from its measurement
-        // (hw_NMPC.py: Ca(t_0) = MEAS with BIAS 0 on every cycle, while the controlled T keeps
-        // its shifted value and gets a BIAS; A-26).
+        // IMODE 6: a measured CV without set-point terms (STATUS = 0) starts from its measurement,
+        // blended with the shifted model value when 0 < FSTATUS < 1
+        // (hw_NMPC.py: Ca(t_0) = MEAS with BIAS 0 on every cycle when FSTATUS = 1; A-26).
         if e.class == EntityClass::CV
             && imode == 6
             && !first_solve
@@ -3864,7 +3873,12 @@ fn cycled(
                     RawValue::Array(a) if a.len() == n_time => a.clone(),
                     _ => return e,
                 };
-                a[0] = meas;
+                let f = fstatus(&e).clamp(0.0, 1.0);
+                a[0] = if f == 1.0 {
+                    meas
+                } else {
+                    (1.0 - f) * a[0] + f * meas
+                };
                 e.value = RawValue::Array(a);
             }
         }
@@ -3879,11 +3893,19 @@ fn cycled(
         RawValue::Array(a) if a.len() == n_time => a.clone(),
         _ => return e,
     };
+    let f = fstatus(&e).clamp(0.0, 1.0);
+    let blend = |cur: f64| {
+        if f == 1.0 {
+            meas
+        } else {
+            (1.0 - f) * cur + f * meas
+        }
+    };
     let decision = dynamic_decision(raw, &e, imode).is_some();
     match (imode, decision) {
-        (5, false) if e.class == EntityClass::MV => a[n_time - 1] = meas,
-        (4, _) | (5, false) | (6, false) => a.iter_mut().for_each(|x| *x = meas),
-        (6, true) if e.class == EntityClass::MV => a[0] = meas,
+        (5, false) if e.class == EntityClass::MV => a[n_time - 1] = blend(a[n_time - 1]),
+        (4, _) | (5, false) | (6, false) => a.iter_mut().for_each(|x| *x = blend(*x)),
+        (6, true) if e.class == EntityClass::MV => a[0] = blend(a[0]),
         _ => return e, // rejected by check_entity
     }
     e.value = RawValue::Array(a);
@@ -3958,8 +3980,16 @@ fn measurement_window(
         }
     };
     if let Some(meas) = meas_applies(e) {
-        if let Some(x) = newest.and_then(|i| w.get_mut(i)) {
-            *x = meas;
+        if let Some(idx) = newest {
+            if let Some(x) = w.get_mut(idx) {
+                let f = fstatus(e).clamp(0.0, 1.0);
+                let prior_est = p.get(idx).copied().unwrap_or(f64::NAN);
+                *x = if f == 1.0 || !prior_est.is_finite() {
+                    meas
+                } else {
+                    (1.0 - f) * prior_est + f * meas
+                };
+            }
         }
     }
     (w, p)
@@ -4021,15 +4051,17 @@ fn estimation_options(raw: &RawModel, imode: i64, diags: &mut Vec<Diagnostic>) {
         );
     }
     for e in raw.variables.iter().chain(&raw.parameters) {
-        let f = opt(e, "FSTATUS").unwrap_or(0.0);
-        if f != 0.0 && f != 1.0 && matches!(e.class, EntityClass::CV) {
-            diags.push(
-                unsupported(
-                    format!("FSTATUS={f} (a partial measurement update) is not supported"),
-                    "cv.fstatus",
-                )
-                .entity(format!("variable {}", e.name)),
-            );
+        if let Some(f) = opt(e, "FSTATUS") {
+            if matches!(e.class, EntityClass::CV) && !(0.0..=1.0).contains(&f) {
+                diags.push(
+                    Diagnostic::new(
+                        ErrorKind::InvalidModel,
+                        format!("FSTATUS={f} must be in [0, 1]"),
+                    )
+                    .feature("cv.fstatus")
+                    .entity(format!("variable {}", e.name)),
+                );
+            }
         }
         if opt(e, "PSTATUS").is_some_and(|p| p != 1.0) {
             diags.push(
@@ -4156,12 +4188,13 @@ fn check_entity(e: &RawEntity, imode: i64, diags: &mut Vec<Diagnostic>) {
             );
         }
         let f = fstatus(e);
-        if f != 1.0 && matches!(e.class, EntityClass::FV | EntityClass::MV) {
+        if !(0.0..=1.0).contains(&f) && matches!(e.class, EntityClass::FV | EntityClass::MV) {
             diags.push(
-                unsupported(
-                    format!("FSTATUS={f} (a partial measurement update) is not supported"),
-                    "mv.fstatus",
+                Diagnostic::new(
+                    ErrorKind::InvalidModel,
+                    format!("FSTATUS={f} must be in [0, 1]"),
                 )
+                .feature("mv.fstatus")
                 .entity(format!("{what} {}", e.name)),
             );
         }
@@ -7254,20 +7287,15 @@ mod tests {
             ""
         ));
         r.global_options.remove("EV_TYPE");
-        r.variables = vec![cv(RawValue::Scalar(0.0), &[("FSTATUS", 0.5)])];
+        r.variables = vec![cv(RawValue::Scalar(0.0), &[("FSTATUS", 1.5)])];
         let e = lowered_err(&r);
         assert!(has_entity(
             &e,
-            ErrorKind::UnsupportedFeature,
+            ErrorKind::InvalidModel,
             "variable y",
-            "FSTATUS=0.5 (a partial measurement update) is not supported"
+            "FSTATUS=1.5 must be in [0, 1]"
         ));
-        assert!(has(
-            &e,
-            ErrorKind::UnsupportedFeature,
-            Some("cv.fstatus"),
-            ""
-        ));
+        assert!(has(&e, ErrorKind::InvalidModel, Some("cv.fstatus"), ""));
         let mut x = var("x", 0.0);
         x.options.insert("PSTATUS".into(), OptionValue::Float(0.0));
         r.variables = vec![x];
@@ -7287,23 +7315,37 @@ mod tests {
     }
 
     #[test]
-    fn partial_measurement_update_of_mv_and_fv_is_rejected() {
+    fn out_of_range_fstatus_of_mv_and_fv_is_rejected_and_fractional_blends() {
         for class in [EntityClass::MV, EntityClass::FV] {
             let mut r = dynamic(4);
             let mut p = set_class(var("p", 1.0), class);
             p.options.insert("MEAS".into(), OptionValue::Float(2.0));
-            p.options.insert("FSTATUS".into(), OptionValue::Float(0.5));
+            p.options.insert("FSTATUS".into(), OptionValue::Float(1.5));
             r.parameters = vec![p];
             let e = lowered_err(&r);
             assert!(
                 has_entity(
                     &e,
-                    ErrorKind::UnsupportedFeature,
+                    ErrorKind::InvalidModel,
                     "parameter p",
-                    "FSTATUS=0.5 (a partial measurement update) is not supported"
-                ) && has(&e, ErrorKind::UnsupportedFeature, Some("mv.fstatus"), ""),
+                    "FSTATUS=1.5 must be in [0, 1]"
+                ) && has(&e, ErrorKind::InvalidModel, Some("mv.fstatus"), ""),
                 "{class:?}"
             );
+
+            // Fractional FSTATUS = 0.25 blends previous value (1.0) with MEAS (5.0) -> 2.0.
+            let mut r2 = dynamic(4);
+            r2.global_options
+                .insert("CYCLECOUNT".into(), OptionValue::Int(1));
+            let mut p2 = set_class(var("p", 1.0), class);
+            p2.value = RawValue::Array(vec![1.0, 1.0, 1.0]);
+            p2.change = RawChange::Unchanged;
+            p2.options.insert("MEAS".into(), OptionValue::Float(5.0));
+            p2.options
+                .insert("FSTATUS".into(), OptionValue::Float(0.25));
+            r2.parameters = vec![p2.clone()];
+            let c = cycled(&r2, &p2, 4, 3, false);
+            assert_eq!(c.value, RawValue::Array(vec![2.0, 2.0, 2.0]), "{class:?}");
         }
     }
 

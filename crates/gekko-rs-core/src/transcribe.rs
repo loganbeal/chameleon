@@ -60,6 +60,28 @@ pub fn lobatto_points(nodes: usize) -> Option<Vec<f64>> {
     Some(p)
 }
 
+/// Time coordinates of every collocation node in the order of [`Transcription::nodes`]:
+/// `t_0`, then for each interval `[t_{k-1}, t_k]` its interior Gauss–Lobatto points followed by
+/// `t_k` (`1 + N (nodes - 1)` entries; equals `time` when `nodes == 2` or `time.len() <= 1`).
+pub fn collocation_time(time: &[f64], nodes: usize) -> Option<Vec<f64>> {
+    let tau = lobatto_points(nodes)?;
+    if time.is_empty() {
+        return Some(Vec::new());
+    }
+    let m = tau.len() - 1;
+    let mut out = Vec::with_capacity(1 + (time.len() - 1) * m);
+    out.push(time[0]);
+    for w in time.windows(2) {
+        let (t0, t1) = (w[0], w[1]);
+        let h = t1 - t0;
+        for &tj in &tau[1..m] {
+            out.push(t0 + h * tj);
+        }
+        out.push(t1);
+    }
+    Some(out)
+}
+
 /// Where a value with MV_TYPE = 1 is interpolated inside an interval: the Gauss–Lobatto points
 /// rounded to three decimals (0.276 and 0.724 for `NODES = 4`), not the exact points the
 /// collocation matrix uses (A-49; checked with

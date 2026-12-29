@@ -500,6 +500,30 @@ impl CompiledModel {
             .sum()
     }
 
+    /// Signed contribution of each objective term `(origin.label, origin.source, value)` at
+    /// `(x, p)`. Maximize terms are negated so the sum equals [`Self::evaluate_objective`].
+    pub fn evaluate_objective_terms(
+        &self,
+        x: &[f64],
+        p: &[f64],
+    ) -> Result<Vec<(String, Option<String>, f64)>, ModelError> {
+        let mut ws = self.workspace();
+        self.sweep(x, p, &mut ws)?;
+        Ok(self
+            .obj_slots
+            .iter()
+            .zip(self.model.objectives.values())
+            .map(|((s, sense), obj)| {
+                let raw = ws.slots[*s as usize];
+                let signed = match sense {
+                    Sense::Minimize => raw,
+                    Sense::Maximize => -raw,
+                };
+                (obj.origin.label.clone(), obj.origin.source.clone(), signed)
+            })
+            .collect())
+    }
+
     /// Constraint residuals from the slot values of a finished [`Self::sweep`] into `out`.
     pub fn constraints_from_values(&self, values: &[f64], out: &mut [f64]) {
         for (o, s) in out.iter_mut().zip(&self.con_slots) {

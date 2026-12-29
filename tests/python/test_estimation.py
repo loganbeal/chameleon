@@ -213,7 +213,7 @@ def test_coldstart_drops_measurement_terms(isolated_solve, ext):
     "setup,feature",
     [
         (lambda m, y: setattr(m.options, "EV_TYPE", 3), "opt.ev_type"),
-        (lambda m, y: setattr(y, "FSTATUS", 0.5), "cv.fstatus"),
+        (lambda m, y: setattr(y, "FSTATUS", 1.5), "cv.fstatus"),
     ],
 )
 def test_estimation_options_rejected(isolated_solve, ext, setup, feature):

@@ -531,6 +531,8 @@ pub struct PyCompiledModel {
     higher_order: HigherOrderSettings,
     /// Remarks of the transcription (a tie dropped because both sides are one copy).
     notes: Vec<String>,
+    /// Original GEKKO IMODE (1..=9).
+    imode: i64,
 }
 
 /// How an IMODE 8 or 9 model is solved by shooting.
@@ -758,7 +760,11 @@ type MeasWindow = (String, Vec<f64>, Vec<f64>, Vec<usize>);
 /// Where a dynamic model's entities went after transcription (indices into the static model).
 struct Dynamic {
     time: Vec<f64>,
+    nodes: usize,
+    collocation_time: Vec<f64>,
     variables: Vec<(String, Vec<usize>)>,
+    collocation_variables: Vec<(String, Vec<usize>)>,
+    derivative_nodes: Vec<(String, Vec<usize>)>,
     parameters: Vec<(String, Vec<usize>)>,
     intermediates: Vec<(String, Vec<usize>)>,
     decisions: Vec<(String, Vec<usize>)>,
@@ -769,6 +775,8 @@ struct Dynamic {
     biases: Vec<(String, f64)>,
     /// IMODE 6, TR_INIT = 1: where each CV's reference trajectories start on the next solve.
     references: Vec<(String, [f64; 3])>,
+    /// IMODE 6: full reference trajectories `[sp, sphi, splo]` at each grid point (biased units).
+    reference_trajectories: Vec<(String, [Vec<f64>; 3])>,
 }
 
 impl PyCompiledModel {
@@ -1016,6 +1024,35 @@ impl PyCompiledModel {
         })
     }
 
+    /// Signed contribution of each objective term `(label, source, value)` at `(x, p)`.
+    #[pyo3(signature = (x=None, p=None))]
+    fn evaluate_objective_terms(
+        &self,
+        py: Python<'_>,
+        x: Option<Vec<f64>>,
+        p: Option<Vec<f64>>,
+    ) -> PyResult<Vec<(String, Option<String>, f64)>> {
+        guarded(|| {
+            let (x, p) = self.point(x, p);
+            self.diff
+                .compiled()
+                .evaluate_objective_terms(&x, &p)
+                .map_err(|e| model_error_to_py(py, &e))
+        })
+    }
+
+    /// Original GEKKO IMODE (1..=9).
+    #[getter]
+    fn imode(&self) -> i64 {
+        self.imode
+    }
+
+    /// Number of collocation nodes per interval (NODES, default 2; None for steady-state).
+    #[getter]
+    fn nodes(&self) -> Option<usize> {
+        self.dynamic.as_ref().map(|d| d.nodes)
+    }
+
     /// Intermediate values in declaration order.
     #[pyo3(signature = (x=None, p=None))]
     fn evaluate_intermediates(
@@ -1094,10 +1131,26 @@ impl PyCompiledModel {
             .map_or_else(Vec::new, |d| d.references.clone())
     }
 
+    /// IMODE 6/9: `(cv, [sp_traj, sphi_traj, splo_traj])` over the grid points `t_0 … t_N`
+    /// (in biased units matching `y + BIAS`). Empty otherwise.
+    #[getter]
+    fn reference_trajectories(&self) -> Vec<(String, [Vec<f64>; 3])> {
+        self.dynamic
+            .as_ref()
+            .map_or_else(Vec::new, |d| d.reference_trajectories.clone())
+    }
+
     /// Time grid of a dynamic (transcribed) model, `None` for a steady-state model.
     #[getter]
     fn time(&self) -> Option<Vec<f64>> {
         self.dynamic.as_ref().map(|d| d.time.clone())
+    }
+
+    /// Time coordinate of every collocation node (`1 + N (NODES - 1)` entries), `None` for
+    /// steady-state models.
+    #[getter]
+    fn collocation_time(&self) -> Option<Vec<f64>> {
+        self.dynamic.as_ref().map(|d| d.collocation_time.clone())
     }
 
     /// Dynamic models: `(GEKKO name, static variable index per time point)` for each variable.
@@ -1106,6 +1159,22 @@ impl PyCompiledModel {
         self.dynamic
             .as_ref()
             .map_or_else(Vec::new, |d| d.variables.clone())
+    }
+
+    /// Dynamic models: `(GEKKO name, static variable index per collocation node)` for each variable.
+    #[getter]
+    fn collocation_variables(&self) -> Vec<(String, Vec<usize>)> {
+        self.dynamic
+            .as_ref()
+            .map_or_else(Vec::new, |d| d.collocation_variables.clone())
+    }
+
+    /// Dynamic models: `(GEKKO name, static derivative variable index per collocation node after t_0)`.
+    #[getter]
+    fn derivative_nodes(&self) -> Vec<(String, Vec<usize>)> {
+        self.dynamic
+            .as_ref()
+            .map_or_else(Vec::new, |d| d.derivative_nodes.clone())
     }
 
     /// Dynamic models: `(GEKKO name, static parameter index per time point)`.
@@ -2064,20 +2133,58 @@ fn compile_raw(
                         .map(|s| (lowered.variables[c.var].name.clone(), s))
                 })
                 .collect();
+            let coll_vars: Vec<(String, Vec<usize>)> = t
+                .nodes
+                .iter()
+                .zip(&vars)
+                .map(|(n, (name, _))| (name.clone(), index(n)))
+                .collect();
+            let deriv_nodes: Vec<(String, Vec<usize>)> = t
+                .derivatives
+                .iter()
+                .zip(&vars)
+                .filter_map(|(d, (name, _))| (!d.is_empty()).then(|| (name.clone(), index(d))))
+                .collect();
+            let ref_trajs: Vec<(String, [Vec<f64>; 3])> = lowered
+                .controls
+                .iter()
+                .zip(&t.references)
+                .map(|(c, r)| (lowered.variables[c.var].name.clone(), r.clone()))
+                .collect();
+            let grid_time: Vec<f64> = if imode(&raw) == 2 {
+                (0..data_rows(&raw)).map(|k| k as f64).collect()
+            } else {
+                raw.time.clone().unwrap_or_default()
+            };
+            let nodes_used = if imode(&raw) == 2 {
+                2
+            } else {
+                raw.global_options
+                    .get("NODES")
+                    .and_then(crate::raw::OptionValue::as_f64)
+                    .unwrap_or(2.0) as usize
+            };
+            let coll_time = if imode(&raw) == 2 {
+                grid_time.clone()
+            } else {
+                gekko_rs_core::transcribe::collocation_time(&grid_time, nodes_used)
+                    .unwrap_or_else(|| grid_time.clone())
+            };
             let d = Dynamic {
                 // IMODE 2 reports one value per data row; its "time" is the row number.
-                time: if imode(&raw) == 2 {
-                    (0..data_rows(&raw)).map(|k| k as f64).collect()
-                } else {
-                    raw.time.clone().unwrap_or_default()
-                },
+                time: grid_time,
+                nodes: nodes_used,
+                collocation_time: coll_time,
                 variables: vars,
+                collocation_variables: coll_vars,
+                derivative_nodes: deriv_nodes,
                 parameters: pars,
                 intermediates: ints,
                 decisions,
                 windows,
                 biases,
                 references,
+                reference_trajectories: ref_trajs,
             };
             if let Some((set, nodes)) = &ocp_settings {
                 let dae = Dae::new(&lowered).map_err(|e| model_error_to_py(py, &e))?;
@@ -2237,6 +2344,7 @@ fn compile_raw(
             dmc,
             higher_order,
             notes,
+            imode: shoot_imode,
         })
     })
 }
