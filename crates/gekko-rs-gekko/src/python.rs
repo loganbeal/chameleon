@@ -29,9 +29,9 @@ use gekko_rs_solvers::{
     SolveStatus, StepMethod, ThirdOrderSource, DEFAULT_LBFGS_HISTORY, DEFAULT_THIRD_ORDER_HISTORY,
 };
 use pyo3::create_exception;
-use pyo3::exceptions::{PyException, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyException, PyOSError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 use std::collections::BTreeMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
@@ -2555,12 +2555,265 @@ fn raw_to_json(raw: &Bound<'_, PyDict>) -> PyResult<String> {
     })
 }
 
+// ---- CycleState persistence (gekko_rs_core::state) -----------------------------------------
+
+fn state_err_to_py(e: gekko_rs_core::StateError) -> PyErr {
+    match e {
+        gekko_rs_core::StateError::Io(io_err) => PyOSError::new_err(io_err.to_string()),
+        other => PyValueError::new_err(other.to_string()),
+    }
+}
+
+fn state_format_from_opt(fmt: Option<&str>) -> PyResult<Option<gekko_rs_core::StateFormat>> {
+    match fmt {
+        None => Ok(None),
+        Some("binary") | Some("bin") => Ok(Some(gekko_rs_core::StateFormat::Binary)),
+        Some("json") => Ok(Some(gekko_rs_core::StateFormat::Json)),
+        Some(other) => Err(PyValueError::new_err(format!(
+            "state format must be 'binary' or 'json', got {other:?}"
+        ))),
+    }
+}
+
+fn cycle_state_from_py(d: &Bound<'_, PyDict>) -> PyResult<gekko_rs_core::CycleState> {
+    let opt_vec = |dict: &Bound<'_, PyDict>, k: &str| -> PyResult<Vec<f64>> {
+        match dict.get_item(k)? {
+            Some(v) if !v.is_none() => v.extract(),
+            _ => Ok(Vec::new()),
+        }
+    };
+    let opt_map = |dict: &Bound<'_, PyDict>, k: &str| -> PyResult<BTreeMap<String, Vec<f64>>> {
+        match dict.get_item(k)? {
+            Some(v) if !v.is_none() => v.extract(),
+            _ => Ok(BTreeMap::new()),
+        }
+    };
+    let opt_f64_key = |dict: &Bound<'_, PyDict>, k: &str| -> PyResult<Option<f64>> {
+        match dict.get_item(k)? {
+            Some(v) if !v.is_none() => Ok(Some(v.extract::<f64>()?)),
+            _ => Ok(None),
+        }
+    };
+
+    let mut entities = BTreeMap::new();
+    if let Some(ent_any) = d.get_item("entities")? {
+        if !ent_any.is_none() {
+            let ent_dict = ent_any.downcast::<PyDict>()?;
+            for (k, v) in ent_dict.iter() {
+                let ed = v.downcast::<PyDict>()?;
+                let reference_start = match ed.get_item("reference_start")? {
+                    Some(rs) if !rs.is_none() => {
+                        let arr: Vec<f64> = rs.extract()?;
+                        if arr.len() != 3 {
+                            return Err(PyValueError::new_err(
+                                "reference_start must have 3 elements",
+                            ));
+                        }
+                        Some([arr[0], arr[1], arr[2]])
+                    }
+                    _ => None,
+                };
+                entities.insert(
+                    k.extract::<String>()?,
+                    gekko_rs_core::EntityState {
+                        values: opt_vec(ed, "values")?,
+                        bias: opt_f64_key(ed, "bias")?,
+                        lstval: opt_f64_key(ed, "lstval")?,
+                        newval: opt_f64_key(ed, "newval")?,
+                        default_sp: opt_f64_key(ed, "default_sp")?,
+                        reference_start,
+                    },
+                );
+            }
+        }
+    }
+
+    let mut measurement_windows = BTreeMap::new();
+    if let Some(mw_any) = d.get_item("measurement_windows")? {
+        if !mw_any.is_none() {
+            let mw_dict = mw_any.downcast::<PyDict>()?;
+            for (k, v) in mw_dict.iter() {
+                let wd = v.downcast::<PyDict>()?;
+                measurement_windows.insert(
+                    k.extract::<String>()?,
+                    gekko_rs_core::MeasurementWindowState {
+                        measurements: opt_vec(wd, "measurements")?,
+                        prior: opt_vec(wd, "prior")?,
+                        solution: opt_vec(wd, "solution")?,
+                    },
+                );
+            }
+        }
+    }
+
+    let solver_warm_start = match d.get_item("solver_warm_start")? {
+        Some(sw_any) if !sw_any.is_none() => {
+            let sd = sw_any.downcast::<PyDict>()?;
+            let x = opt_vec(sd, "x")?;
+            let lambda = opt_vec(sd, "lambda")?;
+            let z_lower = opt_vec(sd, "z_lower")?;
+            let z_upper = opt_vec(sd, "z_upper")?;
+            let n_vars = match sd.get_item("n_vars")? {
+                Some(v) if !v.is_none() => v.extract::<usize>()?,
+                _ => x.len(),
+            };
+            let n_cons = match sd.get_item("n_cons")? {
+                Some(v) if !v.is_none() => v.extract::<usize>()?,
+                _ => lambda.len(),
+            };
+            let mu = opt_f64_key(sd, "mu")?.unwrap_or(1e-4);
+            Some(gekko_rs_core::SolverWarmStart {
+                n_vars,
+                n_cons,
+                mu,
+                x,
+                lambda,
+                z_lower,
+                z_upper,
+            })
+        }
+        _ => None,
+    };
+
+    Ok(gekko_rs_core::CycleState {
+        schema_version: gekko_rs_core::STATE_SCHEMA_VERSION,
+        model_name: match d.get_item("model_name")? {
+            Some(v) if !v.is_none() => v.extract()?,
+            _ => String::new(),
+        },
+        imode: match d.get_item("imode")? {
+            Some(v) if !v.is_none() => v.extract()?,
+            _ => 3,
+        },
+        nodes: match d.get_item("nodes")? {
+            Some(v) if !v.is_none() => v.extract()?,
+            _ => 2,
+        },
+        cycle_count: match d.get_item("cycle_count")? {
+            Some(v) if !v.is_none() => v.extract()?,
+            _ => 0,
+        },
+        time: opt_vec(d, "time")?,
+        collocation_time: opt_vec(d, "collocation_time")?,
+        entities,
+        collocation_nodes: opt_map(d, "collocation_nodes")?,
+        collocation_derivatives: opt_map(d, "collocation_derivatives")?,
+        measurement_windows,
+        solver_warm_start,
+    })
+}
+
+fn cycle_state_to_py<'py>(
+    py: Python<'py>,
+    st: &gekko_rs_core::CycleState,
+) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    out.set_item("schema_version", st.schema_version)?;
+    out.set_item("model_name", &st.model_name)?;
+    out.set_item("imode", st.imode)?;
+    out.set_item("nodes", st.nodes)?;
+    out.set_item("cycle_count", st.cycle_count)?;
+    out.set_item("time", &st.time)?;
+    out.set_item("collocation_time", &st.collocation_time)?;
+
+    let ents = PyDict::new(py);
+    for (name, es) in &st.entities {
+        let ed = PyDict::new(py);
+        ed.set_item("values", &es.values)?;
+        ed.set_item("bias", es.bias)?;
+        ed.set_item("lstval", es.lstval)?;
+        ed.set_item("newval", es.newval)?;
+        ed.set_item("default_sp", es.default_sp)?;
+        ed.set_item(
+            "reference_start",
+            es.reference_start.map(|[a, b, c]| vec![a, b, c]),
+        )?;
+        ents.set_item(name, ed)?;
+    }
+    out.set_item("entities", ents)?;
+    out.set_item("collocation_nodes", &st.collocation_nodes)?;
+    out.set_item("collocation_derivatives", &st.collocation_derivatives)?;
+
+    let mws = PyDict::new(py);
+    for (name, w) in &st.measurement_windows {
+        let wd = PyDict::new(py);
+        wd.set_item("measurements", &w.measurements)?;
+        wd.set_item("prior", &w.prior)?;
+        wd.set_item("solution", &w.solution)?;
+        mws.set_item(name, wd)?;
+    }
+    out.set_item("measurement_windows", mws)?;
+
+    if let Some(ws) = &st.solver_warm_start {
+        let sd = PyDict::new(py);
+        sd.set_item("n_vars", ws.n_vars)?;
+        sd.set_item("n_cons", ws.n_cons)?;
+        sd.set_item("mu", ws.mu)?;
+        sd.set_item("x", &ws.x)?;
+        sd.set_item("lambda", &ws.lambda)?;
+        sd.set_item("z_lower", &ws.z_lower)?;
+        sd.set_item("z_upper", &ws.z_upper)?;
+        out.set_item("solver_warm_start", sd)?;
+    } else {
+        out.set_item("solver_warm_start", py.None())?;
+    }
+    Ok(out)
+}
+
+/// Atomically write a cycle state dict to `path` (binary by default; JSON for `.json` or `fmt="json"`).
+#[pyfunction]
+#[pyo3(signature = (state, path, fmt=None))]
+fn save_cycle_state(state: &Bound<'_, PyDict>, path: &str, fmt: Option<&str>) -> PyResult<()> {
+    guarded(|| {
+        let st = cycle_state_from_py(state)?;
+        let f = state_format_from_opt(fmt)?;
+        st.save(std::path::Path::new(path), f)
+            .map_err(state_err_to_py)
+    })
+}
+
+/// Load a cycle state file from `path` (auto-detects binary vs. JSON).
+#[pyfunction]
+fn load_cycle_state<'py>(py: Python<'py>, path: &str) -> PyResult<Bound<'py, PyDict>> {
+    guarded(|| {
+        let st =
+            gekko_rs_core::CycleState::load(std::path::Path::new(path)).map_err(state_err_to_py)?;
+        cycle_state_to_py(py, &st)
+    })
+}
+
+/// Encode a cycle state dict into bytes (`fmt` is `"binary"` or `"json"`).
+#[pyfunction]
+#[pyo3(signature = (state, fmt="binary"))]
+fn encode_cycle_state<'py>(
+    py: Python<'py>,
+    state: &Bound<'_, PyDict>,
+    fmt: &str,
+) -> PyResult<Bound<'py, PyBytes>> {
+    guarded(|| {
+        let st = cycle_state_from_py(state)?;
+        let f = state_format_from_opt(Some(fmt))?.unwrap_or(gekko_rs_core::StateFormat::Binary);
+        let bytes = st.encode(f).map_err(state_err_to_py)?;
+        Ok(PyBytes::new(py, &bytes))
+    })
+}
+
+/// Decode a cycle state from bytes (auto-detects binary `GKST` header vs. JSON).
+#[pyfunction]
+fn decode_cycle_state<'py>(py: Python<'py>, data: &[u8]) -> PyResult<Bound<'py, PyDict>> {
+    guarded(|| {
+        let st = gekko_rs_core::CycleState::decode_auto(data).map_err(state_err_to_py)?;
+        cycle_state_to_py(py, &st)
+    })
+}
+
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = m.py();
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("RAW_SCHEMA_VERSION", RAW_SCHEMA_VERSION)?;
     m.add("IR_SCHEMA_VERSION", gekko_rs_core::IR_SCHEMA_VERSION)?;
+    m.add("STATE_SCHEMA_VERSION", gekko_rs_core::STATE_SCHEMA_VERSION)?;
     m.add("GekkoRustError", py.get_type::<GekkoRustError>())?;
     m.add("ModelError", py.get_type::<ModelError>())?;
     m.add("ParseError", py.get_type::<ParseError>())?;
@@ -2577,5 +2830,9 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(compile_raw, m)?)?;
     m.add_function(wrap_pyfunction!(check_raw, m)?)?;
     m.add_function(wrap_pyfunction!(raw_to_json, m)?)?;
+    m.add_function(wrap_pyfunction!(save_cycle_state, m)?)?;
+    m.add_function(wrap_pyfunction!(load_cycle_state, m)?)?;
+    m.add_function(wrap_pyfunction!(encode_cycle_state, m)?)?;
+    m.add_function(wrap_pyfunction!(decode_cycle_state, m)?)?;
     Ok(())
 }

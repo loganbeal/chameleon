@@ -15,6 +15,7 @@ The result write-back updates GEKKO entities in memory (integration contracts §
 from __future__ import annotations
 
 import math
+import os
 import warnings
 from time import perf_counter
 from typing import Any
@@ -728,15 +729,24 @@ def solve(
     higher_order_tol: float | None = None,
     higher_order_ratio: float | None = None,
     higher_order_warmup: int | None = None,
+    state_file: bool | str | os.PathLike[str] | None = None,
+    state_format: str | None = None,
 ) -> RustSolveResult:
     """Solve the GEKKO model ``m`` in Rust (IMODE 1 to 9) and write the results back.
 
     Equivalent in effect to ``m.solve(disp, debug)``. Never contacts a server; the only files
     it writes are the sensitivity files that ``SENSITIVITY=1`` asks for (IMODE 1 and 3, A-44),
-    in ``m.path``.
+    in ``m.path``, and an optional cycle state file when ``state_file`` is given.
 
     Raises :class:`ModelError` (or a subclass) before solving when the model uses anything
     unsupported, and :class:`SolveError` when the solver does not converge and ``debug >= 1``.
+
+    ``state_file`` enables cross-process MPC/MHE state persistence: pass ``True`` to use
+    ``./<model_name>.gkstate`` (binary by default, or ``.json`` when ``state_format="json"``) in
+    the current working directory, or pass an explicit file path or directory (``.json``
+    automatically selects human-readable JSON). When ``CYCLECOUNT == 0`` and ``COLDSTART == 0``
+    and the file exists, it is loaded before solving (preserving freshly set ``MEAS``, ``SP``,
+    and bounds); after a successful solve, the updated state is written atomically.
 
     ``algorithm`` is ``"filter"`` (the robust method with feasibility restoration, used by
     ``m.solve()``) or ``"interim"`` (the Phase 3 method, kept as an oracle; ADR-0007).
@@ -755,6 +765,17 @@ def solve(
     (limited-memory PSB-HOSU), or ``"fd"``; ``higher_order_gate`` is ``"adaptive"`` (default),
     ``"always"``, ``"residual"`` or ``"ratio"``. ``None`` honours ``m.solver_options``.
     """
+    resolved_state_path: str | None = None
+    if state_file:
+        from .state import default_state_path, load_state
+
+        raw_path = None if state_file is True else state_file
+        resolved_state_path = default_state_path(m, path=raw_path, fmt=state_format)
+        if (
+            int(m.options.__dict__.get("CYCLECOUNT") or 0) == 0
+            and int(m.options.__dict__.get("COLDSTART") or 0) == 0
+        ):
+            load_state(m, path=resolved_state_path, missing_ok=True, fmt=state_format)
     raw = extract(m)
     compiled = _native.compile_raw(raw, "solve")
     _clear_dropped_meas(m)
@@ -857,6 +878,10 @@ def solve(
         # Reset COLDSTART to 0 after a successful cold start (global.rst; A-25).
         if (m.options.__dict__.get("COLDSTART") or 0) >= 1:
             _set_output(m, "COLDSTART", 0)
+        if resolved_state_path is not None:
+            from .state import save_state
+
+            save_state(m, path=resolved_state_path, fmt=state_format)
         if disp:
             print(" Successful solution (gekko_rust)")
     else:
@@ -985,11 +1010,17 @@ def install_extension() -> None:
     orig_eqs = GEKKO.Equations
     native_tier = "tier" in _inspect.signature(orig_eq).parameters
 
-    def solve_(self, disp=True, debug=1, GUI=False, **kwargs):
+    def solve_(self, disp=True, debug=1, GUI=False, state_file=None, state_format=None, **kwargs):
         if _is_rust_solve(self):
             # GEKKO.solve passes only `disp` to solver_extension; intercept here so that
             # `debug` keeps its meaning (the patch adds `debug=` to that call instead).
-            solve(self, disp=disp, debug=debug)
+            solve(
+                self,
+                disp=disp,
+                debug=debug,
+                state_file=state_file,
+                state_format=state_format,
+            )
             return None
         return orig_solve(self, disp=disp, debug=debug, GUI=GUI, **kwargs)
 
@@ -1030,6 +1061,25 @@ def install_extension() -> None:
             out.append(equation_(self, eq, tier=t, weight=w))
         return out
 
+    from .state import (
+        export_state as _export_state,
+        import_state as _import_state,
+        load_state as _load_state,
+        save_state as _save_state,
+    )
+
+    _state_methods = {
+        "save_state": _save_state,
+        "load_state": _load_state,
+        "export_state": _export_state,
+        "import_state": _import_state,
+    }
+    _ORIGINAL["_added_state_methods"] = []
+    for attr_name, fn in _state_methods.items():
+        if not hasattr(GEKKO, attr_name):
+            setattr(GEKKO, attr_name, fn)
+            _ORIGINAL["_added_state_methods"].append(attr_name)
+
     solve_.__doc__ = orig_solve.__doc__
     solve_.__wrapped__ = orig_solve
     solver_extension_.__wrapped__ = orig_ext
@@ -1052,3 +1102,6 @@ def uninstall_extension() -> None:
         GEKKO.solver_extension = _ORIGINAL.pop("solver_extension")
         GEKKO.Equation = _ORIGINAL.pop("Equation")
         GEKKO.Equations = _ORIGINAL.pop("Equations")
+        for attr_name in _ORIGINAL.pop("_added_state_methods", ()):
+            if hasattr(GEKKO, attr_name):
+                delattr(GEKKO, attr_name)

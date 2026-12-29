@@ -26,6 +26,7 @@ pub mod grid_fit;
 pub mod ids;
 pub mod model;
 pub mod reduce;
+pub mod state;
 pub mod table;
 pub mod transcribe;
 
@@ -41,6 +42,10 @@ pub use expr::{BinaryOp, ExprArena, Func, Node, UnaryOp};
 pub use ids::*;
 pub use model::Model;
 pub use reduce::{ReductionOptions, ReductionStats};
+pub use state::{
+    CycleState, EntityState, MeasurementWindowState, SolverWarmStart, StateError, StateFormat,
+    STATE_SCHEMA_VERSION,
+};
 pub use table::{Partials2, Partials3, Table, TableId};
 
 /// IR schema version (see ADR-0006).

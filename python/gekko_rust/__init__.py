@@ -39,6 +39,13 @@ from .solve import (
     solver_options,
     uninstall_extension,
 )
+from .state import (
+    default_state_path,
+    export_state,
+    import_state,
+    load_state,
+    save_state,
+)
 
 __version__ = _native.__version__
 
@@ -55,8 +62,13 @@ __all__ = [
     "UnsupportedGekkoVersion",
     "check",
     "compile_model",
+    "default_state_path",
+    "export_state",
+    "import_state",
     "inspect",
     "install_extension",
+    "load_state",
+    "save_state",
     "solve",
     "solver_options",
     "uninstall_extension",

@@ -2055,7 +2055,13 @@ class GEKKO(object):
 
         from gekko_rust import solve as _rust_solve
 
-        _rust_solve(self, disp=disp, debug=debug)
+        _rust_solve(
+            self,
+            disp=disp,
+            debug=debug,
+            state_file=kwargs.get("state_file"),
+            state_format=kwargs.get("state_format"),
+        )
 
         if self._gui_open:
             self.gui.update()
@@ -2064,6 +2070,30 @@ class GEKKO(object):
             self._gui_open = True
             self.gui = GK_GUI(self._path)
             self.gui.display()
+
+    def save_state(self, path=None, fmt=None):
+        """Atomically save MPC/MHE cycle state to disk (binary default, or JSON)."""
+        from gekko_rust import save_state as _save_state
+
+        return _save_state(self, path=path, fmt=fmt)
+
+    def load_state(self, path=None, missing_ok=True, fmt=None):
+        """Load persisted MPC/MHE cycle state from disk (auto-detects binary vs. JSON)."""
+        from gekko_rust import load_state as _load_state
+
+        return _load_state(self, path=path, missing_ok=missing_ok, fmt=fmt)
+
+    def export_state(self, fmt="binary"):
+        """Serialize cycle state in memory (bytes for binary, str for JSON)."""
+        from gekko_rust import export_state as _export_state
+
+        return _export_state(self, fmt=fmt)
+
+    def import_state(self, data):
+        """Restore cycle state from in-memory bytes, JSON string, or dict."""
+        from gekko_rust import import_state as _import_state
+
+        return _import_state(self, data)
 
     #%% Name matching
     def get_names(self):
