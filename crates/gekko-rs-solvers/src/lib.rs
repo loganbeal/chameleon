@@ -40,7 +40,7 @@ pub use halley::{
 };
 pub use ipm::{
     solve, solve_from, Algorithm, IterationRecord, LinearSolver, MuStrategy, SolveOptions,
-    SolveReport, SolveStatus,
+    SolveReport, SolveStatus, WarmStart,
 };
 pub use nlp::{ModelNlp, Nlp, RestorationNlp};
 pub use tiered::{

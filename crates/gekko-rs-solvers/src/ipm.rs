@@ -21,6 +21,20 @@ use gekko_rs_linalg::{DenseMatrix, Ldlt, LinalgError};
 use crate::bfgs::HessianApproximation;
 use crate::halley::{HigherOrderGate, HigherOrderStats, StepMethod, ThirdOrderSource};
 
+/// Primal-dual warm-start data (multipliers and optional barrier parameter) carried from a
+/// previous solve, shifted across the horizon when cycling.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WarmStart {
+    /// Initial constraint multipliers `λ` (length `<= m`).
+    pub lambda: Vec<f64>,
+    /// Initial variable lower-bound multipliers `z_L` (length `<= n`).
+    pub z_lower: Vec<f64>,
+    /// Initial variable upper-bound multipliers `z_U` (length `<= n`).
+    pub z_upper: Vec<f64>,
+    /// Optional initial barrier parameter `μ₀` (defaults to `1e-4` when `None`).
+    pub mu: Option<f64>,
+}
+
 /// Solver options (GEKKO option names in parentheses).
 #[derive(Clone, Debug)]
 pub struct SolveOptions {
@@ -53,6 +67,9 @@ pub struct SolveOptions {
     /// receding-horizon MPC cycling and multi-stage solves. `None` uses the standard cold-start
     /// `μ₀ = 0.1`.
     pub warm_start_mu: Option<f64>,
+    /// Optional primal-dual multiplier warm start (shifted from a previous MPC/MHE cycle). If a
+    /// warm-started solve fails, the filter solver automatically retries cold from the same `x0`.
+    pub warm_start: Option<WarmStart>,
     /// Options for DMC tiered constraint priorities ("give-up order") when the model contains
     /// soft constraints (`Constraint::priority >= Some(1)`).
     pub tier_options: crate::tiered::TierOptions,
@@ -119,6 +136,7 @@ impl Default for SolveOptions {
             domain_guard_options: DomainGuardOptions::default(),
             reduction_options: ReductionOptions::default(),
             warm_start_mu: None,
+            warm_start: None,
             tier_options: crate::tiered::TierOptions::default(),
             step_method: StepMethod::default(),
             third_order: ThirdOrderSource::default(),

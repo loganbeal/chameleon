@@ -39,6 +39,8 @@ MEAS_WINDOWS_ATTR = "_gekko_rust_meas"
 REF_STARTS_ATTR = "_gekko_rust_tr"
 #: Attribute where it keeps each CV's default set point, frozen on the first solve (A-45).
 CV_SET_POINTS_ATTR = "_gekko_rust_sp"
+#: Attribute where it keeps the previous cycle's collocation-node solution and dual multipliers.
+WARM_START_ATTR = "_gekko_rust_warm"
 
 
 def check_gekko_version() -> str:
@@ -313,7 +315,16 @@ def extract(m: Any, errors: list[dict] | None = None) -> dict:
         **_measurement_windows(m),
         **_reference_starts(m),
         **_cv_set_points(m),
+        **_warm_start(m),
     }
+
+
+def _warm_start(m: Any) -> dict:
+    # Previous cycle's collocation-node primal values and dual multipliers; left out on first solve.
+    w = m.__dict__.get(WARM_START_ATTR)
+    if not w:
+        return {}
+    return {"warm_start": w}
 
 
 def _measurement_windows(m: Any) -> dict:

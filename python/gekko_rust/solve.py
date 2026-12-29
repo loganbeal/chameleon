@@ -21,7 +21,13 @@ from typing import Any
 
 from . import _native
 from ._native import GekkoRustError, ModelError
-from .model_adapter import CV_SET_POINTS_ATTR, MEAS_WINDOWS_ATTR, REF_STARTS_ATTR, extract
+from .model_adapter import (
+    CV_SET_POINTS_ATTR,
+    MEAS_WINDOWS_ATTR,
+    REF_STARTS_ATTR,
+    WARM_START_ATTR,
+    extract,
+)
 
 #: Iteration log columns (in the order the Rust solver reports them).
 LOG_COLUMNS = (
@@ -76,6 +82,7 @@ class RustSolveResult:
         self.dual_infeasibility: float = report["dual_infeasibility"]
         self.complementarity: float = report["complementarity"]
         self.scaled_error: float = report["scaled_error"]
+        self.mu: float = float(report.get("mu", 0.0))
         self.domain_guards: int = int(report.get("domain_guards", 0))
         self.released_equations: list = list(report.get("released_equations", []))
         self.reduction_stats: dict = dict(report.get("reduction_stats", {}))
@@ -694,6 +701,15 @@ def _write_cycle_state(m: Any, compiled: Any, res: RustSolveResult) -> None:
         m.__dict__[REF_STARTS_ATTR] = starts
     else:
         m.__dict__.pop(REF_STARTS_ATTR, None)
+    m.__dict__[WARM_START_ATTR] = {
+        "collocation_nodes": dict(res.collocation_trajectories),
+        "collocation_derivatives": dict(res.collocation_derivatives),
+        "x": list(res.x),
+        "lambda": list(res.lambda_),
+        "z_lower": list(res.z_lower),
+        "z_upper": list(res.z_upper),
+        "mu": res.mu,
+    }
 
 
 def solve(

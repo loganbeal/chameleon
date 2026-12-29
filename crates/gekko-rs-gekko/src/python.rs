@@ -466,6 +466,40 @@ fn raw_from_py(d: &Bound<'_, PyDict>) -> PyResult<RawModel> {
             Some(f) if !f.is_none() => f.extract()?,
             _ => BTreeMap::new(),
         },
+        warm_start: match d.get_item("warm_start")? {
+            Some(f) if !f.is_none() => Some(raw_warm_start(&f)?),
+            _ => None,
+        },
+    })
+}
+
+/// Optional previous-cycle collocation & dual warm-start dictionary.
+fn raw_warm_start(f: &Bound<'_, PyAny>) -> PyResult<crate::raw::RawWarmStart> {
+    let d = f.downcast::<PyDict>()?;
+    let opt_vec = |k: &str| -> PyResult<Vec<f64>> {
+        match d.get_item(k)? {
+            Some(v) if !v.is_none() => v.extract(),
+            _ => Ok(Vec::new()),
+        }
+    };
+    let opt_map = |k: &str| -> PyResult<BTreeMap<String, Vec<f64>>> {
+        match d.get_item(k)? {
+            Some(v) if !v.is_none() => v.extract(),
+            _ => Ok(BTreeMap::new()),
+        }
+    };
+    let mu = match d.get_item("mu")? {
+        Some(v) if !v.is_none() => Some(v.extract::<f64>()?),
+        _ => None,
+    };
+    Ok(crate::raw::RawWarmStart {
+        collocation_nodes: opt_map("collocation_nodes")?,
+        collocation_derivatives: opt_map("collocation_derivatives")?,
+        x: opt_vec("x")?,
+        lambda: opt_vec("lambda")?,
+        z_lower: opt_vec("z_lower")?,
+        z_upper: opt_vec("z_upper")?,
+        mu,
     })
 }
 
@@ -533,6 +567,8 @@ pub struct PyCompiledModel {
     notes: Vec<String>,
     /// Original GEKKO IMODE (1..=9).
     imode: i64,
+    /// Shifted primal-dual warm start from the previous cycle (applied when COLDSTART == 0).
+    warm_start: Option<gekko_rs_solvers::WarmStart>,
 }
 
 /// How an IMODE 8 or 9 model is solved by shooting.
@@ -1544,6 +1580,7 @@ impl PyCompiledModel {
         higher_order_warmup: Option<usize>,
     ) -> PyResult<Bound<'py, PyDict>> {
         guarded(|| {
+            let x_override = x.is_some();
             let (x, p) = self.point(x, p);
             if x.len() != self.x0.len() || p.len() != self.p0.len() {
                 return Err(PyValueError::new_err(format!(
@@ -1735,6 +1772,11 @@ impl PyCompiledModel {
                 domain_guard_options: self.dmc.domain_guard_options,
                 reduction_options: self.dmc.model_reduce,
                 warm_start_mu: self.dmc.warm_start_mu,
+                warm_start: if x_override {
+                    None
+                } else {
+                    self.warm_start.clone()
+                },
                 tier_options: self.dmc.tier_options.clone(),
                 step_method,
                 third_order,
@@ -1822,6 +1864,7 @@ impl PyCompiledModel {
             d.set_item("dual_infeasibility", r.dual_infeasibility)?;
             d.set_item("complementarity", r.complementarity)?;
             d.set_item("scaled_error", r.scaled_error)?;
+            d.set_item("mu", r.mu)?;
             d.set_item("solve_time", r.solve_time)?;
             d.set_item("domain_guards", r.domain_guards)?;
             d.set_item("reduction_stats", self.reduction_stats(py)?)?;
@@ -2317,7 +2360,8 @@ fn compile_raw(
             }
             (t.model, Some(d))
         };
-        let x0 = match seq_x0 {
+        let has_seq_x0 = seq_x0.is_some();
+        let mut x0 = match seq_x0 {
             Some(x) => x,
             None => model
                 .initial_point()
@@ -2326,6 +2370,141 @@ fn compile_raw(
         let p0 = model
             .parameter_point()
             .ok_or_else(|| InternalError::new_err("non-scalar parameters"))?;
+        let mut warm_start: Option<gekko_rs_solvers::WarmStart> = None;
+        let cycle_count = raw
+            .global_options
+            .get("CYCLECOUNT")
+            .and_then(crate::raw::OptionValue::as_f64)
+            .unwrap_or(0.0);
+        if cold_start(&raw) == 0
+            && !has_seq_x0
+            && cycle_count >= 1.0
+            && shooting.is_none()
+            && ocp.is_none()
+        {
+            if let Some(ws) = &raw.warm_start {
+                let shift = if [1, 2, 3].contains(&imode(&raw)) {
+                    0
+                } else {
+                    raw.global_options
+                        .get("TIME_SHIFT")
+                        .and_then(crate::raw::OptionValue::as_f64)
+                        .unwrap_or(1.0)
+                        .max(0.0) as usize
+                };
+                let max_step = dynamic
+                    .as_ref()
+                    .map_or(0, |d| d.time.len().saturating_sub(1));
+                let changed: std::collections::HashSet<&str> = raw
+                    .parameters
+                    .iter()
+                    .chain(&raw.variables)
+                    .filter(|e| e.change != RawChange::Unchanged)
+                    .map(|e| e.name.as_str())
+                    .collect();
+                let mut seeded = vec![false; x0.len()];
+                if let Some(dy) = &dynamic {
+                    for (name, ix) in &dy.collocation_variables {
+                        if changed.contains(name.as_str()) {
+                            continue;
+                        }
+                        if let Some(prev) = ws.collocation_nodes.get(name) {
+                            if prev.len() == ix.len() && !ix.is_empty() {
+                                let shifted = gekko_rs_core::transcribe::shift_collocation_nodes(
+                                    prev, shift, dy.nodes, x0[ix[0]],
+                                );
+                                for (&idx, &val) in ix.iter().zip(&shifted).skip(1) {
+                                    let v = &model.variables.as_slice()[idx];
+                                    if v.lower < v.upper && val.is_finite() {
+                                        x0[idx] = val.clamp(v.lower, v.upper);
+                                        seeded[idx] = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for (name, ix) in &dy.derivative_nodes {
+                        if changed.contains(name.as_str()) {
+                            continue;
+                        }
+                        if let Some(prev) = ws.collocation_derivatives.get(name) {
+                            if prev.len() == ix.len() {
+                                let shifted =
+                                    gekko_rs_core::transcribe::shift_collocation_derivatives(
+                                        prev, shift, dy.nodes,
+                                    );
+                                for (&idx, &val) in ix.iter().zip(&shifted) {
+                                    let v = &model.variables.as_slice()[idx];
+                                    if v.lower < v.upper && val.is_finite() {
+                                        x0[idx] = val.clamp(v.lower, v.upper);
+                                        seeded[idx] = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let var_names: Vec<String> =
+                    model.variables.values().map(|v| v.name.clone()).collect();
+                let con_labels: Vec<String> = model
+                    .constraints
+                    .values()
+                    .map(|c| c.origin.label.clone())
+                    .collect();
+                if changed.is_empty() && ws.x.len() == x0.len() {
+                    if let Some(shifted_x) = gekko_rs_core::transcribe::shift_horizon_vector(
+                        &var_names, &ws.x, shift, max_step,
+                    ) {
+                        for (idx, (&val, v)) in
+                            shifted_x.iter().zip(model.variables.values()).enumerate()
+                        {
+                            if !seeded[idx]
+                                && v.lower < v.upper
+                                && !v.name.ends_with("[0]")
+                                && val.is_finite()
+                            {
+                                x0[idx] = val.clamp(v.lower, v.upper);
+                            }
+                        }
+                    }
+                }
+                if changed.is_empty()
+                    && model.integers.is_empty()
+                    && nlp_starts <= 1
+                    && ws.lambda.len() == con_labels.len()
+                    && ws.z_lower.len() == var_names.len()
+                    && ws.z_upper.len() == var_names.len()
+                {
+                    if let (Some(lam), Some(zl), Some(zu)) = (
+                        gekko_rs_core::transcribe::shift_horizon_vector(
+                            &con_labels,
+                            &ws.lambda,
+                            shift,
+                            max_step,
+                        ),
+                        gekko_rs_core::transcribe::shift_horizon_vector(
+                            &var_names,
+                            &ws.z_lower,
+                            shift,
+                            max_step,
+                        ),
+                        gekko_rs_core::transcribe::shift_horizon_vector(
+                            &var_names,
+                            &ws.z_upper,
+                            shift,
+                            max_step,
+                        ),
+                    ) {
+                        warm_start = Some(gekko_rs_solvers::WarmStart {
+                            lambda: lam,
+                            z_lower: zl,
+                            z_upper: zu,
+                            mu: dmc.warm_start_mu.or(Some(1e-4)),
+                        });
+                    }
+                }
+            }
+        }
         let inner = CompiledModel::new_with_options(model, dmc.model_reduce)
             .map_err(|e| model_error_to_py(py, &e))?;
         Ok(PyCompiledModel {
@@ -2345,6 +2524,7 @@ fn compile_raw(
             higher_order,
             notes,
             imode: shoot_imode,
+            warm_start,
         })
     })
 }

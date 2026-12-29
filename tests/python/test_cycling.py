@@ -311,3 +311,52 @@ def test_square_simulation_stops_when_feasible(isolated_solve):
     assert res.primal_infeasibility <= 1e-6
     assert x.value[-1] == pytest.approx(np.exp(-1.0), rel=1e-2)
     isolated_solve.assert_clean(m)
+
+
+def test_collocation_and_dual_warm_start_speeds_up_nonlinear_mpc(isolated_solve, ext):
+    # Nonlinear MPC with NODES=3: warm-starting interior collocation nodes, derivatives, and
+    # duals across sequential cycles reaches the exact same optimum in fewer iterations than
+    # solving from a cold start (COLDSTART=0 vs cleared warm state).
+    def build_model():
+        m = GEKKO(remote=False)
+        m.time = np.linspace(0.0, 4.0, 17)
+        u = m.MV(value=0.0, lb=-3.0, ub=3.0)
+        u.STATUS = 1
+        u.DCOST = 0.05
+        u.FSTATUS = 0
+        x = m.CV(value=0.0)
+        x.STATUS = 1
+        x.SP = 1.5
+        x.WSP = 10.0
+        x.FSTATUS = 1
+        m.Equation(x.dt() == -0.5 * x - 0.2 * x**3 + u)
+        m.options.IMODE = 6
+        m.options.NODES = 3
+        m.options.CV_TYPE = 2
+        m.options.SOLVER_EXTENSION = "RUST"
+        return m, u, x
+
+    m_warm, u_warm, x_warm = build_model()
+    m_cold, u_cold, x_cold = build_model()
+
+    m_warm.solve(disp=False)
+    m_cold.solve(disp=False)
+
+    # Cycle 2 with a small measurement update: warm model keeps collocation + dual warm start;
+    # cold model clears warm-start metadata while keeping the same shifted grid values.
+    meas = x_warm.value[1] + 0.02
+    x_warm.MEAS = meas
+    x_cold.MEAS = meas
+    m_cold.__dict__.pop("_gekko_rust_warm", None)
+
+    m_warm.solve(disp=False)
+    m_cold.solve(disp=False)
+
+    assert m_warm._rust_result.success
+    assert m_cold._rust_result.success
+    assert m_warm.options.OBJFCNVAL == pytest.approx(m_cold.options.OBJFCNVAL, rel=1e-5, abs=1e-6)
+    assert list(u_warm.value) == pytest.approx(list(u_cold.value), abs=1e-4)
+    assert list(x_warm.value) == pytest.approx(list(x_cold.value), abs=1e-4)
+    assert m_warm._rust_result.iterations <= m_cold._rust_result.iterations
+    isolated_solve.assert_clean(m_warm)
+    isolated_solve.assert_clean(m_cold)

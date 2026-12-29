@@ -82,6 +82,105 @@ pub fn collocation_time(time: &[f64], nodes: usize) -> Option<Vec<f64>> {
     Some(out)
 }
 
+/// Split a transcribed variable or constraint label ending in `[k]` or `[k.j]` into
+/// `(prefix, k, subnode_suffix)` (e.g. `"x[2.1]"` -> `("x", 2, ".1")`,
+/// `"equation 1 [3]"` -> `("equation 1 ", 3, "")`).
+pub fn split_horizon_tag(label: &str) -> Option<(&str, usize, &str)> {
+    let body = label.strip_suffix(']')?;
+    let open = body.rfind('[')?;
+    let prefix = &body[..open];
+    let inner = &body[open + 1..];
+    if let Some((ks, sub)) = inner.split_once('.') {
+        let k = ks.parse::<usize>().ok()?;
+        let suffix = &body[open + 1 + ks.len()..];
+        if sub.is_empty() || !sub.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        Some((prefix, k, suffix))
+    } else {
+        let k = inner.parse::<usize>().ok()?;
+        Some((prefix, k, ""))
+    }
+}
+
+/// Shift a vector of transcribed values (primal or dual) by `shift` intervals toward `t_0`
+/// using the `[k]` / `[k.j]` horizon tags in `names`, clamping at `max_step` on the tail.
+///
+/// Entries without a horizon tag (steady-state variables/constraints or global FVs) are kept in
+/// place. Returns `None` if `names.len() != prev_values.len()`.
+pub fn shift_horizon_vector(
+    names: &[String],
+    prev_values: &[f64],
+    shift: usize,
+    max_step: usize,
+) -> Option<Vec<f64>> {
+    if names.len() != prev_values.len() {
+        return None;
+    }
+    if shift == 0 || max_step == 0 {
+        return Some(prev_values.to_vec());
+    }
+    let mut by_name: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::with_capacity(names.len());
+    for (i, n) in names.iter().enumerate() {
+        by_name.insert(n.as_str(), i);
+    }
+    let mut out = Vec::with_capacity(prev_values.len());
+    let mut scratch = String::new();
+    for (i, name) in names.iter().enumerate() {
+        if let Some((prefix, k, suffix)) = split_horizon_tag(name) {
+            let src_k = if k == 0 { 0 } else { (k + shift).min(max_step) };
+            scratch.clear();
+            use std::fmt::Write;
+            let _ = write!(&mut scratch, "{prefix}[{src_k}{suffix}]");
+            if let Some(&src_idx) = by_name.get(scratch.as_str()) {
+                out.push(prev_values[src_idx]);
+                continue;
+            }
+        }
+        out.push(prev_values[i]);
+    }
+    Some(out)
+}
+
+/// Shift a per-entity collocation trajectory (length `1 + N * (nodes - 1)`) by `shift` intervals
+/// toward `t_0`, keeping `t_0` at `new_t0` and repeating the final grid value on the tail.
+pub fn shift_collocation_nodes(prev: &[f64], shift: usize, nodes: usize, new_t0: f64) -> Vec<f64> {
+    if prev.is_empty() {
+        return Vec::new();
+    }
+    let m = nodes.max(2) - 1;
+    let off = shift.saturating_mul(m);
+    let last = *prev.last().unwrap_or(&new_t0);
+    let mut out = Vec::with_capacity(prev.len());
+    out.push(new_t0);
+    for i in 1..prev.len() {
+        let src = i.saturating_add(off);
+        out.push(if src < prev.len() { prev[src] } else { last });
+    }
+    out
+}
+
+/// Shift a per-entity derivative trajectory (length `N * (nodes - 1)`, nodes after `t_0`) by
+/// `shift` intervals toward `t_0`, setting newly appended tail intervals to `0.0`.
+pub fn shift_collocation_derivatives(prev: &[f64], shift: usize, nodes: usize) -> Vec<f64> {
+    if prev.is_empty() {
+        return Vec::new();
+    }
+    let m = nodes.max(2) - 1;
+    let off = shift.saturating_mul(m);
+    (0..prev.len())
+        .map(|i| {
+            let src = i.saturating_add(off);
+            if src < prev.len() {
+                prev[src]
+            } else {
+                0.0
+            }
+        })
+        .collect()
+}
+
 /// Where a value with MV_TYPE = 1 is interpolated inside an interval: the Gauss–Lobatto points
 /// rounded to three decimals (0.276 and 0.724 for `NODES = 4`), not the exact points the
 /// collocation matrix uses (A-49; checked with
@@ -514,6 +613,7 @@ pub fn transcribe(src: &Model, time: &[f64], nodes: usize) -> Result<Transcripti
     let mut at_grid: Vec<Vec<VariableId>> = vec![Vec::with_capacity(np); nv];
     let mut node_var: Vec<Vec<Vec<VariableId>>> = vec![Vec::new(); nv];
     let mut node_der: Vec<Vec<Vec<Option<VariableId>>>> = vec![Vec::new(); nv];
+    let tau_lob = lobatto_points(nodes).expect("checked by collocation_matrix");
     for (i, (_, v)) in src.variables.iter().enumerate() {
         let lo = v.lower.is_finite().then_some(v.lower);
         let hi = v.upper.is_finite().then_some(v.upper);
@@ -527,12 +627,15 @@ pub fn transcribe(src: &Model, time: &[f64], nodes: usize) -> Result<Transcripti
             let mut xs = Vec::with_capacity(m);
             let mut ds = Vec::with_capacity(m);
             for j in 0..m {
-                let name = if j + 1 == m {
-                    format!("{}[{k}]", v.name)
+                let (name, init_val) = if j + 1 == m {
+                    (format!("{}[{k}]", v.name), vk)
                 } else {
-                    format!("{}[{k}.{}]", v.name, j + 1)
+                    let interp = vprev + tau_lob[j + 1] * (vk - vprev);
+                    let interp = lo.map_or(interp, |l| interp.max(l));
+                    let interp = hi.map_or(interp, |u| interp.min(u));
+                    (format!("{}[{k}.{}]", v.name, j + 1), interp)
                 };
-                xs.push(b.variable(name, vk, lo, hi));
+                xs.push(b.variable(name, init_val, lo, hi));
                 ds.push((v.kind == VariableKind::Differential).then(|| {
                     b.variable(
                         format!("${}[{k}.{}]", v.name, j + 1),
@@ -3007,5 +3110,35 @@ mod tests {
         assert_eq!(t.references[0][0][0], 0.25);
         assert_eq!(t.references[0][1][0], 0.5);
         assert_eq!(t.references[0][2][0], -0.5);
+    }
+
+    #[test]
+    fn collocation_time_and_horizon_shifting() {
+        let ct = collocation_time(&[0.0, 1.0, 3.0], 3).unwrap();
+        assert_eq!(ct, vec![0.0, 0.5, 1.0, 2.0, 3.0]);
+        assert_eq!(split_horizon_tag("x[2.1]"), Some(("x", 2, ".1")));
+        assert_eq!(
+            split_horizon_tag("equation 1 [3]"),
+            Some(("equation 1 ", 3, ""))
+        );
+        assert_eq!(split_horizon_tag("plain"), None);
+
+        let names: Vec<String> = vec![
+            "x[0]".into(),
+            "x[1.1]".into(),
+            "x[1]".into(),
+            "x[2.1]".into(),
+            "x[2]".into(),
+            "p".into(),
+        ];
+        let prev = vec![10.0, 11.0, 12.0, 21.0, 22.0, 99.0];
+        let shifted = shift_horizon_vector(&names, &prev, 1, 2).unwrap();
+        assert_eq!(shifted, vec![10.0, 21.0, 22.0, 21.0, 22.0, 99.0]);
+
+        let cn = shift_collocation_nodes(&[0.0, 1.0, 2.0, 3.0, 4.0], 1, 3, 2.5);
+        assert_eq!(cn, vec![2.5, 3.0, 4.0, 4.0, 4.0]);
+
+        let cd = shift_collocation_derivatives(&[1.0, 2.0, 3.0, 4.0], 1, 3);
+        assert_eq!(cd, vec![3.0, 4.0, 0.0, 0.0]);
     }
 }

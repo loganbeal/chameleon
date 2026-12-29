@@ -284,6 +284,10 @@ pub struct RawModel {
     /// (A-45). A CV missing here takes it from its current VALUE.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub cv_set_points: BTreeMap<String, f64>,
+    /// Previous cycle's full collocation-node primal solution and dual multipliers, carried
+    /// between solves (in memory or loaded from a persisted state file) for warm-starting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warm_start: Option<RawWarmStart>,
 }
 
 /// The IMODE 5 state kept for one measured CV between solves (A-26, A-27): one entry per
@@ -297,6 +301,33 @@ pub struct RawWindow {
     pub prior: Vec<f64>,
     /// The CV's solution at every node.
     pub solution: Vec<f64>,
+}
+
+/// Primal collocation and dual multiplier state carried from the previous solve for warm-starting
+/// the next cycle (shifted by `TIME_SHIFT`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RawWarmStart {
+    /// Per-variable collocation node trajectories (`1 + N * (NODES - 1)` entries).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub collocation_nodes: BTreeMap<String, Vec<f64>>,
+    /// Per-variable derivative collocation trajectories (`N * (NODES - 1)` entries after `t_0`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub collocation_derivatives: BTreeMap<String, Vec<f64>>,
+    /// Full primal vector of the previous transcribed solve (for internal slacks/auxiliaries).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub x: Vec<f64>,
+    /// Constraint multipliers `λ` of the previous solve.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lambda: Vec<f64>,
+    /// Variable lower-bound multipliers `z_L` of the previous solve.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub z_lower: Vec<f64>,
+    /// Variable upper-bound multipliers `z_U` of the previous solve.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub z_upper: Vec<f64>,
+    /// Final barrier parameter `μ` of the previous solve (optional).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mu: Option<f64>,
 }
 
 #[cfg(test)]

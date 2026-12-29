@@ -2730,14 +2730,49 @@ pub fn solve(
     p: &[f64],
     opts: &SolveOptions,
 ) -> Result<SolveReport, ModelError> {
-    penalty_rounds(
+    let mut r = penalty_rounds(
         d,
         x0,
         p,
         opts,
         |r| r,
         |x, warm, o, rho| solve_once(d, x, p, o, rho, warm),
-    )
+    )?;
+    // If a caller-supplied dual warm start failed (not TimeLimit), retry once cold from the same
+    // primal x0 so cross-cycle warm-starting can only help and never break convergence.
+    if opts.warm_start.is_some()
+        && !r.status.is_success()
+        && !matches!(r.status, SolveStatus::TimeLimit)
+        && r.iterations < opts.max_iter
+        && r.solve_time < opts.max_time
+    {
+        let mut cold_opts = opts.clone();
+        cold_opts.warm_start = None;
+        cold_opts.warm_start_mu = None;
+        cold_opts.max_iter = opts.max_iter.saturating_sub(r.iterations);
+        cold_opts.max_time = (opts.max_time - r.solve_time).max(1e-9);
+        let mut r2 = penalty_rounds(
+            d,
+            x0,
+            p,
+            &cold_opts,
+            |r| r,
+            |x, warm, o, rho| solve_once(d, x, p, o, rho, warm),
+        )?;
+        let prev_iters = r.iterations;
+        let mut combined_log = std::mem::take(&mut r.log);
+        for mut rec in std::mem::take(&mut r2.log) {
+            rec.iter += prev_iters;
+            combined_log.push(rec);
+        }
+        r2.log = combined_log;
+        r2.iterations += prev_iters;
+        r2.solve_time += r.solve_time;
+        r2.halley_stats.attempted += r.halley_stats.attempted;
+        r2.halley_stats.accepted += r.halley_stats.accepted;
+        r = r2;
+    }
+    Ok(r)
 }
 
 /// The penalty loop of [`solve`] around `round(x, opts, ρ)`, which solves the model (or an NLP
@@ -3002,6 +3037,27 @@ fn solve_once(
     let start = Instant::now();
     let mut nlp = ModelNlp::new(d, p, x0)?;
     let mut z = nlp.initial();
+    // For a caller-supplied cross-cycle WarmStart (opts.warm_start), inspect initial primal
+    // infeasibility before committing to small μ₀ and tight bound pushes: if a large disturbance
+    // or setpoint jump shifted the active set (init_pr > 1e-2), keep the warm primal x0 but start
+    // duals cold so the barrier solver does not get trapped against stale active bounds.
+    let mut ws_init_pr = f64::INFINITY;
+    let ws_struct_ok = warm.is_none()
+        && opts.warm_start.as_ref().is_some_and(|ws| {
+            ws.z_lower.len() <= nlp.nx
+                && ws.z_upper.len() <= nlp.nx
+                && ws.lambda.len() <= nlp.m()
+                && ws.z_lower.iter().all(|v| v.is_finite())
+                && ws.z_upper.iter().all(|v| v.is_finite())
+                && ws.lambda.iter().all(|v| v.is_finite())
+        });
+    if ws_struct_ok {
+        let mut g0_init = vec![0.0; nlp.m()];
+        if nlp.constraints(&z, &mut g0_init).is_ok() {
+            ws_init_pr = inf_norm(&g0_init);
+        }
+    }
+    let ws_valid = ws_struct_ok && ws_init_pr <= 1e-2;
     if warm.is_some() || opts.warm_start_mu.is_some() {
         push_inside_by(
             &mut z,
@@ -3010,6 +3066,9 @@ fn solve_once(
             WARM_BOUND_PUSH,
             WARM_BOUND_PUSH,
         );
+    } else if ws_valid {
+        // IPOPT warm_start_bound_push = 1e-3 (relaxed vs 1e-9 used for exact penalty rounds).
+        push_inside_by(&mut z, nlp.lower(), nlp.upper(), 1e-3, 1e-3);
     } else {
         push_inside(&mut z, nlp.lower(), nlp.upper());
     }
@@ -3034,27 +3093,62 @@ fn solve_once(
         .iter()
         .map(|v| if v.is_finite() { 1.0 } else { 0.0 })
         .collect();
-    // Warm start (review O-05): multipliers of the previous round, in this round's objective
-    // scale, kept at least μ₀/gap so that the start is well centred.
+    // Warm start (review O-05 & cross-cycle MPC/MHE): multipliers of the previous round/cycle,
+    // in this round's objective scale, kept at least μ₀/gap so that the start is well centred.
+    struct DualSeed<'a> {
+        lam: &'a [f64],
+        zl: &'a [f64],
+        zu: &'a [f64],
+        mu: f64,
+    }
     let mut lambda0 = None;
     let mut mu0 = opts.warm_start_mu.unwrap_or(MU0);
-    if let Some(w) = warm {
+    let dual_seed = if let Some(w) = warm {
+        Some(DualSeed {
+            lam: &w.lambda,
+            zl: &w.z_lower,
+            zu: &w.z_upper,
+            mu: WARM_MU0,
+        })
+    } else if ws_valid {
+        opts.warm_start.as_ref().map(|ws| DualSeed {
+            lam: ws.lambda.as_slice(),
+            zl: ws.z_lower.as_slice(),
+            zu: ws.z_upper.as_slice(),
+            mu: opts
+                .warm_start_mu
+                .or(ws.mu)
+                .unwrap_or(1e-4)
+                .max(ws_init_pr * 0.1)
+                .clamp(1e-6, 1e-2),
+        })
+    } else {
+        None
+    };
+    if let Some(DualSeed {
+        lam: w_lam,
+        zl: w_zl,
+        zu: w_zu,
+        mu: w_mu,
+    }) = dual_seed
+    {
         let os = nlp.obj_scale;
         let (lo, hi) = (nlp.lower().to_vec(), nlp.upper().to_vec());
-        mu0 = WARM_MU0;
+        mu0 = w_mu;
         let floor = |gap: f64| mu0 / gap.max(f64::MIN_POSITIVE);
+        let mult_cap = 1e6;
         for (k, &i) in nlp.free.iter().enumerate() {
-            if lo[k].is_finite() {
-                vl[k] = (w.z_lower[i] * os).max(floor(z[k] - lo[k]));
+            if i < w_zl.len() && lo[k].is_finite() {
+                vl[k] = (w_zl[i] * os).clamp(0.0, mult_cap).max(floor(z[k] - lo[k]));
             }
-            if hi[k].is_finite() {
-                vu[k] = (w.z_upper[i] * os).max(floor(hi[k] - z[k]));
+            if i < w_zu.len() && hi[k].is_finite() {
+                vu[k] = (w_zu[i] * os).clamp(0.0, mult_cap).max(floor(hi[k] - z[k]));
             }
         }
         // A slack s_r of row r (residual c_r − s_r) has stationarity −λ_r − v_L + v_U = 0.
         for (r, slack) in nlp.slack_of.iter().enumerate() {
             if let Some(k) = *slack {
-                let l = w.lambda.get(r).copied().unwrap_or(0.0) * os;
+                let l = (w_lam.get(r).copied().unwrap_or(0.0) * os).clamp(-mult_cap, mult_cap);
                 if lo[k].is_finite() {
                     vl[k] = (-l).max(0.0).max(floor(z[k] - lo[k]));
                 }
@@ -3063,8 +3157,12 @@ fn solve_once(
                 }
             }
         }
-        if w.lambda.len() == nlp.m() {
-            lambda0 = Some(w.lambda.iter().map(|v| v * os).collect());
+        if !w_lam.is_empty() && w_lam.len() <= nlp.m() {
+            let mut l0 = vec![0.0; nlp.m()];
+            for (dst, &src) in l0.iter_mut().zip(w_lam.iter()) {
+                *dst = (src * os).clamp(-mult_cap, mult_cap);
+            }
+            lambda0 = Some(l0);
         }
     }
     let mut ctx = Ctx {
