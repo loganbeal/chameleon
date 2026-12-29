@@ -162,7 +162,24 @@ an unchanged array of another length gives an FV its one value on every row and 
 value as a guess, and a CV gets no measurements. On `test_regression.py` call 2, the 100
 predictions match the network evaluated directly in NumPy, with objective 0 (no measurement terms).
 
+## Fractional `FSTATUS`, warm-starting, and cross-process persistence
+
+- **Fractional `FSTATUS` (`0 <= FSTATUS <= 1`):**
+  - Controlled `CV` (IMODE 6, `STATUS=1`): `BIAS = FSTATUS * (MEAS - y(t_0)) + (1 - FSTATUS) * prev_BIAS`.
+  - Uncontrolled `CV` (IMODE 6, `STATUS=0`) and `MV`/`FV` with `MEAS`: `FSTATUS * MEAS + (1 - FSTATUS) * prior`.
+  - `CV` in estimation modes (IMODE 2, 5): scales `WMEAS` by `FSTATUS` (while keeping `WMODEL` active).
+  - Values outside `[0, 1]` or non-finite values are rejected before solving.
+- **Collocation-node and primal-dual warm-starting:** on `CYCLECOUNT >= 1` (`COLDSTART == 0`),
+  interior collocation nodes, derivatives, `x`, `lambda`, `z_lower`, `z_upper`, and `mu` are
+  horizon-shifted by `TIME_SHIFT` intervals and passed to `gekko_rs_solvers::WarmStart` with an
+  adaptive primal-feasibility gate and automatic cold-start fallback.
+- **Cross-process persistence:** `gekko_rs_core::state::CycleState` persists grid values,
+  `BIAS`, `TR_INIT=1` starts, MHE measurement windows (with `NaN` preserved), collocation nodes,
+  and primal-dual warm starts in either binary `.gkstate` (default, `GKST` magic + 64-bit FNV-1a
+  checksum) or JSON `.json` format via `m.solve(state_file=...)` or `save_state()`/`load_state()`
+  ([guide](../guide/mpc-state-persistence.md)).
+
 ## Not supported yet (rejected before solving)
 
-`EV_TYPE = 3`, fractional `FSTATUS`, `PSTATUS ≠ 1`, MEAS in steady-state modes, on an SV, on an FV
+`EV_TYPE = 3`, `PSTATUS ≠ 1`, MEAS in steady-state modes, on an SV, on an FV
 decision or on an IMODE 5 MV decision, and IMODE 7–9 by shooting ([shooting.md](shooting.md)).

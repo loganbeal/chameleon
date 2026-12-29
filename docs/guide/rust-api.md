@@ -257,6 +257,7 @@ is a non-success `SolveStatus` inside the report, so always check `status`.
 | `domain_guard_options` | `DomainGuardOptions` | `default()` | Controls `guard_overflow`, `overflow_limit`, and `sqrt_reformulation` (`BoundGuard` or `SmoothAux`) |
 | `reduction_options` | `ReductionOptions` | `default()` | Mathematical tape reduction options used when compiling transformed subproblems (set to `ReductionOptions::disabled()` to turn off) |
 | `warm_start_mu` | `Option<f64>` | `None` | Optional warm-start initial barrier parameter `μ₀` for receding-horizon MPC |
+| `warm_start` | `Option<WarmStart>` | `None` | Optional primal-dual warm start (`lambda`, `z_lower`, `z_upper`, `mu`) with adaptive primal-feasibility gating and automatic cold-start fallback |
 | `tier_options` | `TierOptions` | `default()` | Tiered constraint give-up strategy (`TierStrategy`) and automatic fallback policy (`EquationGiveUpPolicy`, default `Off`) |
 
 ### `SolveReport`
@@ -362,7 +363,16 @@ Python frontend is the best-tested way to use them, because it assembles all the
 with a time grid and `nodes` in 2 to 6 (`NODES_RANGE`). The result's `model` is a static
 model: compile it, differentiate it and `solve` it as above. Afterwards
 `transcribe::trajectories(&transcription, &report.x)` returns one trajectory per original
-variable. Further helpers: `lobatto_points`, `collocation_matrix`, `replicate`.
+variable. Further helpers: `lobatto_points`, `collocation_matrix`, `collocation_time`, `replicate`,
+`shift_horizon_vector`, `shift_collocation_nodes`, `shift_collocation_derivatives`.
+
+**Cycle state persistence (`gekko_rs_core::state`).** `CycleState` captures closed-loop MPC/MHE
+state (metadata, per-entity grid trajectories, `BIAS`, `TR_INIT=1` starts, MHE measurement windows,
+collocation nodes/derivatives, and `SolverWarmStart`) and serializes to/from `StateFormat::Binary`
+(`.gkstate` with `GKST` magic header and 64-bit FNV-1a checksum, zero extra dependencies) or
+`StateFormat::Json` (human-readable, `NaN`-preserving, requires the `serde` feature) via
+`CycleState::save_to_file` (atomic temp-file + `fsync` + rename), `CycleState::load_from_file`
+(auto-detecting format), `to_bytes`, and `from_bytes`.
 
 ```rust
 use gekko_rs_autodiff::DiffModel;

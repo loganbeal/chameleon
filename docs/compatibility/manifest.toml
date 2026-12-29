@@ -1010,8 +1010,10 @@ tests = [
   "tests/python/test_cycling.py::test_mhe_window_moves_and_takes_meas",
   "tests/python/test_cycling.py::test_mhe_window_at_interior_nodes",
   "tests/python/test_cycling.py::test_mhe_meas_with_new_values_leaves_newest_point_empty",
+  "tests/python/test_mpc_diagnostics_and_outputs.py::test_fractional_fstatus_blends_mhe_cv_measurement_with_prior",
+  "tests/python/test_state_persistence.py::test_mhe_interior_nodes_and_nans_round_trip_across_restarts",
 ]
-limitations = "Measurement terms at the collocation nodes after t_0 (A-24); cycling keeps the estimation window between solves of the same model in the adapter (A-26, A-27); EV_TYPE 3 and fractional FSTATUS rejected"
+limitations = "Measurement terms at the collocation nodes after t_0 (A-24); cycling keeps the estimation window between solves in memory and via optional state_file persistence (A-26, A-27); supports fractional FSTATUS in [0, 1]; EV_TYPE 3 rejected"
 
 [[feature]]
 id = "imode.7"
@@ -1613,12 +1615,13 @@ limitations = "IMODE 6 (A-18)"
 id = "mv.fstatus"
 category = "mv-option"
 gekko_api = "MV.FSTATUS"
-status = "supported-limited"
+status = "supported"
 target_phase = 6
 tests = [
   "tests/python/test_cycling.py::test_mv_decision_t0_after_a_cycle",
+  "tests/python/test_mpc_diagnostics_and_outputs.py::test_fractional_fstatus_blends_mv_and_fv_measurements",
 ]
-limitations = "FSTATUS 0 or 1; a fractional FSTATUS (partial measurement update) is rejected before solving"
+limitations = "Supports any FSTATUS in [0, 1] (0 = shifted/model, 1 = measurement, fractional = linear blend); values outside [0, 1] rejected"
 
 [[feature]]
 id = "mv.meas"
@@ -1725,25 +1728,31 @@ limitations = "IMODE 6 (A-18)"
 id = "mv.newval"
 category = "mv-option"
 gekko_api = "MV.NEWVAL"
-status = "unsupported"
+status = "supported"
 target_phase = 6
-tests = []
+tests = [
+  "tests/python/test_mpc_diagnostics_and_outputs.py::test_entity_outputs_and_rich_mpc_diagnostics",
+]
 
 [[feature]]
 id = "mv.nxtval"
 category = "mv-option"
 gekko_api = "MV.NXTVAL"
-status = "unsupported"
+status = "supported"
 target_phase = 6
-tests = []
+tests = [
+  "tests/python/test_mpc_diagnostics_and_outputs.py::test_entity_outputs_and_rich_mpc_diagnostics",
+]
 
 [[feature]]
 id = "mv.pred"
 category = "mv-option"
 gekko_api = "MV.PRED"
-status = "unsupported"
+status = "supported"
 target_phase = 6
-tests = []
+tests = [
+  "tests/python/test_mpc_diagnostics_and_outputs.py::test_entity_outputs_and_rich_mpc_diagnostics",
+]
 
 # ======================================================================
 # CV options (spec §11.2)
@@ -1764,13 +1773,15 @@ limitations = "IMODE 6 (A-18)"
 id = "cv.fstatus"
 category = "cv-option"
 gekko_api = "CV.FSTATUS"
-status = "supported-limited"
+status = "supported"
 target_phase = 7
 tests = [
   "tests/python/test_estimation.py::test_imode2_regression_matches_least_squares",
   "tests/python/test_estimation.py::test_imode2_without_decisions_is_a_simulation_per_row",
+  "tests/python/test_mpc_diagnostics_and_outputs.py::test_fractional_fstatus_blends_mhe_cv_measurement_with_prior",
+  "tests/python/test_mpc_diagnostics_and_outputs.py::test_fractional_fstatus_blends_unmonitored_cv_in_mpc",
 ]
-limitations = "IMODE 2/5: 1 (the default) fits the CV to its values, 0 does not (A-23, A-24); fractions rejected"
+limitations = "Supports any FSTATUS in [0, 1]: scales WMEAS in IMODE 2/5, blends BIAS (STATUS=1) or t_0 (STATUS=0) in IMODE 6; values outside [0, 1] rejected"
 
 [[feature]]
 id = "cv.meas"
@@ -1963,17 +1974,21 @@ limitations = "IMODE 6 set-point terms see y + BIAS; BIAS = MEAS − y(t_0) when
 id = "cv.pred"
 category = "cv-option"
 gekko_api = "CV.PRED"
-status = "unsupported"
+status = "supported"
 target_phase = 6
-tests = []
+tests = [
+  "tests/python/test_mpc_diagnostics_and_outputs.py::test_entity_outputs_and_rich_mpc_diagnostics",
+]
 
 [[feature]]
 id = "cv.model"
 category = "cv-option"
 gekko_api = "CV.MODEL"
-status = "unsupported"
+status = "supported"
 target_phase = 6
-tests = []
+tests = [
+  "tests/python/test_mpc_diagnostics_and_outputs.py::test_entity_outputs_and_rich_mpc_diagnostics",
+]
 
 # ======================================================================
 # FV options
@@ -1994,12 +2009,13 @@ limitations = "IMODE 3: one decision value (A-11); IMODE 6: one value over the h
 id = "fv.fstatus"
 category = "fv-option"
 gekko_api = "FV.FSTATUS"
-status = "supported-limited"
+status = "supported"
 target_phase = 7
 tests = [
   "tests/python/test_cycling.py::test_mv_decision_t0_after_a_cycle",
+  "tests/python/test_mpc_diagnostics_and_outputs.py::test_fractional_fstatus_blends_mv_and_fv_measurements",
 ]
-limitations = "FSTATUS 0 or 1; a fractional FSTATUS is rejected before solving"
+limitations = "Supports any FSTATUS in [0, 1] (0 = shifted/model, 1 = measurement, fractional = linear blend); values outside [0, 1] rejected"
 
 [[feature]]
 id = "fv.meas"
@@ -2046,9 +2062,11 @@ tests = [
 id = "fv.newval"
 category = "fv-option"
 gekko_api = "FV.NEWVAL"
-status = "unsupported"
+status = "supported"
 target_phase = 7
-tests = []
+tests = [
+  "tests/python/test_mpc_diagnostics_and_outputs.py::test_entity_outputs_and_rich_mpc_diagnostics",
+]
 
 # ======================================================================
 # Model-level behaviors

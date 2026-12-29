@@ -54,6 +54,7 @@ nav:
       - Supported features: guide/supported-features.md
       - Diagnostics: guide/diagnostics.md
       - MPC reliability & model manipulations: guide/reliability-and-reductions.md
+      - Closed-loop MPC/MHE & state persistence: guide/mpc-state-persistence.md
   - Reference:
       - Python API: guide/python-api.md
       - Performance: guide/performance.md

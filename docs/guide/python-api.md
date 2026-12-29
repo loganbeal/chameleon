@@ -15,14 +15,18 @@ import gekko_rust
 | [`inspect(m)`](#inspect) | function | The model as GEKKO-RS reads it, as a plain dictionary |
 | [`compile_model(m)`](#compile_model) | function | Compile to a [`CompiledModel`](#compiledmodel) for evaluation and derivatives |
 | [`solver_options(m)`](#solver_options) | function | The solver settings derived from `m.options` |
-| [`RustSolveResult`](#rustsolveresult) | class | Diagnostics of one solve, stored as `m._rust_result` |
+| [`save_state` / `load_state`](#state-persistence) | functions | Persist and restore closed-loop MPC/MHE cycle state (`.gkstate` binary or `.json`) |
+| [`export_state` / `import_state`](#state-persistence) | functions | Serialize/deserialize cycle state to/from in-memory `bytes` |
+| [`RustSolveResult`](#rustsolveresult) | class | Lazy diagnostics of one solve, stored as `m._rust_result` (with `as_numpy()`) |
 | [`CompiledModel`](#compiledmodel) | class | A compiled model: evaluation, exact derivatives |
+| [`NativeSolveResult` / `NativeWarmStart`](#rustsolveresult) | classes | Rust-owned zero-boxing solve result and warm-start state |
 | [Exceptions](#exceptions) | classes | `GekkoRustError` and its subclasses, `SolveError`, `UnsupportedGekkoVersion` |
 | `__version__` | str | Package version |
 
-None of these functions launches external processes, contacts a server, or writes model files. The only files
-GEKKO-RS ever writes are the sensitivity files that `m.options.SENSITIVITY = 1` asks for
-(IMODE 1 and 3), in `m.path`.
+None of these functions launches external processes, contacts a server, or writes temporary model
+files. The only files GEKKO-RS ever writes are the sensitivity files that
+`m.options.SENSITIVITY = 1` asks for (IMODE 1 and 3, in `m.path`), and an optional cycle state
+file when `state_file` or `save_state()` is explicitly used.
 
 ## `install_extension`
 
@@ -33,8 +37,10 @@ gekko_rust.uninstall_extension() -> None
 
 `install_extension()` wraps `GEKKO.solve` and `GEKKO.solver_extension` so that a model with
 `m.options.SOLVER_EXTENSION = "RUST"` (any case) is solved by [`solve`](#solve), with GEKKO's
-`disp` and `debug` arguments passed through. Calling it twice has no further effect. `uninstall_extension()`
-restores the original methods. ([Installation](installation.md#turn-on-the-rust-path)).
+`disp`, `debug`, `state_file`, and `state_format` arguments passed through, and attaches
+`save_state`, `load_state`, `export_state`, and `import_state` convenience methods onto `GEKKO`.
+Calling it twice has no further effect. `uninstall_extension()` restores the original methods.
+([Installation](installation.md#turn-on-the-rust-path)).
 
 ## `solve`
 
@@ -47,6 +53,8 @@ gekko_rust.solve(
     linear_solver: str = "auto",
     hessian_approximation: str | None = None,
     limited_memory_max_history: int | None = None,
+    state_file: bool | str | os.PathLike[str] | None = None,
+    state_format: str | None = None,
 ) -> RustSolveResult
 ```
 
@@ -62,26 +70,33 @@ debug)` with `SOLVER_EXTENSION = "RUST"`. Every IMODE from 1 to 9 is accepted
 | `linear_solver` | How the KKT systems are factored. `"auto"` (default): dense when the number of variables plus constraints is at most 50, sparse above. `"dense"`, `"sparse"` (sparse LDLᵀ with threshold pivoting for small pivots), or `"sparse-static"` (sparse without pivoting). |
 | `hessian_approximation` | `"exact"`, `"limited-memory"` (compact L-BFGS) or `"bfgs"`; `None` honours `m.solver_options` (default `"exact"`). |
 | `limited_memory_max_history` | Number of curvature pairs stored for `"limited-memory"` (default 6). |
+| `state_file` | Optional cross-process MPC/MHE state persistence: `True` uses `./<model_name>.gkstate` in CWD (or `.json` with `state_format="json"`), or pass an explicit file path or directory. Loads automatically when `CYCLECOUNT == 0` and `COLDSTART == 0` and saves atomically on success ([guide](mpc-state-persistence.md)). |
+| `state_format` | `"binary"` (default, `.gkstate`) or `"json"` (human-readable `.json`, auto-inferred from `.json` extension). |
 
 What it does, in order:
 
-1. Reads the model from GEKKO's in-memory objects (see [`inspect`](#inspect)).
-2. Compiles it (applying provably equivalent tape reductions unless `model_reduce off`), raising
+1. If `state_file` is given and `CYCLECOUNT == 0` and `COLDSTART == 0`, loads persisted state if present (preserving freshly set `MEAS`, `SP`, bounds, and `STATUS`).
+2. Reads the model from GEKKO's in-memory objects (using raw `<f8` binary buffers for large NumPy arrays; see [`inspect`](#inspect)).
+3. Compiles it (applying provably equivalent tape reductions unless `model_reduce off`), raising
    [`ModelError`](#exceptions) or a subclass before any solving if anything is unsupported or
    invalid. All problems found are reported together.
-3. Solves with the tolerances and limits from `m.options` ([`solver_options`](#solver_options)),
-   applying automatic numerical domain protection (unless `domain_guard off`) and tiered
-   constraint / equation give-up when configured
-   ([Reliability and model manipulations](reliability-and-reductions.md)).
-4. On success, writes back:
+4. Solves with the tolerances and limits from `m.options` ([`solver_options`](#solver_options)),
+   applying automatic numerical domain protection (unless `domain_guard off`), collocation +
+   primal-dual warm-starting on subsequent cycles, and tiered constraint / equation give-up when
+   configured ([Reliability and model manipulations](reliability-and-reductions.md)).
+5. On success, writes back:
    - `VALUE` of every parameter, variable and intermediate (one value in the steady-state modes,
      one per `m.time` point in the dynamic modes);
+   - per-entity outputs (`FV`: `NEWVAL`/`LSTVAL`; `MV`: `NEWVAL`/`NXTVAL`/`LSTVAL`/`PRED`/`DPRED`/`AWS`;
+     `SV`: `MODEL`/`PRED`; `CV`: `MODEL`/`PRED`/`LSTVAL`/`BIAS`);
    - `m.options.APPSTATUS = 1`, `SOLVESTATUS = 1`, `OBJFCNVAL`, `ITERATIONS`, `SOLVETIME`, and
      increments `CYCLECOUNT`;
-   - the state that repeated solves need (CV `BIAS`, estimation windows, reference trajectories).
-5. On failure, sets `APPSTATUS = 0` and `SOLVESTATUS = 0`, leaves all values untouched, and raises
+   - the state that repeated solves need (CV `BIAS`, estimation windows, reference trajectories,
+     and Rust-owned `NativeWarmStart`);
+   - the cycle state file when `state_file` is set.
+6. On failure, sets `APPSTATUS = 0` and `SOLVESTATUS = 0`, leaves all values untouched, and raises
    `SolveError` if `debug >= 1`.
-6. Stores the diagnostics as `m._rust_result` (a [`RustSolveResult`](#rustsolveresult)) in both
+7. Stores the diagnostics as `m._rust_result` (a lazy [`RustSolveResult`](#rustsolveresult)) in both
    cases, and returns it.
 
 GEKKO's `m.options.SOLVER` is ignored: GEKKO-RS has one NLP solver. See
@@ -234,10 +249,41 @@ Every solve stores one in `m._rust_result` (and [`solve`](#solve) returns it).
 | `costates` | IMODE 8–9: costates of the differential variables on the grid, else `None` |
 | `minlp` | Models with integer variables: nodes, NLP solves, incumbent, best bound, why the search stopped |
 | `retry` | IMODE 4: the first attempt's status when the solve was retried from a sequential start, else `None` |
+| `mu` | Final barrier parameter `μ` |
+| `collocation_time`, `collocation_trajectories` | Full Gauss–Lobatto time grid and variable values at every collocation node |
+| `derivatives`, `collocation_derivatives` | Grid-point (`NaN` at `t_0`) and full collocation-node time derivatives `dx/dt` |
+| `reference_trajectories` | Controlled CV `{name: {"sp", "sphi", "splo"}}` on `time` (in biased units) |
+| `biased_trajectories` | Biased CV predictions `{name: [y_k + BIAS, ...]}` matching `CV.PRED` |
+| `tracking_errors` | Per-CV `{"bias", "sp_error", "upper_violation", "lower_violation"}` on `time` |
+| `mhe_windows` | IMODE 5/8 estimation windows (collocation + grid measurements, priors, solutions, errors) |
+| `entity_duals` | Per-entity bound multipliers `{name: {"z_lower", "z_upper"}}` shaped like `VALUE` |
+| `equation_multipliers`, `equation_residuals` | `{constraint_label: value}` dictionaries |
+| `infeasibilities(top=20, tol=1e-6)` | Worst violated constraints and variable bounds sorted descending |
+| `objective_breakdown` | Exact `{"total", "by_category", "terms"}` decomposition of `objective` |
+| `as_numpy(field)` | Return a solver vector (`"x"`, `"parameters"`, `"intermediates"`, `"constraints"`, `"lambda"`, `"z_lower"`, `"z_upper"`) or trajectory name as a `float64` NumPy array directly from Rust's `<f8` buffer without Python float boxing |
 
 In the dynamic modes, `x`, `parameters` and `intermediates` belong to the transcribed problem,
 with one entry per collocation point (names such as `y[3]` and `y[3.1]`); use `trajectories` for
-per-time-point values by GEKKO name. Details for each field: [Diagnostics](diagnostics.md).
+per-time-point values by GEKKO name. Large arrays stay inside `m._rust_result._native`
+(`NativeSolveResult`) and are only converted to Python lists on first attribute access. Details:
+[Diagnostics](diagnostics.md) and [Closed-loop MPC/MHE & state persistence](mpc-state-persistence.md).
+
+## State persistence
+
+```python
+gekko_rust.save_state(m, path=None, fmt=None) -> str
+gekko_rust.load_state(m, path=None, missing_ok=False, fmt=None) -> bool
+gekko_rust.export_state(m, fmt="binary") -> bytes
+gekko_rust.import_state(m, data: bytes, fmt=None) -> bool
+gekko_rust.default_state_path(m, path=None, fmt=None) -> str
+```
+
+Persist and restore closed-loop MPC/MHE cycle state (grid `VALUE`s, `BIAS`, `TR_INIT=1` starts,
+MHE measurement windows, collocation nodes, derivatives, and primal-dual `NativeWarmStart`)
+across process restarts. Supports compact checksummed binary (`.gkstate`, default) and
+human-readable JSON (`.json`, `NaN`-preserving) with auto-detection on load and atomic file writes.
+Also available as methods `m.save_state()`, `m.load_state()`, `m.export_state()`, and
+`m.import_state()` on `GEKKO` instances. See [Closed-loop MPC/MHE & state persistence](mpc-state-persistence.md).
 
 ## Exceptions
 

@@ -378,22 +378,30 @@ writes results back into the `GEKKO` instance in memory:
    `change = False`.
 2. Write intermediates' `value.value` and reset `change`.
 3. Write global outputs through `m.options.__dict__` or `(True, value)` tuples.
-4. Write per-entity outputs (`PRED`, `NEWVAL`, `LSTVAL`, `NXTVAL`, `MODEL`, …) only where the
-   Rust backend actually computes them; otherwise leave `None` and mark "not computed" in the
-   manifest. Never fabricate.
+4. Write per-entity outputs computed by the Rust backend (`FV`: `NEWVAL`/`LSTVAL`; `MV`:
+   `NEWVAL`/`NXTVAL`/`LSTVAL`/`PRED`/`DPRED`/`AWS`; `SV`: `MODEL`/`PRED`; `CV`:
+   `MODEL`/`PRED`/`LSTVAL`/`BIAS`). Never fabricate uncomputed outputs.
 5. Increment `CYCLECOUNT` on success.
-6. Attach a Rust-specific diagnostics object (`m._rust_result`: `RustSolveResult`) — new attribute,
-   no clash.
+6. Attach a Rust-specific diagnostics object (`m._rust_result`: lazy `RustSolveResult` backed by
+   `NativeSolveResult` with `as_numpy()` and plotting/diagnostic properties) — new attribute, no
+   clash.
 
 ---
 
 ## 10. Repeated solves and state
 
-The Rust backend holds per-model session state in memory (compiled model, last solution,
-multipliers, shifted horizon, estimation windows, reference trajectory starts, and frozen CV
-default set points), attached to the `GEKKO` instance (it is not hashable, see §12). Values whose
-`change` flag is `False` come from the session state with `TIME_SHIFT` applied; changed values
-override it (A-26, A-27, A-28). `clear_data()` clears cached state as appropriate.
+The Rust backend holds per-model session state in memory (shifted grid `VALUE`s, `BIAS`, MHE
+estimation windows in `_gekko_rust_meas`, `TR_INIT=1` trajectory starts in `_gekko_rust_tr`,
+frozen CV default set points in `_gekko_rust_cv_sp`, and Rust-owned collocation + primal-dual
+warm-start state in `_gekko_rust_warm` as `NativeWarmStart`), attached to the `GEKKO` instance
+(it is not hashable, see §12). Values whose `change` flag is `False` come from the session state
+with `TIME_SHIFT` and fractional `FSTATUS` blending applied; changed values override it (A-26,
+A-27, A-28). `clear_data()` clears all `_gekko_rust_*` cached state.
+
+For cross-process persistence (when Python exits between MPC/MHE cycles), `m.save_state()` /
+`m.load_state()`, `m.export_state()` / `m.import_state()`, and `m.solve(state_file=...)`
+persist and restore this full `CycleState` in binary (`.gkstate`, default) or JSON (`.json`)
+format without leaving temporary solver files behind.
 
 ---
 
