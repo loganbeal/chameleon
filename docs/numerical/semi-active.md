@@ -121,17 +121,21 @@ convergence guarantees.
 
 ---
 
-## 3. Adaptive Barrier Probing and Shamanskii Refinement
+## 3. Adaptive Barrier Probing and Condensed-Slack Halley–Shamanskii
 
 - **Adaptive probing $\mu$:** reuses the already-factored condensed KKT matrix to solve the
   affine-scaling direction ($\mu = 0$) and compute the Mehrotra-style probing update
   $\sigma = (\mu_{\text{aff}} / \bar{\mu})^3$, falling back to monotone $\mu$-reduction if
   $(\theta, f)$ stops making filter progress.
-- **One-backsolve Shamanskii refinement:** when a full primal step ($\alpha = \alpha_{\max} \ge 0.5$)
-  is accepted at moderate residuals without SOC, the solver performs one extra backsolve against
-  the already-factored condensed KKT matrix at the trial point $(x^+, s^+, \lambda^+, v^+)$,
-  accepting the refined iterate only if it improves the filter and feasibility—yielding near-cubic
-  local convergence without a second factorization or third-order AD.
+- **Condensed-slack Rational Halley & Halley–Shamanskii (`step_method`):** honours `step_method`
+  (`halley-shamanskii` default, `halley`, `chebyshev`, `newton`) and `higher_order_gate`. Using
+  `third_order_directional`, the solver analytically condenses the slack complementarity second
+  derivative $\gamma_r = \frac{\Delta s_r \Delta v_{sL,r}}{s_r - c_{L,r}} + \frac{\Delta s_r \Delta v_{sU,r}}{c_{U,r} - s_r}$
+  into the row RHS $-\frac{1}{2} c_{dd,r} - \Sigma_{s,r}^{-1}\gamma_r$, solving one extra backsolve
+  on the already-factored condensed KKT matrix for the third-order Rational Halley step. Under
+  `halley-shamanskii`, an accepted Halley step is followed by one exact Kchouk–Dussault
+  condensed-slack Shamanskii refinement backsolve using pre-step gaps consistent with `cache.kkt`,
+  achieving fourth-order local convergence with zero extra factorizations.
 - **Hessians and MINLP:** supports exact Hessians, dense BFGS, and compact L-BFGS
   (`Kkt::factor_lbfgs_with_c_diag`), and works seamlessly inside branch-and-bound (`minlp.rs`) for
   MILP/MIQP/MINLP problems.
@@ -150,16 +154,15 @@ convergence guarantees.
 | `semi_active_init_inactive on\|off` | `semi_active_init_inactive` | `init_inactive` | `off` | Whether far-interior inequalities start in $\mathcal{I}$ at iteration 0 (default `off`: start in $\mathcal{S}$ with condensed slacks and demote once confirmed interior). |
 
 Diagnostics are returned on `SolveReport.active_set_stats` (`m._rust_result.active_set_stats` in
-Python), reporting `working_set_changes`, `active_constraints`, `semi_active_constraints`,
-`symbolic_rebuilds`, and `factorizations`.
+Python) and `SolveReport.halley_stats` (`halley_attempted`, `halley_accepted`).
 
 ---
 
 ## 5. Benchmark Summary (GEKKO-bench, 10 s timeout, 4 cores)
 
-| Suite | `filter` IPM (Halley–Shamanskii) | `active-set` (reduced SQP) | `semi-active` (default) |
-|---|---|---|---|
-| `smoke` (50 mixed) | 46/50 OK · 12.15 s | 44/50 OK · 24.33 s | **47/50 OK** · 12.54 s |
-| `N1+ILS1+IE1+IN1` (228 NLPs) | 205/228 OK · 11.11 s (Newton IPM: 198/228) | 191/228 OK · 27.84 s | **202/228 OK · 9.17 s** |
-| `core` (454 mixed LP/QP/NLP/MILP/MIQP/MINLP) | 295/454 OK · 665.48 s (218.0 s wall) | 278/454 OK · 731.98 s (321.4 s wall) | **291/454 OK · 641.68 s (208.3 s wall)** |
+| Suite | `filter` IPM (Halley–Shamanskii) | `active-set` (Halley–SQP) | `semi-active` (Newton) | `semi-active` (Halley–Shamanskii, default) |
+|---|---|---|---|---|
+| `smoke` (50 mixed) | 46/50 OK · 12.15 s | 43/50 OK · 23.56 s | 47/50 OK · 12.54 s | **46/50 OK · 3.32 s (1.8 s wall)** |
+| `N1+ILS1+IE1+IN1` (228 NLPs) | 205/228 OK · 11.11 s (Newton IPM: 198/228 · 5.66 s) | 193/228 OK · 42.39 s (v8 multi-block: 190/228 · 17.67 s) | 202/228 OK · 8.05 s | **205/228 OK · 4.22 s (3.7 s wall)** |
+| `core` (454 mixed LP/QP/NLP/MILP/MIQP/MINLP) | 295/454 OK · 665.48 s (218.0 s wall) | 273/454 OK · 703.91 s (326.5 s wall) | 291/454 OK · 641.68 s (208.3 s wall) | **297/454 OK · 685.56 s (213.7 s wall)** |
 

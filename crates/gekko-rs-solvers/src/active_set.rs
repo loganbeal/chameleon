@@ -39,7 +39,7 @@ use gekko_rs_linalg::{Inertia, LinalgError};
 
 use crate::bfgs::{CompactLbfgs, DenseBfgs, HessianApproximation, LowRankHessian};
 use crate::filter::{fixed_variable_multipliers, penalty_rounds};
-use crate::halley::{sym_spmv, HigherOrderStats};
+use crate::halley::{GateState, HigherOrderStats, StepMethod};
 use crate::ipm::{IterationRecord, LinearSolver, SolveOptions, SolveReport, SolveStatus};
 use crate::kkt::{use_sparse, Kkt, RESIDUAL_RATIO_MAX, RESIDUAL_RATIO_SINGULAR};
 use crate::nlp::{ModelNlp, Nlp, RestorationNlp, RESTORATION_RHO};
@@ -1028,7 +1028,156 @@ fn solve_qp_subproblem(
     // Keep track of linearized constraint values `c_lin = c(x) + J p`.
     let mut c_lin = e.c_val.clone();
     // Shared Hessian regularization across minor iterations of this major QP.
-    let mut dw_qp = 0.0f64;
+    // On pure LPs (H == 0 identically) with free degrees of freedom, start directly at 1e-6
+    // rather than wasting a full sparse LDLt factorization on dw = 0 every major iteration.
+    let n_free_init = var_ws.iter().filter(|&&s| s == BoundStatus::Free).count();
+    let mut dw_qp = if pure_lp && n_free_init > m_eq {
+        1e-6
+    } else {
+        0.0
+    };
+
+    // Moré–Toraldo (1991) projected-gradient (Cauchy / Barzilai–Borwein) active-set
+    // pre-identification for bound-constrained QPs (`m == 0`): identifies hundreds of active
+    // box bounds in O(nnz(H)) per step with ZERO matrix factorizations before the EQP phase.
+    if m == 0 && n_p > 10 && as_opts.strategy != ActiveSetStrategy::Classic {
+        let mut pg_p = vec![0.0; n_p];
+        let mut pg_g = e.grad.clone();
+        let mut prev_face: Vec<BoundStatus> = vec![BoundStatus::Free; n_p];
+        let mut stable = 0usize;
+        for pg_it in 0..12 {
+            // Projected negative gradient direction.
+            let mut d = vec![0.0; n_p];
+            let mut d_norm2 = 0.0f64;
+            let mut d_inf = 0.0f64;
+            for j in 0..n_p {
+                let lo_gap = if lay.x_lo[j].is_finite() {
+                    (x[j] + pg_p[j]) - lay.x_lo[j]
+                } else {
+                    f64::INFINITY
+                };
+                let hi_gap = if lay.x_hi[j].is_finite() {
+                    lay.x_hi[j] - (x[j] + pg_p[j])
+                } else {
+                    f64::INFINITY
+                };
+                let gj = pg_g[j];
+                if (lo_gap <= act_tol && gj > 0.0) || (hi_gap <= act_tol && gj < 0.0) {
+                    d[j] = 0.0;
+                } else {
+                    d[j] = -gj;
+                    d_norm2 += gj * gj;
+                    d_inf = d_inf.max(gj.abs());
+                }
+            }
+            if d_inf <= tol * 1e-2 || d_norm2 == 0.0 {
+                break;
+            }
+            let hd = hess_state.h_mul(lay, lbfgs_lr, &d);
+            let d_hd: f64 = d.iter().zip(&hd).map(|(a, b)| a * b).sum();
+            let mut step_len = if d_hd > 1e-14 * d_norm2 {
+                d_norm2 / d_hd
+            } else {
+                // Non-positive curvature or LP: jump across a representative bound distance.
+                let mut med = 0.0f64;
+                for j in 0..n_p {
+                    if d[j] < -1e-15 && lay.x_lo[j].is_finite() {
+                        med = med.max(((x[j] + pg_p[j]) - lay.x_lo[j]).max(0.0) / (-d[j]));
+                    } else if d[j] > 1e-15 && lay.x_hi[j].is_finite() {
+                        med = med.max((lay.x_hi[j] - (x[j] + pg_p[j])).max(0.0) / d[j]);
+                    }
+                }
+                if med > 0.0 && med.is_finite() {
+                    med.min(1.0 / d_inf.max(1e-6))
+                } else {
+                    1.0 / d_inf.max(1.0)
+                }
+            };
+            let q_cur: f64 = e
+                .grad
+                .iter()
+                .zip(&pg_p)
+                .zip(&pg_g)
+                .map(|((&g0, &pj), &gj)| 0.5 * (g0 + gj) * pj)
+                .sum();
+            let mut accepted_pg = false;
+            for _ in 0..4 {
+                let mut p_try = vec![0.0; n_p];
+                for j in 0..n_p {
+                    let mut v = x[j] + pg_p[j] + step_len * d[j];
+                    if lay.x_lo[j].is_finite() && v < lay.x_lo[j] {
+                        v = lay.x_lo[j];
+                    }
+                    if lay.x_hi[j].is_finite() && v > lay.x_hi[j] {
+                        v = lay.x_hi[j];
+                    }
+                    p_try[j] = v - x[j];
+                }
+                let hp_try = hess_state.h_mul(lay, lbfgs_lr, &p_try);
+                let g_try: Vec<f64> = e.grad.iter().zip(&hp_try).map(|(&g0, &h)| g0 + h).collect();
+                let q_try: f64 = e
+                    .grad
+                    .iter()
+                    .zip(&p_try)
+                    .zip(&g_try)
+                    .map(|((&g0, &pj), &gj)| 0.5 * (g0 + gj) * pj)
+                    .sum();
+                if q_try.is_finite() && q_try < q_cur {
+                    pg_p = p_try;
+                    pg_g = g_try;
+                    accepted_pg = true;
+                    break;
+                }
+                step_len *= 0.25;
+            }
+            if !accepted_pg {
+                break;
+            }
+            let mut cur_face = vec![BoundStatus::Free; n_p];
+            for j in 0..n_p {
+                if lay.x_lo[j].is_finite()
+                    && (x[j] + pg_p[j]) - lay.x_lo[j] <= act_tol
+                    && pg_g[j] > 0.0
+                {
+                    cur_face[j] = BoundStatus::Lower;
+                } else if lay.x_hi[j].is_finite()
+                    && lay.x_hi[j] - (x[j] + pg_p[j]) <= act_tol
+                    && pg_g[j] < 0.0
+                {
+                    cur_face[j] = BoundStatus::Upper;
+                }
+            }
+            if pg_it > 0 && cur_face == prev_face {
+                stable += 1;
+                if stable >= 2 {
+                    break;
+                }
+            } else {
+                stable = 0;
+                prev_face = cur_face;
+            }
+        }
+        p = pg_p;
+        for j in 0..n_p {
+            let new_st = if lay.x_lo[j].is_finite()
+                && (x[j] + p[j]) - lay.x_lo[j] <= act_tol
+                && pg_g[j] > 0.0
+            {
+                BoundStatus::Lower
+            } else if lay.x_hi[j].is_finite()
+                && lay.x_hi[j] - (x[j] + p[j]) <= act_tol
+                && pg_g[j] < 0.0
+            {
+                BoundStatus::Upper
+            } else {
+                BoundStatus::Free
+            };
+            if var_ws[j] != new_st {
+                var_ws[j] = new_st;
+                stats.working_set_changes += 1;
+            }
+        }
+    }
     let mut lambda_qp = vec![0.0; m];
     let mut vl_qp = vec![0.0; n_p];
     let mut vu_qp = vec![0.0; n_p];
@@ -1309,11 +1458,13 @@ fn solve_qp_subproblem(
                         stats.working_set_changes += 1;
                         // Batch-add tied blocking variable bounds (orthogonal coordinates) when
                         // not in single-pivot anti-cycling mode and the active Jacobian is full-rank.
+                        // Speculative non-tied bound jumping is avoided here because jumping onto
+                        // non-blocking bounds in equality-constrained LPs can over-constrain rows.
                         if !single_pivot_mode
                             && dc_last == 0.0
                             && as_opts.strategy != ActiveSetStrategy::Classic
                         {
-                            let mut budget = (n_f.saturating_sub(m_a + 1) / 2).min(32);
+                            let mut budget = (n_f.saturating_sub(m_a + 1) / 2).min(64);
                             let tie_tol = 1e-12 * alpha_qp.max(1.0);
                             if budget > 0 {
                                 let mut tied: Vec<(f64, usize, BoundStatus)> = Vec::new();
@@ -1503,10 +1654,14 @@ fn solve_qp_subproblem(
             || (as_opts.strategy == ActiveSetStrategy::Hybrid
                 && n_p + m > 50
                 && neg_mults.len() > 4))
-            && minor < 20
+            && minor < 30
         {
             neg_mults.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let batch = neg_mults.len().min(16);
+            let batch = neg_mults
+                .len()
+                .div_ceil(2)
+                .clamp(1, 64)
+                .min(neg_mults.len());
             for &(_, cref) in &neg_mults[..batch] {
                 if Some(cref) == last_added && batch > 1 {
                     continue;
@@ -1583,6 +1738,297 @@ struct CtxAS {
     log: Vec<IterationRecord>,
     restorations: usize,
     stats: ActiveSetStats,
+    halley_stats: HigherOrderStats,
+}
+
+struct AcceptedHoAS {
+    xt: Vec<f64>,
+    ftype: bool,
+    et: EvalAS,
+    alpha: f64,
+    lambda_new: Vec<f64>,
+    vl_new: Vec<f64>,
+    vu_new: Vec<f64>,
+    hit_bound: Option<(usize, BoundStatus)>,
+}
+
+/// Reduced-space third-order Chebyshev / Rational Halley / fourth-order Halley–Shamanskii SQP
+/// step on the active manifold `(\mathcal{F}, \mathcal{A})`, reusing the already-factored
+/// reduced active-set KKT matrix `cache.kkt` (zero extra factorizations).
+#[allow(clippy::too_many_arguments)]
+fn try_higher_order_sqp(
+    nlp: &mut dyn Nlp,
+    lay: &ProblemLayout,
+    cache: &ReducedKktCache,
+    x: &[f64],
+    e: &EvalAS,
+    lambda: &[f64],
+    qp: &QpResult,
+    var_ws: &[BoundStatus],
+    ineq_ws: &[BoundStatus],
+    rf: Ref,
+    filter: &Filter,
+    opts: &SolveOptions,
+    ho_gate: &mut GateState,
+    ctx: &mut CtxAS,
+) -> Option<AcceptedHoAS> {
+    let kkt = cache.kkt.as_ref()?;
+    let n_p = lay.n_p();
+    let m = lay.m_total;
+    let n_f = cache.free_vars.len();
+    let m_a = cache.act_rows.len();
+    let dim = n_f + m_a;
+    if dim == 0 || n_f == 0 {
+        return None;
+    }
+
+    ctx.halley_stats.attempted += 1;
+
+    // Build full z-space step `(p, J p)` and multiplier step `Δλ = λ_qp − λ`.
+    let z_cur = lay.build_z(x, Some(&e.c_val));
+    let j_p = lay.j_mul(&e.jv, &qp.p);
+    let dz_n = lay.build_z(&qp.p, Some(&j_p));
+    let dl_n: Vec<f64> = qp
+        .lambda_qp
+        .iter()
+        .zip(lambda)
+        .map(|(a, b)| a - b)
+        .collect();
+
+    let mut c_dd = vec![0.0; m];
+    let mut tvvp = vec![0.0; lay.n_total];
+    let ok = matches!(
+        nlp.third_order_directional(&z_cur, 1.0, lambda, &dz_n, &dl_n, &mut c_dd, &mut tvvp),
+        Some(Ok(()))
+    );
+    if !ok || c_dd.iter().any(|v| !v.is_finite()) || tvvp.iter().any(|v| !v.is_finite()) {
+        ho_gate.record_rejected();
+        return None;
+    }
+
+    // Reduced Chebyshev corrector RHS on `(free_vars, act_rows)`.
+    let mut corr = vec![0.0; dim];
+    for (fi, &j) in cache.free_vars.iter().enumerate() {
+        corr[fi] = -0.5 * tvvp[lay.primal_vars[j]];
+    }
+    for (ai, &r) in cache.act_rows.iter().enumerate() {
+        corr[n_f + ai] = -0.5 * c_dd[r];
+    }
+    if corr.iter().any(|v| !v.is_finite()) {
+        ho_gate.record_rejected();
+        return None;
+    }
+    match kkt.solve(&mut corr) {
+        Ok(ratio) if ratio < RESIDUAL_RATIO_SINGULAR => {}
+        _ => {
+            ho_gate.record_rejected();
+            return None;
+        }
+    }
+    if corr.iter().any(|v| !v.is_finite()) {
+        ho_gate.record_rejected();
+        return None;
+    }
+
+    // Rational Halley scalar damping β = 1 / (1 − ρ) on free variables (β = 1 for Chebyshev).
+    let mut p_dot_c = 0.0f64;
+    let mut p_dot_p = 0.0f64;
+    let mut c_dot_c = 0.0f64;
+    for (fi, &j) in cache.free_vars.iter().enumerate() {
+        let sc = 1.0 + x[j].abs();
+        let w = 1.0 / (sc * sc);
+        p_dot_c += w * qp.p[j] * corr[fi];
+        p_dot_p += w * qp.p[j] * qp.p[j];
+        c_dot_c += w * corr[fi] * corr[fi];
+    }
+    if p_dot_p <= 1e-30 {
+        ho_gate.record_rejected();
+        return None;
+    }
+    let beta = match opts.step_method {
+        StepMethod::Chebyshev => 1.0,
+        StepMethod::Halley | StepMethod::HalleyShamanskii | StepMethod::FullHalley => {
+            let rho = (p_dot_c / p_dot_p).clamp(-10.0, 0.5);
+            1.0 / (1.0 - rho)
+        }
+        StepMethod::Newton => return None,
+    };
+    let corr_ratio = beta.abs() * (c_dot_c / p_dot_p).sqrt();
+    if !corr_ratio.is_finite() || corr_ratio > GateState::max_ratio(opts.higher_order_gate) {
+        ho_gate.record_rejected();
+        return None;
+    }
+
+    let mut p_h = qp.p.clone();
+    for (fi, &j) in cache.free_vars.iter().enumerate() {
+        p_h[j] += beta * corr[fi];
+    }
+    let mut lam_h = qp.lambda_qp.clone();
+    for (ai, &r) in cache.act_rows.iter().enumerate() {
+        lam_h[r] += beta * corr[n_f + ai];
+    }
+    for &r in &lay.ineq_rows {
+        match ineq_ws[r] {
+            BoundStatus::Lower => lam_h[r] = lam_h[r].min(0.0),
+            BoundStatus::Upper => lam_h[r] = lam_h[r].max(0.0),
+            BoundStatus::Free => lam_h[r] = 0.0,
+        }
+    }
+
+    // Clip to free variable bounds (exact hit allowed; record blocking bound for active-set hint).
+    let mut a_h = 1.0f64;
+    let mut hit_bound: Option<(usize, BoundStatus)> = None;
+    for &j in &cache.free_vars {
+        let d = p_h[j];
+        if d < -1e-15 && lay.x_lo[j].is_finite() {
+            let a = ((x[j] - lay.x_lo[j]).max(0.0)) / (-d);
+            if a < a_h {
+                a_h = a;
+                hit_bound = Some((j, BoundStatus::Lower));
+            }
+        } else if d > 1e-15 && lay.x_hi[j].is_finite() {
+            let a = ((lay.x_hi[j] - x[j]).max(0.0)) / d;
+            if a < a_h {
+                a_h = a;
+                hit_bound = Some((j, BoundStatus::Upper));
+            }
+        }
+    }
+    if !a_h.is_finite() || a_h < 0.5 {
+        ho_gate.record_rejected();
+        return None;
+    }
+
+    let mut x_h: Vec<f64> = x.iter().zip(&p_h).map(|(a, b)| a + a_h * b).collect();
+    for j in 0..n_p {
+        match var_ws[j] {
+            BoundStatus::Lower => x_h[j] = lay.x_lo[j],
+            BoundStatus::Upper => x_h[j] = lay.x_hi[j],
+            BoundStatus::Free => {}
+        }
+    }
+    clamp_to_bounds(&mut x_h, &lay.x_lo, &lay.x_hi);
+    let Some((f_h, c_h)) = trial_as(nlp, lay, &x_h) else {
+        ho_gate.record_rejected();
+        return None;
+    };
+    let th_h = violation_l1(lay, &x_h, &c_h);
+    let Some(ftype_h) = rf.accept(a_h, th_h, f_h, filter) else {
+        ho_gate.record_rejected();
+        return None;
+    };
+    let Ok(ev_h) = eval_as(nlp, lay, &x_h) else {
+        ho_gate.record_rejected();
+        return None;
+    };
+
+    // Optional 1-backsolve Shamanskii refinement reusing `cache.kkt` (fourth-order locally).
+    let (mut xt_best, mut ftype_best, mut et_best, mut lam_best, mut alpha_best) =
+        (x_h, ftype_h, ev_h, lam_h, a_h);
+    if opts.step_method == StepMethod::HalleyShamanskii && a_h >= 0.5 && hit_bound.is_none() {
+        let jt_lh = lay.jt_mul(&et_best.jv, &lam_best);
+        let mut rhs_s = vec![0.0; dim];
+        for (fi, &j) in cache.free_vars.iter().enumerate() {
+            rhs_s[fi] = -(et_best.grad[j] + jt_lh[j]);
+        }
+        for (ai, &r) in cache.act_rows.iter().enumerate() {
+            let target = if lay.slack_of_row[r].is_some() {
+                match ineq_ws[r] {
+                    BoundStatus::Lower => lay.c_lo[r],
+                    BoundStatus::Upper => lay.c_hi[r],
+                    BoundStatus::Free => 0.0,
+                }
+            } else {
+                0.0
+            };
+            rhs_s[n_f + ai] = -(et_best.c_val[r] - target);
+        }
+        if rhs_s.iter().all(|v| v.is_finite())
+            && matches!(kkt.solve(&mut rhs_s), Ok(r) if r < RESIDUAL_RATIO_SINGULAR)
+            && rhs_s.iter().all(|v| v.is_finite())
+        {
+            let mut s_norm2 = 0.0f64;
+            let mut h_norm2 = 0.0f64;
+            for (fi, &j) in cache.free_vars.iter().enumerate() {
+                let sc = 1.0 + xt_best[j].abs();
+                let w = 1.0 / (sc * sc);
+                s_norm2 += w * rhs_s[fi] * rhs_s[fi];
+                let hd = a_h * p_h[j];
+                h_norm2 += w * hd * hd;
+            }
+            if s_norm2 <= h_norm2.max(1e-30) {
+                let mut a_s = 1.0f64;
+                for (fi, &j) in cache.free_vars.iter().enumerate() {
+                    let d = rhs_s[fi];
+                    if d < -1e-15 && lay.x_lo[j].is_finite() {
+                        a_s = a_s.min(((xt_best[j] - lay.x_lo[j]).max(0.0)) / (-d));
+                    } else if d > 1e-15 && lay.x_hi[j].is_finite() {
+                        a_s = a_s.min(((lay.x_hi[j] - xt_best[j]).max(0.0)) / d);
+                    }
+                }
+                if a_s.is_finite() && a_s >= 0.5 {
+                    let mut x_s = xt_best.clone();
+                    for (fi, &j) in cache.free_vars.iter().enumerate() {
+                        x_s[j] += a_s * rhs_s[fi];
+                    }
+                    clamp_to_bounds(&mut x_s, &lay.x_lo, &lay.x_hi);
+                    if let Some((f_s, c_s)) = trial_as(nlp, lay, &x_s) {
+                        let th_s = violation_l1(lay, &x_s, &c_s);
+                        if th_s <= th_h.max(opts.tol) && (th_s < th_h || f_s < f_h) {
+                            if let Some(ftype_s) = rf.accept(1.0, th_s, f_s, filter) {
+                                if let Ok(ev_s) = eval_as(nlp, lay, &x_s) {
+                                    for (ai, &r) in cache.act_rows.iter().enumerate() {
+                                        lam_best[r] += a_s * rhs_s[n_f + ai];
+                                    }
+                                    for &r in &lay.ineq_rows {
+                                        match ineq_ws[r] {
+                                            BoundStatus::Lower => {
+                                                lam_best[r] = lam_best[r].min(0.0)
+                                            }
+                                            BoundStatus::Upper => {
+                                                lam_best[r] = lam_best[r].max(0.0)
+                                            }
+                                            BoundStatus::Free => lam_best[r] = 0.0,
+                                        }
+                                    }
+                                    xt_best = x_s;
+                                    ftype_best = ftype_s;
+                                    et_best = ev_s;
+                                    alpha_best = 1.0;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Recover exact active variable bound multipliers at the accepted point from stationarity.
+    let jt_new = lay.jt_mul(&et_best.jv, &lam_best);
+    let mut vl_new = vec![0.0; n_p];
+    let mut vu_new = vec![0.0; n_p];
+    for j in 0..n_p {
+        let g_tot = et_best.grad[j] + jt_new[j];
+        match var_ws[j] {
+            BoundStatus::Lower => vl_new[j] = g_tot.max(0.0),
+            BoundStatus::Upper => vu_new[j] = (-g_tot).max(0.0),
+            BoundStatus::Free => {}
+        }
+    }
+
+    ctx.halley_stats.accepted += 1;
+    ho_gate.record_accepted();
+    Some(AcceptedHoAS {
+        xt: xt_best,
+        ftype: ftype_best,
+        et: et_best,
+        alpha: alpha_best,
+        lambda_new: lam_best,
+        vl_new,
+        vu_new,
+        hit_bound,
+    })
 }
 
 #[derive(Clone)]
@@ -1750,6 +2196,8 @@ fn run_active_set(
     );
     let mut delta_w_last = 0.0f64;
     let mut last = (0.0, 0.0, 0usize, 0.0);
+    let mut last_ho = false;
+    let mut ho_gate = GateState::default();
     let mut local_iter = 0usize;
     let mut acc_count = 0usize;
     let mut acc_point: Option<Box<OutAS>> = None;
@@ -1814,7 +2262,7 @@ fn run_active_set(
                 alpha_du: last.1,
                 ls_trials: last.2,
                 restoration: resto,
-                higher_order: false,
+                higher_order: last_ho,
             });
         }
 
@@ -2023,12 +2471,49 @@ fn run_active_set(
         let mut trials = 0usize;
         let mut watchdog_step = false;
         let mut soc_lam: Option<Vec<f64>> = None;
+        let mut ho_override = None;
+        let mut ho_accepted = false;
 
         // If the QP subproblem itself was infeasible (inconsistent linearized constraints) and
         // didn't reduce infeasibility, skip straight to restoration when not already in resto.
         let try_ls = !qp.infeasible_qp || p_norm > STALL_STEP * x_scale;
 
-        let accepted: Option<(Vec<f64>, bool, EvalAS)> = if try_ls {
+        let ho_try = if try_ls
+            && !resto
+            && !linear_constraints
+            && opts.step_method != StepMethod::Newton
+            && qp.qp_converged
+            && !qp.infeasible_qp
+            && p_norm > STALL_STEP * x_scale
+            && watchdog.is_none()
+            && ho_gate.should_attempt(opts.higher_order_gate, local_iter, e0, qp.dw, 0.0)
+        {
+            try_higher_order_sqp(
+                nlp,
+                &lay,
+                &cache,
+                &x,
+                &e,
+                &lambda,
+                &qp,
+                &var_ws,
+                &ineq_ws,
+                rf,
+                &filter,
+                opts,
+                &mut ho_gate,
+                ctx,
+            )
+        } else {
+            None
+        };
+
+        let accepted: Option<(Vec<f64>, bool, EvalAS)> = if let Some(ho) = ho_try {
+            alpha = ho.alpha;
+            ho_override = Some((ho.lambda_new, ho.vl_new, ho.vu_new, ho.hit_bound));
+            ho_accepted = true;
+            Some((ho.xt, ho.ftype, ho.et))
+        } else if try_ls {
             'ls: loop {
                 let mut xt: Vec<f64> = x.iter().zip(p).map(|(a, b)| a + alpha * b).collect();
                 clamp_to_bounds(&mut xt, &lay.x_lo, &lay.x_hi);
@@ -2286,7 +2771,9 @@ fn run_active_set(
             }
             delta_w_last = 0.0;
             hess_state.reset();
+            ho_gate.reset();
             last = (0.0, 0.0, 0, 0.0);
+            last_ho = false;
             local_iter += 1;
             continue;
         };
@@ -2300,31 +2787,43 @@ fn run_active_set(
         }
 
         // ---- Primal & dual update ----
-        let lam_target = soc_lam.as_deref().unwrap_or(&qp.lambda_qp);
-        for r in 0..m {
-            lambda[r] += alpha * (lam_target[r] - lambda[r]);
-        }
-        for j in 0..n_p {
-            vl[j] = (vl[j] + alpha * (qp.vl_qp[j] - vl[j])).max(0.0);
-            vu[j] = (vu[j] + alpha * (qp.vu_qp[j] - vu[j])).max(0.0);
-        }
-        // Keep inactive multipliers strictly zero when a full step was taken.
-        if alpha >= 1.0 - 1e-12 {
-            for j in 0..n_p {
-                match var_ws[j] {
-                    BoundStatus::Free => {
-                        vl[j] = 0.0;
-                        vu[j] = 0.0;
-                    }
-                    BoundStatus::Lower => vu[j] = 0.0,
-                    BoundStatus::Upper => vl[j] = 0.0,
+        if let Some((lam_h, vl_h, vu_h, hit_b)) = ho_override {
+            lambda = lam_h;
+            vl = vl_h;
+            vu = vu_h;
+            if let Some((j_hit, st_hit)) = hit_b {
+                if var_ws[j_hit] == BoundStatus::Free {
+                    var_ws[j_hit] = st_hit;
+                    ctx.stats.working_set_changes += 1;
                 }
             }
-            for &r in &lay.ineq_rows {
-                match ineq_ws[r] {
-                    BoundStatus::Free => lambda[r] = 0.0,
-                    BoundStatus::Lower => lambda[r] = lambda[r].min(0.0),
-                    BoundStatus::Upper => lambda[r] = lambda[r].max(0.0),
+        } else {
+            let lam_target = soc_lam.as_deref().unwrap_or(&qp.lambda_qp);
+            for r in 0..m {
+                lambda[r] += alpha * (lam_target[r] - lambda[r]);
+            }
+            for j in 0..n_p {
+                vl[j] = (vl[j] + alpha * (qp.vl_qp[j] - vl[j])).max(0.0);
+                vu[j] = (vu[j] + alpha * (qp.vu_qp[j] - vu[j])).max(0.0);
+            }
+            // Keep inactive multipliers strictly zero when a full step was taken.
+            if alpha >= 1.0 - 1e-12 {
+                for j in 0..n_p {
+                    match var_ws[j] {
+                        BoundStatus::Free => {
+                            vl[j] = 0.0;
+                            vu[j] = 0.0;
+                        }
+                        BoundStatus::Lower => vu[j] = 0.0,
+                        BoundStatus::Upper => vl[j] = 0.0,
+                    }
+                }
+                for &r in &lay.ineq_rows {
+                    match ineq_ws[r] {
+                        BoundStatus::Free => lambda[r] = 0.0,
+                        BoundStatus::Lower => lambda[r] = lambda[r].min(0.0),
+                        BoundStatus::Upper => lambda[r] = lambda[r].max(0.0),
+                    }
                 }
             }
         }
@@ -2334,6 +2833,7 @@ fn run_active_set(
         hess_state.update(&lay, &x_old, &e_old, &x, &e, &lambda);
 
         last = (alpha, alpha, trials, qp.dw);
+        last_ho = ho_accepted;
         ctx.iter += 1;
         local_iter += 1;
     }
@@ -2390,6 +2890,7 @@ fn solve_once(
         log: Vec::new(),
         restorations: 0,
         stats: ActiveSetStats::default(),
+        halley_stats: HigherOrderStats::default(),
     };
 
     let o = run_active_set(&mut nlp, x_init, opts, &mut ctx, None)?.or_acceptable();
@@ -2493,7 +2994,7 @@ fn solve_once(
         mu: 0.0,
         solve_time: start.elapsed().as_secs_f64(),
         log: ctx.log,
-        halley_stats: HigherOrderStats::default(),
+        halley_stats: ctx.halley_stats,
         active_set_stats: ctx.stats,
         message,
         domain_guards: 0,
@@ -2505,5 +3006,5 @@ fn solve_once(
 /// Suppress unused import warnings for helpers shared with the solver crate.
 #[allow(dead_code)]
 fn _keep_imports() {
-    let _ = (sym_spmv, RESTORATION_RHO);
+    let _ = RESTORATION_RHO;
 }

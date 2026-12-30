@@ -87,6 +87,11 @@ fn hs071_converges_under_adaptive_and_monotone_mu() {
                 assert!((got - want).abs() < 1e-5, "{:?} vs {:?}", r.x, ref_x);
             }
             assert!(r.active_set_stats.factorizations >= 1);
+            assert!(
+                r.halley_stats.attempted >= 1 && r.halley_stats.accepted >= 1,
+                "{mu_strategy:?}/init_inactive={init_inactive}: halley_stats={:?}",
+                r.halley_stats
+            );
         }
     }
 }

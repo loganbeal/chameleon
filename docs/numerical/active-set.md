@@ -91,21 +91,30 @@ anti-cycling (Bland's rule):
 
 | Strategy | `m.solver_options` / Python | Behaviour |
 |---|---|---|
-| `ActiveSetStrategy::Hybrid` | `"hybrid"` (**default**) | Batch-activates strongly violated inequalities up to available degrees of freedom at the start of the major step, batch-adds tied orthogonal blocking variable bounds when the active Jacobian is full-rank, and performs bounded multi-drops on large models (`n_p + m > 50`) before refining with single pivots. Switches permanently to single-pivot Bland's rule for the remainder of the QP upon detecting any repeated working-set hash. |
+| `ActiveSetStrategy::Hybrid` | `"hybrid"` (**default**) | Runs Moré–Toraldo projected-gradient pre-identification on bound-constrained QPs (`m == 0`), batch-activates strongly violated inequalities up to available degrees of freedom at the start of the major step, batch-adds exact-tie orthogonal blocking variable bounds (up to 64 per pivot) and performs proportional batch-dropping (up to 64 negative multipliers) when full-rank, and switches permanently to single-pivot Bland's rule upon detecting any repeated working-set hash. |
 | `ActiveSetStrategy::Classic` | `"classic"` | Classic primal active-set QP (Nocedal & Wright Ch. 16/18): adds one blocking constraint or drops one most-negative multiplier per minor iteration, with Bland's rule on cycling. |
-| `ActiveSetStrategy::Pdas` | `"pdas"` | Primal-dual active-set (Facchinei–Fischer–Kanzow $\Psi$-threshold / Hintermüller–Ito–Kunisch): applies $\Psi$-hysteresis (`active_set_drop_tol`) to dual drop thresholds and batch-drops up to 16 negative multipliers per minor step, falling back to single-pivot Bland's rule on cycling. |
+| `ActiveSetStrategy::Pdas` | `"pdas"` | Primal-dual active-set (Facchinei–Fischer–Kanzow $\Psi$-threshold / Hintermüller–Ito–Kunisch): applies $\Psi$-hysteresis (`active_set_drop_tol`) to dual drop thresholds with proportional batch-dropping and exact-tie bound activation, falling back to single-pivot Bland's rule on cycling. |
 
 ---
 
-## 3. Globalization, Hessians, and MINLP Compatibility
+## 3. Globalization, Higher-Order Halley–SQP, Hessians, and MINLP Compatibility
 
+- **Higher-order Halley–SQP (`step_method`):** On nonlinear problems, once the reduced active-set
+  QP converges, `Algorithm::ActiveSet` honours `step_method` (`halley-shamanskii` default,
+  `halley`, `chebyshev`, `newton`) and `higher_order_gate`. It evaluates exact directional
+  third-order curvature (`third_order_directional`) and solves one extra backsolve on the already-
+  factored reduced active-set KKT matrix (`cache.kkt`) for the third-order Rational Halley step
+  (plus an optional Shamanskii refinement backsolve under `halley-shamanskii`), updating dual
+  multipliers to $O(\|\Delta w\|^3)$ accuracy and immediately adding any newly hit free variable
+  bound to the working set.
 - **Filter line search & SOC:** Major steps are globalized with a Fletcher–Leyffer / Wächter–Biegler
   filter on $(\theta(x), f(x))$, watchdog steps, and optional second-order correction
   (`active_set_soc`, default `on`) reusing the final reduced KKT factorization with zero extra
   factorizations.
 - **Inertia regularization:** Exact `(n_f, m_a, 0)` inertia is enforced via primal regularization
-  $\delta_w$ (decaying down to `1e-20`) while keeping $\delta_c = 0$ unless the active Jacobian is
-  genuinely rank-deficient (`inr.negative < m_a`).
+  $\delta_w$ (starting directly at `1e-6` on pure LPs with $H \equiv 0$, decaying down to `1e-20`
+  on NLPs) while keeping $\delta_c = 0$ unless the active Jacobian is genuinely rank-deficient
+  (`inr.negative < m_a`).
 - **Feasibility restoration:** When the linearized QP is infeasible or line search stalls, the
   solver runs pure active-set feasibility restoration on `RestorationNlp` (clamped `z_ref`,
   full-rank `(p, n)` initial basis) and estimates least-squares equality multipliers on return.
@@ -121,7 +130,7 @@ Options can be set either through `m.solver_options` or as keyword arguments to 
 
 | Option | Values | Default | Meaning |
 |---|---|---|---|
-| `algorithm` | `"filter"`, `"interim"`, `"active-set"` | `"filter"` | Selects the NLP algorithm. |
+| `algorithm` | `"filter"`, `"interim"`, `"active-set"`, `"semi-active"` | `"filter"` | Selects the NLP algorithm. |
 | `active_set_strategy` | `"hybrid"`, `"classic"`, `"pdas"` | `"hybrid"` | Working-set update strategy. |
 | `active_set_max_minor` | whole number `>= 1` | `80` | Max minor QP iterations per major NLP iteration (linear/quadratic problems allow up to `min(500, max(max_minor, 2*(n+m)))`). |
 | `active_set_tol` | positive float | `1e-8` | Primal threshold for treating a bound or inequality as active. |
@@ -130,4 +139,5 @@ Options can be set either through `m.solver_options` or as keyword arguments to 
 
 After solving, `m._rust_result.active_set_stats` reports a dictionary with
 `minor_iterations`, `working_set_changes`, `active_constraints`, `semi_active_constraints`,
-`symbolic_rebuilds`, and `factorizations`.
+`symbolic_rebuilds`, and `factorizations`, and `m._rust_result.halley_attempted` /
+`halley_accepted` report higher-order Halley–SQP step acceptance.

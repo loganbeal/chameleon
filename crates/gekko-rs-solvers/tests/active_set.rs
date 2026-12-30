@@ -107,6 +107,11 @@ fn strategies_all_solve_hs071_and_report_stats() {
             "{strategy:?}: active={}",
             st.active_constraints
         );
+        assert!(
+            r.halley_stats.attempted >= 1 && r.halley_stats.accepted >= 1,
+            "{strategy:?}: halley_stats={:?}",
+            r.halley_stats
+        );
     }
 }
 
