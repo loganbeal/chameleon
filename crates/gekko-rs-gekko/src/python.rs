@@ -1496,7 +1496,12 @@ impl PyCompiledModel {
         active_set_max_minor=None,
         active_set_tol=None,
         active_set_drop_tol=None,
-        active_set_soc=None
+        active_set_soc=None,
+        semi_active_active_tol=None,
+        semi_active_inactive_tol=None,
+        semi_active_enter_tol=None,
+        semi_active_max_switches=None,
+        semi_active_init_inactive=None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn solve<'py>(
@@ -1525,6 +1530,11 @@ impl PyCompiledModel {
         active_set_tol: Option<f64>,
         active_set_drop_tol: Option<f64>,
         active_set_soc: Option<bool>,
+        semi_active_active_tol: Option<f64>,
+        semi_active_inactive_tol: Option<f64>,
+        semi_active_enter_tol: Option<f64>,
+        semi_active_max_switches: Option<usize>,
+        semi_active_init_inactive: Option<bool>,
     ) -> PyResult<Bound<'py, PyDict>> {
         guarded(|| {
             let (x, p) = self.point(x, p);
@@ -1545,9 +1555,10 @@ impl PyCompiledModel {
                 Some("filter") => Algorithm::Filter,
                 Some("interim") => Algorithm::Interim,
                 Some("active-set") => Algorithm::ActiveSet,
+                Some("semi-active") => Algorithm::SemiActive,
                 Some(other) => {
                     return Err(PyValueError::new_err(format!(
-                        "algorithm must be 'filter', 'interim' or 'active-set', got {other:?}"
+                        "algorithm must be 'filter', 'interim', 'active-set' or 'semi-active', got {other:?}"
                     )))
                 }
             };
@@ -1590,6 +1601,42 @@ impl PyCompiledModel {
             }
             if let Some(soc) = active_set_soc {
                 active_set_opts.soc = soc;
+            }
+            let mut semi_active_opts = self.active_set.semi_active.clone();
+            if let Some(at) = semi_active_active_tol {
+                if !at.is_finite() || at <= 0.0 {
+                    return Err(PyValueError::new_err(
+                        "semi_active_active_tol must be a positive number",
+                    ));
+                }
+                semi_active_opts.active_tol = at;
+            }
+            if let Some(it) = semi_active_inactive_tol {
+                if !it.is_finite() || it <= 0.0 {
+                    return Err(PyValueError::new_err(
+                        "semi_active_inactive_tol must be a positive number",
+                    ));
+                }
+                semi_active_opts.inactive_tol = it;
+            }
+            if let Some(et) = semi_active_enter_tol {
+                if !et.is_finite() || et <= 0.0 {
+                    return Err(PyValueError::new_err(
+                        "semi_active_enter_tol must be a positive number",
+                    ));
+                }
+                semi_active_opts.enter_tol = et;
+            }
+            if let Some(ms) = semi_active_max_switches {
+                if ms == 0 {
+                    return Err(PyValueError::new_err(
+                        "semi_active_max_switches must be a whole number >= 1",
+                    ));
+                }
+                semi_active_opts.max_switches = ms;
+            }
+            if let Some(ii) = semi_active_init_inactive {
+                semi_active_opts.init_inactive = ii;
             }
             let linear_solver = match linear_solver {
                 "auto" => LinearSolver::Auto,
@@ -1766,6 +1813,7 @@ impl PyCompiledModel {
                 third_order,
                 higher_order_gate,
                 active_set: active_set_opts,
+                semi_active: semi_active_opts,
             };
             let mut stats = None;
             let mut costates: Vec<Vec<f64>> = Vec::new();
@@ -1887,6 +1935,7 @@ impl PyCompiledModel {
                 Algorithm::Filter => "filter",
                 Algorithm::Interim => "interim",
                 Algorithm::ActiveSet => "active-set",
+                Algorithm::SemiActive => "semi-active",
             };
             let as_strat_label = match opts.active_set.strategy {
                 ActiveSetStrategy::Hybrid => "hybrid",

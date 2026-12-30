@@ -658,3 +658,66 @@ def test_active_set_invalid_options_raise(isolated_solve):
     isolated_solve.assert_clean(m)
     isolated_solve.assert_clean(m2)
 
+
+def test_semi_active_on_hs071(isolated_solve):
+    m = _m()
+    x = _hs071(m)
+    res = gekko_rust.solve(
+        m,
+        disp=False,
+        algorithm="semi-active",
+        semi_active_active_tol=1e-3,
+        semi_active_inactive_tol=0.1,
+        semi_active_enter_tol=1e-2,
+        semi_active_max_switches=4,
+        semi_active_init_inactive=True,
+    )
+    assert res.success
+    assert res.options["algorithm"] == "semi-active"
+    assert res.active_set_stats is not None
+    assert res.active_set_stats["factorizations"] >= 1
+    assert res.objective == pytest.approx(HS071_F, rel=1e-5)
+    assert [v.value[0] for v in x] == pytest.approx(list(HS071_X), rel=1e-4)
+    isolated_solve.assert_clean(m)
+
+
+def test_semi_active_via_solver_options(isolated_solve, ext):
+    m = _m()
+    x = _hs071(m)
+    m.solver_options = [
+        "algorithm semi-active",
+        "semi_active_active_tol 1e-3",
+        "semi_active_inactive_tol 0.2",
+        "semi_active_enter_tol 1e-2",
+        "semi_active_max_switches 5",
+        "semi_active_init_inactive off",
+    ]
+    m.options.SOLVER_EXTENSION = "RUST"
+    m.solve(disp=False)
+    assert m.options.APPSTATUS == 1
+    assert m._rust_result.options["algorithm"] == "semi-active"
+    assert m._rust_result.active_set_stats is not None
+    assert [v.value[0] for v in x] == pytest.approx(list(HS071_X), rel=1e-4)
+    isolated_solve.assert_clean(m)
+
+
+def test_semi_active_invalid_options_raise(isolated_solve):
+    m = _m()
+    _hs071(m)
+    with pytest.raises(ValueError, match="semi_active_active_tol"):
+        gekko_rust.solve(m, disp=False, algorithm="semi-active", semi_active_active_tol=0.0)
+    with pytest.raises(ValueError, match="semi_active_inactive_tol"):
+        gekko_rust.solve(m, disp=False, algorithm="semi-active", semi_active_inactive_tol=-1.0)
+    with pytest.raises(ValueError, match="semi_active_enter_tol"):
+        gekko_rust.solve(m, disp=False, algorithm="semi-active", semi_active_enter_tol=0.0)
+    with pytest.raises(ValueError, match="semi_active_max_switches"):
+        gekko_rust.solve(m, disp=False, algorithm="semi-active", semi_active_max_switches=0)
+    m2 = _m()
+    _hs071(m2)
+    m2.solver_options = ["semi_active_init_inactive maybe"]
+    with pytest.raises(gekko_rust.UnsupportedFeatureError):
+        gekko_rust.solve(m2, disp=False)
+    isolated_solve.assert_clean(m)
+    isolated_solve.assert_clean(m2)
+
+

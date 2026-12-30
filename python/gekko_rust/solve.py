@@ -354,6 +354,11 @@ def solve(
     active_set_tol: float | None = None,
     active_set_drop_tol: float | None = None,
     active_set_soc: bool | None = None,
+    semi_active_active_tol: float | None = None,
+    semi_active_inactive_tol: float | None = None,
+    semi_active_enter_tol: float | None = None,
+    semi_active_max_switches: int | None = None,
+    semi_active_init_inactive: bool | None = None,
 ) -> RustSolveResult:
     """Solve the GEKKO model ``m`` in Rust (IMODE 1 to 9) and write the results back.
 
@@ -365,9 +370,10 @@ def solve(
     unsupported, and :class:`SolveError` when the solver does not converge and ``debug >= 1``.
 
     ``algorithm`` is ``"filter"`` (default, robust filter interior-point method with feasibility
-    restoration), ``"active-set"`` (reduced-space filter-SQP active-set method), or ``"interim"``
-    (Phase 3 interior-point oracle; ADR-0007). ``None`` honours ``m.solver_options`` (default
-    ``"filter"``).
+    restoration), ``"active-set"`` (reduced-space filter-SQP active-set method),
+    ``"semi-active"`` (hybrid interior-point / active-set solver via three-way active /
+    semi-active / inactive partitioning), or ``"interim"`` (Phase 3 interior-point oracle;
+    ADR-0007). ``None`` honours ``m.solver_options`` (default ``"filter"``).
     ``linear_solver`` is ``"auto"`` (dense up to n + m = 50, sparse above), ``"dense"``,
     ``"sparse"`` (with a threshold-pivoting fallback for zero and small pivots; ADR-0016) or
     ``"sparse-static"`` (the sparse factorization without pivoting).
@@ -387,6 +393,10 @@ def solve(
     ``active_set_tol`` sets the primal active-bound tolerance (default 1e-8);
     ``active_set_drop_tol`` sets the Ψ multiplier drop hysteresis (default 0.1);
     ``active_set_soc`` enables second-order correction on active constraints (default True).
+    ``semi_active_active_tol`` (default 1e-3), ``semi_active_inactive_tol`` (default 1e-1),
+    ``semi_active_enter_tol`` (default 1e-2), ``semi_active_max_switches`` (default 3), and
+    ``semi_active_init_inactive`` (default False) tune the three-way partition in
+    ``algorithm="semi-active"``.
     ``None`` honours ``m.solver_options``.
     """
     raw = extract(m)
@@ -414,6 +424,11 @@ def solve(
         active_set_tol=active_set_tol,
         active_set_drop_tol=active_set_drop_tol,
         active_set_soc=active_set_soc,
+        semi_active_active_tol=semi_active_active_tol,
+        semi_active_inactive_tol=semi_active_inactive_tol,
+        semi_active_enter_tol=semi_active_enter_tol,
+        semi_active_max_switches=semi_active_max_switches,
+        semi_active_init_inactive=semi_active_init_inactive,
     )
     report = compiled.solve(
         tol=options["tol"],

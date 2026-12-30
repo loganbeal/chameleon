@@ -70,6 +70,8 @@ pub struct SolveOptions {
     pub higher_order_gate: HigherOrderGate,
     /// Configuration options for the active-set NLP solver (`Algorithm::ActiveSet`).
     pub active_set: ActiveSetOptions,
+    /// Configuration options for the hybrid semi-active-set NLP solver (`Algorithm::SemiActive`).
+    pub semi_active: crate::semi_active::SemiActiveOptions,
 }
 
 /// Barrier parameter update of the filter method (IPOPT option `mu_strategy`;
@@ -112,6 +114,8 @@ pub enum Algorithm {
     Interim,
     /// Reduced-space filter-SQP active-set method (`active_set.rs`).
     ActiveSet,
+    /// Hybrid interior-point / active-set method via a three-way semi-active partition (`semi_active.rs`).
+    SemiActive,
 }
 
 impl Default for SolveOptions {
@@ -135,6 +139,7 @@ impl Default for SolveOptions {
             third_order: ThirdOrderSource::default(),
             higher_order_gate: HigherOrderGate::default(),
             active_set: ActiveSetOptions::default(),
+            semi_active: crate::semi_active::SemiActiveOptions::default(),
         }
     }
 }
@@ -621,6 +626,9 @@ fn solve_with_optional_guard(
                 Algorithm::ActiveSet => {
                     crate::active_set::solve(&diff, Some(&init_x), p, &inner_opts)?
                 }
+                Algorithm::SemiActive => {
+                    crate::semi_active::solve(&diff, Some(&init_x), p, &inner_opts)?
+                }
             };
             report.x.truncate(orig_vars);
             report.z_lower.truncate(orig_vars);
@@ -634,6 +642,7 @@ fn solve_with_optional_guard(
                 Algorithm::Interim => solve_impl(d, x0, p, opts)?,
                 Algorithm::Filter => crate::filter::solve(d, x0, p, opts)?,
                 Algorithm::ActiveSet => crate::active_set::solve(d, x0, p, opts)?,
+                Algorithm::SemiActive => crate::semi_active::solve(d, x0, p, opts)?,
             }
         }
     } else {
@@ -641,6 +650,7 @@ fn solve_with_optional_guard(
             Algorithm::Interim => solve_impl(d, x0, p, opts)?,
             Algorithm::Filter => crate::filter::solve(d, x0, p, opts)?,
             Algorithm::ActiveSet => crate::active_set::solve(d, x0, p, opts)?,
+            Algorithm::SemiActive => crate::semi_active::solve(d, x0, p, opts)?,
         }
     };
     if !report.status.is_success()

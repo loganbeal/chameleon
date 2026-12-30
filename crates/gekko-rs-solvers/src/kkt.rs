@@ -358,7 +358,6 @@ impl Kkt {
     /// bottom-right block is `-diag(c_diag + dc)`). Used by the semi-active-set solver where
     /// condensed semi-active inequality slacks contribute `-1 / Sigma_s` on the constraint
     /// diagonal while active/equality rows have `0`.
-    #[allow(dead_code)]
     pub(crate) fn factor_with_c_diag(
         &mut self,
         hv: &[f64],
@@ -408,6 +407,42 @@ impl Kkt {
         self.values[n + nj..].iter_mut().for_each(|v| *v = -dc);
         self.low_rank = None;
         let inr0 = self.factor_base(dc)?;
+        if inr0.zero > 0 {
+            return Ok(inr0);
+        }
+        match low_rank {
+            Some(lr) if lr.rank() > 0 => self.attach_low_rank(lr.clone(), inr0),
+            _ => Ok(inr0),
+        }
+    }
+
+    /// Like [`Kkt::factor_lbfgs`], with a per-constraint negative diagonal `-(c_diag + dc)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn factor_lbfgs_with_c_diag(
+        &mut self,
+        sigma_diag: f64,
+        nb: usize,
+        low_rank: Option<&LowRankHessian>,
+        sigma: &[f64],
+        jv: &[f64],
+        c_diag: &[f64],
+        dw: f64,
+        dc: f64,
+    ) -> Result<Inertia, LinalgError> {
+        debug_assert_eq!(self.n_hess, 0);
+        let (n, m) = (self.n, self.m);
+        let nj = self.coords.len() - n - m;
+        for (k, (v, &s)) in self.values[..n].iter_mut().zip(sigma).enumerate() {
+            let h_diag = if k < nb { sigma_diag } else { 0.0 };
+            *v = h_diag + s + dw;
+        }
+        self.values[n..n + nj].copy_from_slice(jv);
+        for (v, &cd) in self.values[n + nj..].iter_mut().zip(c_diag) {
+            *v = -(cd + dc);
+        }
+        self.low_rank = None;
+        let has_neg_diag = dc > 0.0 || c_diag.iter().any(|&v| v > 0.0);
+        let inr0 = self.factor_base(if has_neg_diag { dc.max(1e-16) } else { 0.0 })?;
         if inr0.zero > 0 {
             return Ok(inr0);
         }

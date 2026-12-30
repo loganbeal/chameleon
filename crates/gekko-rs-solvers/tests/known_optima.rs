@@ -40,3 +40,15 @@ mod active_set_sparse {
     const LINEAR: gekko_rs_solvers::LinearSolver = gekko_rs_solvers::LinearSolver::Sparse;
     include!("suite/known_optima.rs");
 }
+
+mod semi_active {
+    const ALGO: gekko_rs_solvers::Algorithm = gekko_rs_solvers::Algorithm::SemiActive;
+    const LINEAR: gekko_rs_solvers::LinearSolver = gekko_rs_solvers::LinearSolver::Auto;
+    include!("suite/known_optima.rs");
+}
+
+mod semi_active_sparse {
+    const ALGO: gekko_rs_solvers::Algorithm = gekko_rs_solvers::Algorithm::SemiActive;
+    const LINEAR: gekko_rs_solvers::LinearSolver = gekko_rs_solvers::LinearSolver::Sparse;
+    include!("suite/known_optima.rs");
+}
