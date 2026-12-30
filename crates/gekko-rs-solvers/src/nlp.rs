@@ -54,6 +54,17 @@ pub trait Nlp {
     fn bfgs_dim(&self) -> usize {
         self.n()
     }
+    /// For each constraint row `r`, `Some(slack_col)` if row `r` is an inequality
+    /// `c_r(x) - z[slack_col] = 0` whose slack variable `z[slack_col]` appears only in row `r`
+    /// (Jacobian entry `-1`, zero objective gradient, zero Hessian), or `None` for an equality.
+    /// Empty slice means no rows are flagged as inequality slacks.
+    fn inequality_slack(&self) -> &[Option<usize>] {
+        &[]
+    }
+    /// True when all constraints are linear (constant Jacobian).
+    fn has_linear_constraints(&self) -> bool {
+        false
+    }
     /// For a restoration problem: the inner problem's objective and residuals at the inner part
     /// of `w`. `None` for any other NLP.
     fn inner_point(&mut self, _w: &[f64]) -> Option<Result<(f64, Vec<f64>), ModelError>> {
@@ -442,6 +453,12 @@ impl Nlp for ModelNlp<'_> {
     }
     fn bfgs_dim(&self) -> usize {
         self.free.len()
+    }
+    fn inequality_slack(&self) -> &[Option<usize>] {
+        &self.slack_of
+    }
+    fn has_linear_constraints(&self) -> bool {
+        self.d.has_linear_constraints()
     }
     fn hessian(
         &mut self,

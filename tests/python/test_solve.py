@@ -589,3 +589,72 @@ def test_higher_order_invalid_options_raise(isolated_solve):
     with pytest.raises(gekko_rust.UnsupportedFeatureError):
         gekko_rust.solve(m, disp=False, algorithm="interim", step_method="halley")
     isolated_solve.assert_clean(m)
+
+
+@pytest.mark.parametrize("strategy", ["hybrid", "classic", "pdas"])
+def test_active_set_strategies_on_hs071(isolated_solve, strategy):
+    m = _m()
+    x = _hs071(m)
+    res = gekko_rust.solve(
+        m,
+        disp=False,
+        algorithm="active-set",
+        active_set_strategy=strategy,
+        active_set_max_minor=60,
+        active_set_soc=True,
+    )
+    assert res.success
+    assert res.options["algorithm"] == "active-set"
+    assert res.options["active_set_strategy"] == strategy
+    assert res.active_set_stats is not None
+    assert res.active_set_stats["minor_iterations"] >= 1
+    assert res.active_set_stats["factorizations"] >= 1
+    assert res.active_set_stats["active_constraints"] >= 2
+    assert res.active_set_stats["semi_active_constraints"] == 0
+    assert res.objective == pytest.approx(HS071_F, rel=1e-5)
+    assert [v.value[0] for v in x] == pytest.approx(list(HS071_X), rel=1e-4)
+    isolated_solve.assert_clean(m)
+
+
+def test_active_set_via_solver_options(isolated_solve, ext):
+    m = _m()
+    x = _hs071(m)
+    m.solver_options = [
+        "algorithm active-set",
+        "active_set_strategy pdas",
+        "active_set_max_minor 50",
+        "active_set_tol 1e-8",
+        "active_set_drop_tol 0.1",
+        "active_set_soc on",
+    ]
+    m.options.SOLVER_EXTENSION = "RUST"
+    m.solve(disp=False)
+    assert m.options.APPSTATUS == 1
+    assert m._rust_result.options["algorithm"] == "active-set"
+    assert m._rust_result.options["active_set_strategy"] == "pdas"
+    assert m._rust_result.active_set_stats is not None
+    assert [v.value[0] for v in x] == pytest.approx(list(HS071_X), rel=1e-4)
+    isolated_solve.assert_clean(m)
+
+
+def test_active_set_invalid_options_raise(isolated_solve):
+    m = _m()
+    _hs071(m)
+    with pytest.raises(ValueError, match="algorithm"):
+        gekko_rust.solve(m, disp=False, algorithm="simplex")
+    with pytest.raises(ValueError, match="active_set_strategy"):
+        gekko_rust.solve(m, disp=False, algorithm="active-set", active_set_strategy="bogus")
+    with pytest.raises(ValueError, match="active_set_max_minor"):
+        gekko_rust.solve(m, disp=False, algorithm="active-set", active_set_max_minor=0)
+    with pytest.raises(ValueError, match="active_set_tol"):
+        gekko_rust.solve(m, disp=False, algorithm="active-set", active_set_tol=0.0)
+    with pytest.raises(ValueError, match="active_set_drop_tol"):
+        gekko_rust.solve(m, disp=False, algorithm="active-set", active_set_drop_tol=-1.0)
+    m2 = _m()
+    _hs071(m2)
+    m2.solver_options = ["active_set_strategy bogus"]
+    with pytest.raises(gekko_rust.UnsupportedFeatureError):
+        gekko_rust.solve(m2, disp=False)
+    isolated_solve.assert_clean(m)
+    isolated_solve.assert_clean(m2)
+

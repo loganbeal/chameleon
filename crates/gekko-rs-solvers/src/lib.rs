@@ -10,6 +10,7 @@
 //! | Module | Contents | Numerical spec |
 //! |---|---|---|
 //! | [`filter`] | The default method: filter line search and feasibility restoration over the [`Nlp`] interface | `docs/numerical/filter-line-search.md` |
+//! | [`active_set`] | Reduced-space filter-SQP active-set NLP solver ([`Algorithm::ActiveSet`]) | `docs/numerical/active-set.md` |
 //! | [`ipm`] | Entry points [`solve`] and [`solve_from`], options, reports, and the earlier interim method ([`Algorithm::Interim`]), kept as an oracle | `docs/numerical/interior-point.md` |
 //! | [`minlp`] | Branch and bound over integer variables | `docs/numerical/minlp.md` |
 //! | [`integrate`] | Radau IIA, Dormand–Prince 5(4) and stepped collocation, with sensitivities | `docs/numerical/shooting.md` |
@@ -20,6 +21,7 @@
 
 #![allow(clippy::result_large_err)] // ModelError is the cold error path.
 
+pub mod active_set;
 pub mod bfgs;
 pub mod filter;
 pub mod halley;
@@ -34,6 +36,7 @@ pub mod shooting;
 pub mod shooting_ocp;
 pub mod tiered;
 
+pub use active_set::{ActiveSetOptions, ActiveSetStats, ActiveSetStrategy};
 pub use bfgs::{HessianApproximation, DEFAULT_LBFGS_HISTORY};
 pub use halley::{
     HigherOrderGate, HigherOrderStats, StepMethod, ThirdOrderSource, DEFAULT_THIRD_ORDER_HISTORY,

@@ -6,9 +6,9 @@
 //! `gekko_rust.InternalError` (spec §18): no panic crosses the FFI boundary.
 
 use crate::lower::{
-    check, cold_start, connection_aliases, data_rows, higher_order_settings, imode, lower,
-    lower_dynamic_parts, minlp_settings, next_reference_start, shooting_settings,
-    HigherOrderSettings, LowerPurpose, ShootingHessian,
+    active_set_settings, check, cold_start, connection_aliases, data_rows, higher_order_settings,
+    imode, lower, lower_dynamic_parts, minlp_settings, next_reference_start, shooting_settings,
+    ActiveSetSettings, HigherOrderSettings, LowerPurpose, ShootingHessian,
 };
 use crate::raw::*;
 use gekko_rs_autodiff::DiffModel;
@@ -25,8 +25,9 @@ use gekko_rs_solvers::shooting_ocp::{
     solve_shooting, HessianMode, InputSource, OcpLayout, ShootingOcp,
 };
 use gekko_rs_solvers::{
-    Algorithm, HessianApproximation, HigherOrderGate, LinearSolver, MuStrategy, SolveOptions,
-    SolveStatus, StepMethod, ThirdOrderSource, DEFAULT_LBFGS_HISTORY, DEFAULT_THIRD_ORDER_HISTORY,
+    ActiveSetStrategy, Algorithm, HessianApproximation, HigherOrderGate, LinearSolver, MuStrategy,
+    SolveOptions, SolveStatus, StepMethod, ThirdOrderSource, DEFAULT_LBFGS_HISTORY,
+    DEFAULT_THIRD_ORDER_HISTORY,
 };
 use pyo3::create_exception;
 use pyo3::exceptions::{PyException, PyTypeError, PyValueError};
@@ -529,6 +530,8 @@ pub struct PyCompiledModel {
     dmc: crate::lower::DmcSolverSettings,
     /// Higher-order step method, third-order source and gate from `m.solver_options`.
     higher_order: HigherOrderSettings,
+    /// Algorithm and active-set settings from `m.solver_options`.
+    active_set: ActiveSetSettings,
     /// Remarks of the transcription (a tie dropped because both sides are one copy).
     notes: Vec<String>,
 }
@@ -1477,7 +1480,7 @@ impl PyCompiledModel {
         max_iter=250,
         max_time=1e20,
         log=true,
-        algorithm="filter",
+        algorithm=None,
         linear_solver="auto",
         mu_strategy="adaptive",
         hessian_approximation=None,
@@ -1488,7 +1491,12 @@ impl PyCompiledModel {
         higher_order_gate=None,
         higher_order_tol=None,
         higher_order_ratio=None,
-        higher_order_warmup=None
+        higher_order_warmup=None,
+        active_set_strategy=None,
+        active_set_max_minor=None,
+        active_set_tol=None,
+        active_set_drop_tol=None,
+        active_set_soc=None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn solve<'py>(
@@ -1500,7 +1508,7 @@ impl PyCompiledModel {
         max_iter: usize,
         max_time: f64,
         log: bool,
-        algorithm: &str,
+        algorithm: Option<&str>,
         linear_solver: &str,
         mu_strategy: &str,
         hessian_approximation: Option<&str>,
@@ -1512,6 +1520,11 @@ impl PyCompiledModel {
         higher_order_tol: Option<f64>,
         higher_order_ratio: Option<f64>,
         higher_order_warmup: Option<usize>,
+        active_set_strategy: Option<&str>,
+        active_set_max_minor: Option<usize>,
+        active_set_tol: Option<f64>,
+        active_set_drop_tol: Option<f64>,
+        active_set_soc: Option<bool>,
     ) -> PyResult<Bound<'py, PyDict>> {
         guarded(|| {
             let (x, p) = self.point(x, p);
@@ -1528,14 +1541,56 @@ impl PyCompiledModel {
                 return Err(PyValueError::new_err("tol and max_time must be positive"));
             }
             let algorithm = match algorithm {
-                "filter" => Algorithm::Filter,
-                "interim" => Algorithm::Interim,
-                other => {
+                None => self.active_set.algorithm,
+                Some("filter") => Algorithm::Filter,
+                Some("interim") => Algorithm::Interim,
+                Some("active-set") => Algorithm::ActiveSet,
+                Some(other) => {
                     return Err(PyValueError::new_err(format!(
-                        "algorithm must be 'filter' or 'interim', got {other:?}"
+                        "algorithm must be 'filter', 'interim' or 'active-set', got {other:?}"
                     )))
                 }
             };
+            let mut active_set_opts = self.active_set.options.clone();
+            if let Some(st) = active_set_strategy {
+                active_set_opts.strategy = match st {
+                    "hybrid" => ActiveSetStrategy::Hybrid,
+                    "classic" => ActiveSetStrategy::Classic,
+                    "pdas" => ActiveSetStrategy::Pdas,
+                    other => {
+                        return Err(PyValueError::new_err(format!(
+                        "active_set_strategy must be 'hybrid', 'classic' or 'pdas', got {other:?}"
+                    )))
+                    }
+                };
+            }
+            if let Some(mm) = active_set_max_minor {
+                if mm == 0 {
+                    return Err(PyValueError::new_err(
+                        "active_set_max_minor must be a whole number >= 1",
+                    ));
+                }
+                active_set_opts.max_minor_iter = mm;
+            }
+            if let Some(at) = active_set_tol {
+                if !at.is_finite() || at <= 0.0 {
+                    return Err(PyValueError::new_err(
+                        "active_set_tol must be a positive number",
+                    ));
+                }
+                active_set_opts.active_tol = at;
+            }
+            if let Some(dt) = active_set_drop_tol {
+                if !dt.is_finite() || dt < 0.0 {
+                    return Err(PyValueError::new_err(
+                        "active_set_drop_tol must be a non-negative number",
+                    ));
+                }
+                active_set_opts.drop_tol = dt;
+            }
+            if let Some(soc) = active_set_soc {
+                active_set_opts.soc = soc;
+            }
             let linear_solver = match linear_solver {
                 "auto" => LinearSolver::Auto,
                 "dense" => LinearSolver::Dense,
@@ -1710,6 +1765,7 @@ impl PyCompiledModel {
                 step_method,
                 third_order,
                 higher_order_gate,
+                active_set: active_set_opts,
             };
             let mut stats = None;
             let mut costates: Vec<Vec<f64>> = Vec::new();
@@ -1827,10 +1883,36 @@ impl PyCompiledModel {
                 ThirdOrderSource::SchnabelFrank { .. } => "schnabel-frank",
                 ThirdOrderSource::FiniteDifference => "fd",
             };
+            let algo_label = match opts.algorithm {
+                Algorithm::Filter => "filter",
+                Algorithm::Interim => "interim",
+                Algorithm::ActiveSet => "active-set",
+            };
+            let as_strat_label = match opts.active_set.strategy {
+                ActiveSetStrategy::Hybrid => "hybrid",
+                ActiveSetStrategy::Classic => "classic",
+                ActiveSetStrategy::Pdas => "pdas",
+            };
+            d.set_item("algorithm", algo_label)?;
+            d.set_item("active_set_strategy", as_strat_label)?;
             d.set_item("step_method", step_label)?;
             d.set_item("third_order", third_label)?;
             d.set_item("halley_attempted", r.halley_stats.attempted)?;
             d.set_item("halley_accepted", r.halley_stats.accepted)?;
+            let as_dict = PyDict::new(py);
+            as_dict.set_item("minor_iterations", r.active_set_stats.minor_iterations)?;
+            as_dict.set_item(
+                "working_set_changes",
+                r.active_set_stats.working_set_changes,
+            )?;
+            as_dict.set_item("active_constraints", r.active_set_stats.active_constraints)?;
+            as_dict.set_item(
+                "semi_active_constraints",
+                r.active_set_stats.semi_active_constraints,
+            )?;
+            as_dict.set_item("symbolic_rebuilds", r.active_set_stats.symbolic_rebuilds)?;
+            as_dict.set_item("factorizations", r.active_set_stats.factorizations)?;
+            d.set_item("active_set_stats", as_dict)?;
             let rows = PyList::empty(py);
             for it in &r.log {
                 rows.append((
@@ -1949,6 +2031,7 @@ fn compile_raw(
             };
         }
         let higher_order = higher_order_settings(&raw);
+        let active_set = active_set_settings(&raw);
         let purpose = self::purpose(purpose)?;
         // IMODE 8 and 9 build the IMODE 5 and 6 problems on the grid points (NODES = 2) and
         // solve them by shooting (shooting.md §5, A-36).
@@ -2277,6 +2360,7 @@ fn compile_raw(
             hessian_approximation,
             dmc,
             higher_order,
+            active_set,
             notes,
         })
     })

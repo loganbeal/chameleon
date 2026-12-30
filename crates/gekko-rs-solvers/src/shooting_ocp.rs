@@ -2360,6 +2360,7 @@ fn solve_once(
         solve_time: started.elapsed().as_secs_f64(),
         log: rep.log,
         halley_stats: rep.halley_stats,
+        active_set_stats: crate::active_set::ActiveSetStats::default(),
         message,
         domain_guards: 0,
         eliminated_intermediates: 0,

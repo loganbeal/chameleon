@@ -288,6 +288,12 @@ by `gekko_rust.check(m)` with its default purpose.
 | `higher_order_tol x` | positive number | 1.0 | Rust only. Scaled KKT error threshold for `higher_order_gate residual`. |
 | `higher_order_ratio x` | positive number | 0.5 | Rust only. Applied perturbation ratio bound for `higher_order_gate ratio`. |
 | `higher_order_warmup N` | whole number >= 0 | 1 | Rust only. Minimum local iterations before higher-order steps activate under `higher_order_gate ratio`. |
+| `algorithm <mode>` | `filter`, `interim`, `active-set` | `filter` | Rust only. Selects the NLP solver algorithm: `filter` (filter interior-point method, default), `interim` (legacy plain IPM), or `active-set` (reduced-space filter-SQP active-set solver; see [active-set.md](../numerical/active-set.md)). |
+| `active_set_strategy <mode>` | `hybrid`, `classic`, `pdas` | `hybrid` | Rust only. Working-set update heuristic for `algorithm active-set`: `hybrid` (batch violated/tied activations + single-pivot refinement with sticky Bland anti-cycling), `classic` (single-pivot primal active-set), or `pdas` (primal-dual active-set with $\Psi$-hysteresis). |
+| `active_set_max_minor N` | whole number >= 1 | 80 | Rust only. Maximum minor QP active-set iterations per major SQP iteration on nonlinear problems. |
+| `active_set_tol x` | positive number | 1e-8 | Rust only. Primal feasibility tolerance for treating a bound or inequality as active. |
+| `active_set_drop_tol x` | positive number | 0.1 | Rust only. Multiplier hysteresis scale used with the $\Psi$ identification measure in `active_set_strategy pdas`. |
+| `active_set_soc <mode>` | `on`, `off`, `1`, `0`, `true`, `false` | `on` | Rust only. Enables second-order correction (SOC) reusing the factored reduced active-set KKT matrix. |
 | `nlp_starts N` | whole number >= 1 | 1 | Rust only. Solve the model from your start and from N − 1 more points (the middle of each variable's bounds, then fixed-seed points in them; a side without a bound uses your value ± 10·max(1, \|value\|)), and return your start's answer unless another start converges to an objective lower by more than 1e-6·max(1, \|f\|). The answer is still a local optimum. Costs up to N solves; `m.options.ITERATIONS` is the total, `m._rust_result.multistart` lists each start's objective. A model with integer variables refuses N > 1: use `minlp_root_starts`. See [multistart.md](../numerical/multistart.md). |
 
 ### IMODE 1 to 6: integer variables (branch and bound)
@@ -318,7 +324,12 @@ Error texts (all `UnsupportedFeature`, feature `model.solver_options`):
 | `step_method cubic` | `... expected 'newton', 'chebyshev', 'halley', 'halley-shamanskii' or 'full-halley'` |
 | `third_order spsa` | `... expected 'exact', 'hosu', 'schnabel-frank' or 'fd'` |
 | `higher_order_gate never` | `... expected 'always', 'residual', 'ratio' or 'adaptive'` |
-| `domain_guard maybe` / `model_reduce maybe` | `... expected 'on' or 'off'` |
+| `algorithm simplex` | `... expected 'filter', 'interim' or 'active-set'` |
+| `active_set_strategy greedy` | `... expected 'hybrid', 'classic' or 'pdas'` |
+| `active_set_max_minor 0` | `... expected a whole number ≥ 1` |
+| `active_set_tol 0` | `... expected a positive number` |
+| `active_set_drop_tol -1` | `... expected a non-negative number` |
+| `active_set_soc maybe` / `domain_guard maybe` / `model_reduce maybe` | `... expected 'on' or 'off'` |
 | `sqrt_reformulation cubic` | `... expected 'guard' or 'smooth'` |
 | `tier_strategy greedy` | `... expected 'auto', 'iterative-release', 'lexicographic' or 'exact-penalty'` |
 | `equation_give_up random` | `... expected 'off', 'inequalities', 'equations', 'on' or 'all'` |
@@ -385,7 +396,7 @@ gekko_rust.solve(
     m,
     disp=True,
     debug=1,
-    algorithm="filter",
+    algorithm=None,
     linear_solver="auto",
     mu_strategy="adaptive",
     hessian_approximation=None,
@@ -397,6 +408,11 @@ gekko_rust.solve(
     higher_order_tol=None,
     higher_order_ratio=None,
     higher_order_warmup=None,
+    active_set_strategy=None,
+    active_set_max_minor=None,
+    active_set_tol=None,
+    active_set_drop_tol=None,
+    active_set_soc=None,
 )
 ```
 
@@ -409,10 +425,10 @@ stored as `m._rust_result`.
 | `m` | a `GEKKO` model | The model. Its GEKKO version must be 1.3.3, else `UnsupportedGekkoVersion` (set `GEKKO_RUST_ALLOW_UNTESTED_GEKKO=1` to try another version, unsupported). |
 | `disp` | `True` (default), `False` | Print the iteration log and a summary. The final line is ` Successful solution (gekko_rust)` on success. |
 | `debug` | 1 (default), 0 | With 1 or more, a failed solve raises `SolveError`. With 0 it does not; check `m.options.APPSTATUS` or `m._rust_result.success`. Errors before solving (`ModelError`) are raised regardless. |
-| `algorithm` | `"filter"` (default), `"interim"` | `"filter"`: the robust interior-point method with filter line search, feasibility restoration and inertia correction; this is what `m.solve()` uses, and the only one with the IMODE 4 sequential retry. `"interim"`: the earlier plain method, kept as an independent check. Anything else: `ValueError: algorithm must be 'filter' or 'interim', got 'newton'`. |
+| `algorithm` | `None` (default), `"filter"`, `"interim"`, `"active-set"` | Overrides `m.solver_options` (`None` honours `m.solver_options`, default `"filter"`). `"filter"`: the robust interior-point method with filter line search, feasibility restoration and inertia correction; `"active-set"`: reduced-space filter-SQP active-set solver (see [active-set.md](../numerical/active-set.md)); `"interim"`: the earlier plain IPM kept as an independent check. Anything else raises `ValueError`. |
 | `linear_solver` | `"auto"` (default), `"dense"`, `"sparse"`, `"sparse-static"` | Linear algebra of the Newton steps. `"auto"`: dense when `n + m <= 50`, sparse above. `"dense"`: dense factorization. `"sparse"`: sparse LDL^T with a threshold-pivoting fallback for zero and small pivots (ADR-0016). `"sparse-static"`: the sparse factorization without pivoting. Anything else: `ValueError: linear_solver must be 'auto', 'dense', 'sparse' or 'sparse-static', got 'ma57'`. |
 | `mu_strategy` | `"adaptive"` (default), `"adaptive-quality-function"`, `"monotone"` | Barrier parameter update strategy of the filter method (see [filter-line-search.md](../numerical/filter-line-search.md#21-barrier-parameter-update)). Anything else raises `ValueError`. |
-| `hessian_approximation` | `None` (default), `"exact"`, `"limited-memory"`, `"bfgs"` | Overrides `m.solver_options` for the Lagrangian Hessian approximation of the filter method (`None` honours `m.solver_options`, default `"exact"`). Anything else raises `ValueError`. |
+| `hessian_approximation` | `None` (default), `"exact"`, `"limited-memory"`, `"bfgs"` | Overrides `m.solver_options` for the Lagrangian Hessian approximation of the filter and active-set methods (`None` honours `m.solver_options`, default `"exact"`). Anything else raises `ValueError`. |
 | `limited_memory_max_history` | `None` (default), whole number >= 1 | Overrides the L-BFGS curvature history length (default 6). Values `< 1` raise `ValueError`. |
 | `step_method` | `None` (default), `"halley-shamanskii"`, `"halley"`, `"chebyshev"`, `"full-halley"`, `"newton"` | Overrides `m.solver_options` for the filter method's step rule (`None` honours `m.solver_options`, default `"halley-shamanskii"`). Incompatible combinations (such as explicitly passing `algorithm="interim"` with a higher-order step, or `step_method="full-halley"` with non-exact Hessians or non-`"exact"` `third_order`) raise `UnsupportedFeatureError` before solving. |
 | `third_order` | `None` (default), `"exact"`, `"schnabel-frank"`, `"hosu"`, `"fd"` | Overrides `m.solver_options` for the third-order derivative source (default `"exact"`; automatically resolves to `"schnabel-frank"` when `third_order=None` and `hessian_approximation` is `"bfgs"` or `"limited-memory"`). |
@@ -421,8 +437,13 @@ stored as `m._rust_result`.
 | `higher_order_tol` | `None` (default), positive float | Overrides the scaled KKT residual threshold for `"residual"` gating (default `1.0`). |
 | `higher_order_ratio` | `None` (default), positive float | Overrides the applied correction-ratio cap for `"ratio"` gating (default `0.5`). |
 | `higher_order_warmup` | `None` (default), whole number >= 0 | Overrides the local warmup iteration count for `"ratio"` gating (default `1`). |
+| `active_set_strategy` | `None` (default), `"hybrid"`, `"classic"`, `"pdas"` | Overrides `m.solver_options` for the active-set working-set update strategy (default `"hybrid"`). |
+| `active_set_max_minor` | `None` (default), whole number >= 1 | Overrides the per-major-iteration minor QP iteration budget (default `80`). |
+| `active_set_tol` | `None` (default), positive float | Overrides the primal active-set tolerance (default `1e-8`). |
+| `active_set_drop_tol` | `None` (default), positive float | Overrides the $\Psi$ dual drop hysteresis factor (default `0.1`). |
+| `active_set_soc` | `None` (default), `bool` | Overrides whether second-order correction is enabled for `algorithm="active-set"` (default `True`). |
 
-`m.solve()` always uses the defaults (`filter`, `auto`, `adaptive` barrier update, `halley-shamanskii` + `exact` + `adaptive` gate, and whatever `m.solver_options` sets for the Hessian and higher-order step options). Higher-order acceptance statistics are exposed on `m._rust_result.halley_attempted` and `m._rust_result.halley_accepted`. Tolerance, iteration and time limits are
+`m.solve()` always uses the defaults (`filter`, `auto`, `adaptive` barrier update, `halley-shamanskii` + `exact` + `adaptive` gate, and whatever `m.solver_options` sets for `algorithm`, active-set, Hessian, and higher-order step options). Higher-order acceptance statistics are exposed on `m._rust_result.halley_attempted` and `m._rust_result.halley_accepted`; active-set statistics are exposed on `m._rust_result.active_set_stats`. Tolerance, iteration and time limits are
 taken from `m.options` as in [section 1](#1-global-options-moptions). `gekko_rust.solver_options(m)`
 returns the settings that will be used, as `{"tol": ..., "max_iter": ..., "max_time": ...}`.
 In IMODE 7 (integration, no NLP) `algorithm` and `linear_solver` have no effect.

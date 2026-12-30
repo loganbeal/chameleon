@@ -3174,6 +3174,7 @@ fn solve_once(
         solve_time: start.elapsed().as_secs_f64(),
         log: ctx.log,
         halley_stats: ctx.halley_stats,
+        active_set_stats: crate::active_set::ActiveSetStats::default(),
         message,
         domain_guards: 0,
         eliminated_intermediates: 0,

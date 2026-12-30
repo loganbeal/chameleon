@@ -22,8 +22,9 @@ use gekko_rs_core::transcribe::{replicate, transcribe, Transcription};
 use gekko_rs_core::{Func, Model, ModelBuilder, Table};
 use gekko_rs_solvers::minlp::{BranchMethod, MinlpOptions};
 use gekko_rs_solvers::{
-    EquationGiveUpPolicy, HessianApproximation, HigherOrderGate, StepMethod, ThirdOrderSource,
-    TierOptions, TierStrategy, DEFAULT_LBFGS_HISTORY, DEFAULT_THIRD_ORDER_HISTORY,
+    ActiveSetOptions, ActiveSetStrategy, Algorithm, EquationGiveUpPolicy, HessianApproximation,
+    HigherOrderGate, StepMethod, ThirdOrderSource, TierOptions, TierStrategy,
+    DEFAULT_LBFGS_HISTORY, DEFAULT_THIRD_ORDER_HISTORY,
 };
 use std::collections::{BTreeMap, HashMap};
 
@@ -2250,6 +2251,56 @@ pub fn higher_order_settings(raw: &RawModel) -> HigherOrderSettings {
     }
 }
 
+/// Algorithm selection and active-set settings from `m.solver_options`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ActiveSetSettings {
+    /// Selected NLP algorithm (`algorithm filter|interim|active-set`; default `Filter`).
+    pub algorithm: Algorithm,
+    /// Active-set solver configuration (`active_set_*`).
+    pub options: ActiveSetOptions,
+}
+
+/// Parse `algorithm` and `active_set_*` entries from `m.solver_options`.
+pub fn active_set_settings(raw: &RawModel) -> ActiveSetSettings {
+    let mut s = ActiveSetSettings::default();
+    for opt in &raw.solver_options {
+        let words: Vec<&str> = opt.split_whitespace().collect();
+        match words.as_slice() {
+            ["algorithm", "filter"] => s.algorithm = Algorithm::Filter,
+            ["algorithm", "interim"] => s.algorithm = Algorithm::Interim,
+            ["algorithm", "active-set"] => s.algorithm = Algorithm::ActiveSet,
+            ["active_set_strategy", "hybrid"] => s.options.strategy = ActiveSetStrategy::Hybrid,
+            ["active_set_strategy", "classic"] => s.options.strategy = ActiveSetStrategy::Classic,
+            ["active_set_strategy", "pdas"] => s.options.strategy = ActiveSetStrategy::Pdas,
+            ["active_set_max_minor", v] => {
+                if let Ok(x) = v.parse::<f64>() {
+                    if x >= 1.0 && x.fract() == 0.0 {
+                        s.options.max_minor_iter = x as usize;
+                    }
+                }
+            }
+            ["active_set_tol", v] => {
+                if let Ok(x) = v.parse::<f64>() {
+                    if x > 0.0 && x.is_finite() {
+                        s.options.active_tol = x;
+                    }
+                }
+            }
+            ["active_set_drop_tol", v] => {
+                if let Ok(x) = v.parse::<f64>() {
+                    if x >= 0.0 && x.is_finite() {
+                        s.options.drop_tol = x;
+                    }
+                }
+            }
+            ["active_set_soc", "on" | "1" | "true"] => s.options.soc = true,
+            ["active_set_soc", "off" | "0" | "false"] => s.options.soc = false,
+            _ => {}
+        }
+    }
+    s
+}
+
 /// The branch-and-bound and NLP solver settings from `m.solver_options` (contracts A-39,
 /// ADR-0017, A-51), with the defaults of [`MinlpOptions`]. Any other string is reported in
 /// `diags`: unrecognized IPOPT/APOPT options are not forwarded.
@@ -2263,7 +2314,7 @@ pub fn minlp_settings(raw: &RawModel, diags: &mut Vec<Diagnostic>) -> MinlpOptio
                 "model.solver_options",
             )
             .entity("m.solver_options")
-            .remedy("the Rust solver reads only minlp_maximum_iterations, minlp_max_iter_with_int_sol, minlp_as_nlp, minlp_branch_method, minlp_integer_tol, minlp_gap_tol, minlp_print_level, nlp_maximum_iterations, hessian_approximation, limited_memory_max_history, step_method, third_order, third_order_history, higher_order_gate, higher_order_tol, higher_order_ratio, higher_order_warmup, domain_guard, sqrt_reformulation, model_reduce, intermediate_elimination, intermediate_max_vars, tier_strategy, equation_give_up, control_horizon, move_blocking, warm_start_mu and the Rust-only minlp_root_starts, minlp_node_starts and nlp_starts")
+            .remedy("the Rust solver reads only algorithm, active_set_strategy, active_set_max_minor, active_set_tol, active_set_drop_tol, active_set_soc, minlp_maximum_iterations, minlp_max_iter_with_int_sol, minlp_as_nlp, minlp_branch_method, minlp_integer_tol, minlp_gap_tol, minlp_print_level, nlp_maximum_iterations, hessian_approximation, limited_memory_max_history, step_method, third_order, third_order_history, higher_order_gate, higher_order_tol, higher_order_ratio, higher_order_warmup, domain_guard, sqrt_reformulation, model_reduce, intermediate_elimination, intermediate_max_vars, tier_strategy, equation_give_up, control_horizon, move_blocking, warm_start_mu and the Rust-only minlp_root_starts, minlp_node_starts and nlp_starts")
         };
         let count = |v: &str| {
             v.parse::<f64>()
@@ -2276,7 +2327,28 @@ pub fn minlp_settings(raw: &RawModel, diags: &mut Vec<Diagnostic>) -> MinlpOptio
                 .filter(|x| *x >= 0.0 && x.fract() == 0.0)
         };
         let positive = |v: &str| v.parse::<f64>().ok().filter(|x| *x > 0.0 && x.is_finite());
+        let nonneg = |v: &str| v.parse::<f64>().ok().filter(|x| *x >= 0.0 && x.is_finite());
         match words.as_slice() {
+            ["algorithm", "filter" | "interim" | "active-set"] => {}
+            ["algorithm", _] => diags.push(bad("expected 'filter', 'interim' or 'active-set'")),
+            ["active_set_strategy", "hybrid" | "classic" | "pdas"] => {}
+            ["active_set_strategy", _] => {
+                diags.push(bad("expected 'hybrid', 'classic' or 'pdas'"))
+            }
+            ["active_set_max_minor", v] => match count(v) {
+                Some(_) => {}
+                None => diags.push(bad("expected a whole number ≥ 1")),
+            },
+            ["active_set_tol", v] => match positive(v) {
+                Some(_) => {}
+                None => diags.push(bad("expected a positive number")),
+            },
+            ["active_set_drop_tol", v] => match nonneg(v) {
+                Some(_) => {}
+                None => diags.push(bad("expected a non-negative number")),
+            },
+            ["active_set_soc", "on" | "off" | "1" | "0" | "true" | "false"] => {}
+            ["active_set_soc", _] => diags.push(bad("expected 'on' or 'off'")),
             ["minlp_maximum_iterations", v] => match count(v) {
                 Some(x) => o.max_nodes = x as usize,
                 None => diags.push(bad("expected a whole number ≥ 1")),
@@ -8750,5 +8822,41 @@ mod tests {
         assert!(tr.model.constraints.values().any(|c| c.role
             == gekko_rs_core::model::ConstraintRole::Dynamics
             && c.tier().is_none()));
+    }
+
+    #[test]
+    fn active_set_solver_options_parse_and_validate() {
+        let mut r = base();
+        r.global_options.insert("IMODE".into(), OptionValue::Int(3));
+        r.variables = vec![var("x", 1.0)];
+        r.solver_options = vec![
+            "algorithm active-set".into(),
+            "active_set_strategy pdas".into(),
+            "active_set_max_minor 40".into(),
+            "active_set_tol 1e-7".into(),
+            "active_set_drop_tol 0.2".into(),
+            "active_set_soc off".into(),
+        ];
+        lower(&r, LowerPurpose::Solve).unwrap();
+        let cfg = active_set_settings(&r);
+        assert_eq!(cfg.algorithm, gekko_rs_solvers::Algorithm::ActiveSet);
+        assert_eq!(
+            cfg.options.strategy,
+            gekko_rs_solvers::ActiveSetStrategy::Pdas
+        );
+        assert_eq!(cfg.options.max_minor_iter, 40);
+        assert!((cfg.options.active_tol - 1e-7).abs() < 1e-15);
+        assert!((cfg.options.drop_tol - 0.2).abs() < 1e-15);
+        assert!(!cfg.options.soc);
+
+        let mut bad = r.clone();
+        bad.solver_options = vec!["active_set_strategy unknown".into()];
+        let err = lowered_err(&bad);
+        assert!(has_entity(
+            &err,
+            ErrorKind::UnsupportedFeature,
+            "m.solver_options",
+            "hybrid"
+        ));
     }
 }

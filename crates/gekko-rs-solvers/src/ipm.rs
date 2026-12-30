@@ -19,6 +19,7 @@ use gekko_rs_core::eliminate::{eliminate_explicit_intermediates, EliminationOpti
 use gekko_rs_core::{CompiledModel, ReductionOptions};
 use gekko_rs_linalg::{DenseMatrix, Ldlt, LinalgError};
 
+use crate::active_set::{ActiveSetOptions, ActiveSetStats};
 use crate::bfgs::HessianApproximation;
 use crate::halley::{HigherOrderGate, HigherOrderStats, StepMethod, ThirdOrderSource};
 
@@ -67,6 +68,8 @@ pub struct SolveOptions {
     pub third_order: ThirdOrderSource,
     /// Heuristic gate controlling when higher-order steps are attempted (default: adaptive).
     pub higher_order_gate: HigherOrderGate,
+    /// Configuration options for the active-set NLP solver (`Algorithm::ActiveSet`).
+    pub active_set: ActiveSetOptions,
 }
 
 /// Barrier parameter update of the filter method (IPOPT option `mu_strategy`;
@@ -99,14 +102,16 @@ pub enum LinearSolver {
     SparseStatic,
 }
 
-/// Interior-point variant.
+/// NLP solver algorithm.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Algorithm {
-    /// Robust method: filter line search and feasibility restoration (Phase 4, `filter.rs`).
+    /// Robust interior-point method: filter line search and feasibility restoration (Phase 4, `filter.rs`).
     #[default]
     Filter,
-    /// Phase 3 interim method: ℓ₁ merit, no restoration (kept as an oracle, ADR-0007).
+    /// Phase 3 interim interior-point method: ℓ₁ merit, no restoration (kept as an oracle, ADR-0007).
     Interim,
+    /// Reduced-space filter-SQP active-set method (`active_set.rs`).
+    ActiveSet,
 }
 
 impl Default for SolveOptions {
@@ -129,6 +134,7 @@ impl Default for SolveOptions {
             step_method: StepMethod::default(),
             third_order: ThirdOrderSource::default(),
             higher_order_gate: HigherOrderGate::default(),
+            active_set: ActiveSetOptions::default(),
         }
     }
 }
@@ -240,6 +246,9 @@ pub struct SolveReport {
     pub log: Vec<IterationRecord>,
     /// Higher-order step counters (attempted / accepted).
     pub halley_stats: HigherOrderStats,
+    /// Active-set / semi-active-set diagnostic counters (minor iterations, working-set changes,
+    /// active/semi-active constraint counts, symbolic rebuilds, factorizations).
+    pub active_set_stats: ActiveSetStats,
     /// Human-readable note on the termination.
     pub message: String,
     /// Number of automatic numerical domain guards (bound tightenings or auxiliary guard
@@ -609,6 +618,9 @@ fn solve_with_optional_guard(
             let mut report = match inner_opts.algorithm {
                 Algorithm::Interim => solve_impl(&diff, Some(&init_x), p, &inner_opts)?,
                 Algorithm::Filter => crate::filter::solve(&diff, Some(&init_x), p, &inner_opts)?,
+                Algorithm::ActiveSet => {
+                    crate::active_set::solve(&diff, Some(&init_x), p, &inner_opts)?
+                }
             };
             report.x.truncate(orig_vars);
             report.z_lower.truncate(orig_vars);
@@ -621,12 +633,14 @@ fn solve_with_optional_guard(
             match opts.algorithm {
                 Algorithm::Interim => solve_impl(d, x0, p, opts)?,
                 Algorithm::Filter => crate::filter::solve(d, x0, p, opts)?,
+                Algorithm::ActiveSet => crate::active_set::solve(d, x0, p, opts)?,
             }
         }
     } else {
         match opts.algorithm {
             Algorithm::Interim => solve_impl(d, x0, p, opts)?,
             Algorithm::Filter => crate::filter::solve(d, x0, p, opts)?,
+            Algorithm::ActiveSet => crate::active_set::solve(d, x0, p, opts)?,
         }
     };
     if !report.status.is_success()
@@ -1254,6 +1268,7 @@ fn finish(
         solve_time: start.elapsed().as_secs_f64(),
         log,
         halley_stats: HigherOrderStats::default(),
+        active_set_stats: ActiveSetStats::default(),
         message,
         domain_guards: 0,
         eliminated_intermediates: 0,

@@ -97,6 +97,7 @@ class RustSolveResult:
         self.options: dict = dict(options)
         self.halley_attempted: int = int(report.get("halley_attempted", 0))
         self.halley_accepted: int = int(report.get("halley_accepted", 0))
+        self.active_set_stats: dict = dict(report.get("active_set_stats", {}))
         # Dynamic modes (IMODE 4): the time grid and each GEKKO entity's values on it.
         # COLDSTART = 2: (intervals solved one at a time, interval that failed), else None.
         self.cold_start = getattr(compiled, "cold_start", None)
@@ -336,7 +337,7 @@ def solve(
     m: Any,
     disp: bool = True,
     debug: int = 1,
-    algorithm: str = "filter",
+    algorithm: str | None = None,
     linear_solver: str = "auto",
     mu_strategy: str = "adaptive",
     hessian_approximation: str | None = None,
@@ -348,6 +349,11 @@ def solve(
     higher_order_tol: float | None = None,
     higher_order_ratio: float | None = None,
     higher_order_warmup: int | None = None,
+    active_set_strategy: str | None = None,
+    active_set_max_minor: int | None = None,
+    active_set_tol: float | None = None,
+    active_set_drop_tol: float | None = None,
+    active_set_soc: bool | None = None,
 ) -> RustSolveResult:
     """Solve the GEKKO model ``m`` in Rust (IMODE 1 to 9) and write the results back.
 
@@ -358,8 +364,10 @@ def solve(
     Raises :class:`ModelError` (or a subclass) before solving when the model uses anything
     unsupported, and :class:`SolveError` when the solver does not converge and ``debug >= 1``.
 
-    ``algorithm`` is ``"filter"`` (the robust method with feasibility restoration, used by
-    ``m.solve()``) or ``"interim"`` (the Phase 3 method, kept as an oracle; ADR-0007).
+    ``algorithm`` is ``"filter"`` (default, robust filter interior-point method with feasibility
+    restoration), ``"active-set"`` (reduced-space filter-SQP active-set method), or ``"interim"``
+    (Phase 3 interior-point oracle; ADR-0007). ``None`` honours ``m.solver_options`` (default
+    ``"filter"``).
     ``linear_solver`` is ``"auto"`` (dense up to n + m = 50, sparse above), ``"dense"``,
     ``"sparse"`` (with a threshold-pivoting fallback for zero and small pivots; ADR-0016) or
     ``"sparse-static"`` (the sparse factorization without pivoting).
@@ -373,13 +381,18 @@ def solve(
     or ``"newton"`` (classic 2nd-order Newton); ``third_order`` is ``"exact"`` (default,
     directional 3rd-order AD), ``"schnabel-frank"`` (zero extra AD sweeps), ``"hosu"``
     (limited-memory PSB-HOSU), or ``"fd"``; ``higher_order_gate`` is ``"adaptive"`` (default),
-    ``"always"``, ``"residual"`` or ``"ratio"``. ``None`` honours ``m.solver_options``.
+    ``"always"``, ``"residual"`` or ``"ratio"``.
+    ``active_set_strategy`` is ``"hybrid"`` (default), ``"classic"`` or ``"pdas"``;
+    ``active_set_max_minor`` caps minor QP iterations per major SQP iteration (default 80);
+    ``active_set_tol`` sets the primal active-bound tolerance (default 1e-8);
+    ``active_set_drop_tol`` sets the Ψ multiplier drop hysteresis (default 0.1);
+    ``active_set_soc`` enables second-order correction on active constraints (default True).
+    ``None`` honours ``m.solver_options``.
     """
     raw = extract(m)
     compiled = _native.compile_raw(raw, "solve")
     _clear_dropped_meas(m)
     options = solver_options(m)
-    options["algorithm"] = algorithm
     p = compiled.parameter_values
     # COLDSTART = 2 ran its interval solves inside compile_raw: their time counts against
     # MAX_TIME and is reported in SOLVETIME (review S-11). Their iterations are per interval,
@@ -396,6 +409,11 @@ def solve(
         higher_order_tol=higher_order_tol,
         higher_order_ratio=higher_order_ratio,
         higher_order_warmup=higher_order_warmup,
+        active_set_strategy=active_set_strategy,
+        active_set_max_minor=active_set_max_minor,
+        active_set_tol=active_set_tol,
+        active_set_drop_tol=active_set_drop_tol,
+        active_set_soc=active_set_soc,
     )
     report = compiled.solve(
         tol=options["tol"],
@@ -406,11 +424,16 @@ def solve(
         linear_solver=linear_solver,
         **extra_kw,
     )
+    resolved_algo = report.get("algorithm", algorithm or "filter")
+    options["algorithm"] = resolved_algo
+    options["active_set_strategy"] = report.get(
+        "active_set_strategy", active_set_strategy or "hybrid"
+    )
     options["hessian_approximation"] = report.get("hessian_approximation", "exact")
     options["step_method"] = report.get("step_method", "halley-shamanskii")
     options["third_order"] = report.get("third_order", "exact")
     retry = None
-    if algorithm == "filter" and not report["success"]:
+    if resolved_algo == "filter" and not report["success"]:
         retried = _sequential_retry(
             raw,
             compiled,

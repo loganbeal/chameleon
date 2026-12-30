@@ -2073,8 +2073,10 @@ tests = [
   "tests/python/test_solve.py::test_hessian_approximation_via_solver_options",
   "tests/python/test_solve.py::test_higher_order_solver_options_and_lbfgs_schnabel_frank",
   "tests/python/test_solve.py::test_default_step_method_is_halley_shamanskii_exact",
+  "tests/python/test_solve.py::test_active_set_via_solver_options",
+  "crates/gekko-rs-solvers/tests/active_set.rs::strategies_all_solve_hs071_and_report_stats",
 ]
-limitations = "Only APOPT's minlp_* keys and nlp_maximum_iterations (A-39), IPOPT's hessian_approximation and limited_memory_max_history, Rust higher-order keys (step_method, third_order, third_order_history, higher_order_gate/tol/ratio/warmup), nlp_starts (A-51), and the shooting keys in IMODE 7-9 (A-35); any other string is rejected by name"
+limitations = "Only APOPT's minlp_* keys and nlp_maximum_iterations (A-39), IPOPT's hessian_approximation and limited_memory_max_history, Rust higher-order keys (step_method, third_order, third_order_history, higher_order_gate/tol/ratio/warmup), Rust active-set keys (algorithm, active_set_strategy/max_minor/tol/drop_tol/soc), nlp_starts (A-51), and the shooting keys in IMODE 7-9 (A-35); any other string is rejected by name"
 notes = "Other IPOPT options (linear_solver, max_iter, ...) are not forwarded"
 
 
