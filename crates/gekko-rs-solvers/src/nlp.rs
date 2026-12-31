@@ -102,6 +102,11 @@ pub trait Nlp {
     ) -> Option<Result<(), ModelError>> {
         None
     }
+    /// True when the objective is at most quadratic and all constraints are linear (LP or QP),
+    /// so all primal third-order derivatives and constraint second derivatives vanish identically.
+    fn is_quadratic(&self) -> bool {
+        false
+    }
     /// Exact directional third-order Lagrangian derivative and constraint curvature along
     /// `(dz, dlambda)` in a single AD pass:
     /// `c_dd[r] = dzᵀ ∇²gᵣ(z) dz` and
@@ -559,12 +564,19 @@ impl Nlp for ModelNlp<'_> {
         }
         Some(Ok(()))
     }
+    fn is_quadratic(&self) -> bool {
+        self.d.is_qp()
+    }
     fn constraint_curvature(
         &mut self,
         z: &[f64],
         d: &[f64],
         c_dd: &mut [f64],
     ) -> Option<Result<(), ModelError>> {
+        if self.d.has_linear_constraints() {
+            c_dd.fill(0.0);
+            return Some(Ok(()));
+        }
         self.fill_x(z);
         self.buf_dx.fill(0.0);
         for (k, &i) in self.free.iter().enumerate() {
@@ -585,6 +597,11 @@ impl Nlp for ModelNlp<'_> {
         c_dd: &mut [f64],
         tvvp: &mut [f64],
     ) -> Option<Result<(), ModelError>> {
+        if self.d.is_qp() {
+            c_dd.fill(0.0);
+            tvvp.fill(0.0);
+            return Some(Ok(()));
+        }
         self.fill_x(z);
         self.buf_dx.fill(0.0);
         for (k, &i) in self.free.iter().enumerate() {

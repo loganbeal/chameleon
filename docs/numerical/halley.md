@@ -198,10 +198,11 @@ overshooting Newton step ($\rho < 0$).
 
 Follows Kchouk & Dussault (2013/2014): first computes the Rational Halley trial point
 $w_H = w + \alpha_H \Delta w_H$ using one extra backsolve, checks filter acceptance, and evaluates
-the barrier KKT residual $F_\mu(w_H)$ (which is already needed if the Halley step is taken). Unless
-$w_H$ already satisfies the KKT tolerance or was heavily bound-clipped ($\alpha_H < 0.5$), it solves
-one additional Shamanskii refinement backsolve reusing the **exact same factored Newton KKT matrix**
-$F'_\mu(w)$:
+the barrier KKT residual $F_\mu(w_H)$ (which is already needed if the Halley step is taken). When
+the iterate is in the unregularized local basin ($\delta_w = 0$, $\alpha_H \ge 0.9$, and moderate
+third-order correction $r \le 0.5$, or whenever `HigherOrderGate::Always` is forced) and $w_H$
+does not already satisfy the KKT tolerance, it solves one additional Shamanskii refinement
+backsolve reusing the **exact same factored Newton KKT matrix** $F'_\mu(w)$:
 
 $$
 F'_\mu(w)\,\Delta w_S = -F_\mu(w_H).
@@ -209,11 +210,13 @@ $$
 
 With exact third derivatives (`ThirdOrderSource::Exact`, the default), this raises the local
 convergence order from **3 (cubic) to 4 (quartic)** without an additional KKT factorization or
-Hessian evaluation. The Shamanskii candidate $w_S = w_H + \alpha_S \Delta w_S$ is accepted only
-when $\|\Delta z_S\|_W \le \|\alpha_H \Delta z_H\|_W$, $\alpha_S \ge 0.5$, feasibility does not
-regress ($\theta_S \le \max(\theta_H, \text{tol})$ with strict improvement $\theta_S < \theta_H$ or
-$\varphi_S < \varphi_H$), and the filter accepts $(\alpha_S, \theta_S, \varphi_S)$; otherwise the
-solver seamlessly keeps the already-accepted Halley step $w_H$.
+Hessian evaluation, while cleanly falling back to the already-accepted Halley step $w_H$ (reusing
+the already-evaluated $F_\mu(w_H)$ with zero wasted derivative calls) when regularized, heavily
+bound-clipped, or outside the local basin. The Shamanskii candidate $w_S = w_H + \alpha_S \Delta w_S$
+is accepted only when $\|\Delta z_S\|_W \le \|\alpha_H \Delta z_H\|_W$, $\alpha_S \ge 0.5$,
+feasibility does not regress ($\theta_S \le \max(\theta_H, \text{tol})$ with strict improvement
+$\theta_S < \theta_H$ or $\varphi_S < \varphi_H$), and the filter accepts
+$(\alpha_S, \theta_S, \varphi_S)$.
 
 ### 3.4 Full Matrix / Midpoint Halley (`StepMethod::FullHalley`)
 
@@ -234,7 +237,17 @@ evaluation and one extra KKT factorization per accepted/attempted iteration.
 
 ---
 
-## 4. Gating heuristics and filter safeguards (`HigherOrderGate`)
+## 4. Gating heuristics, LP/QP bypass, and filter safeguards (`HigherOrderGate`)
+
+**Automatic LP / QP / MILP / MIQP bypass:** on problems whose compiled expression tape has
+at-most-quadratic objective and linear constraints (`Nlp::is_quadratic()` / `DiffModel::is_qp()`),
+all third derivatives of the objective and second/third derivatives of the constraints vanish
+identically ($f''' \equiv 0$, $g'' \equiv 0$). `ModelNlp::constraint_curvature` and
+`ModelNlp::third_order_directional` short-circuit immediately with zero AD sweeps, and under any
+gate other than `HigherOrderGate::Always`, `HigherOrderState` disables higher-order trials
+altogether so LPs, QPs, MILPs, and MIQPs execute the exact Newton path with zero overhead.
+Per-iteration work buffers (`c_dd`, `tvvp`, trial vectors, Shamanskii dual vectors) are also
+pre-allocated once per solve in `HigherOrderScratch`.
 
 All candidate higher-order steps measure the **applied** scale-weighted perturbation ratio
 
@@ -255,10 +268,10 @@ Four gating heuristics (`SolveOptions::higher_order_gate`) control when a candid
 
 | Gate | Condition to attempt | $r_{\max}$ | Backoff on rejection | Character |
 |---|---|---|---|---|
-| `HigherOrderGate::Adaptive` (default) | $\delta_w \le 10^2$ and backoff counter $= 0$ | `2.0` | 1st reject: 0 skips; 2nd: 1; 3rd: 2; 4th+: 4 (resets on accept or monotone $\mu$ step) | Skips heavily regularized iterates where $\delta_w I$ dominates $H$, allows mild regularization, respects Rational Halley self-damping, and backs off gently in ill-conditioned regions. |
-| `HigherOrderGate::Always` | Every eligible iteration once source is ready | `10.0` | None | Maximum aggressiveness; relies purely on filter and ratio guard. |
-| `HigherOrderGate::ResidualThreshold(tol)` | $\delta_w = 0$ and scaled KKT error $E_0 \le \text{tol}$ | `2.0` | None | Conservative local endgame acceleration (Newton globally, cubic locally). |
-| `HigherOrderGate::CurvatureRatio { max_ratio, warmup }` | $\delta_w = 0$ and `local_iter >= warmup` | `max_ratio` | None | Warmup + strict curvature-ratio cap. |
+| `HigherOrderGate::Adaptive` (default) | Non-quadratic model, $\delta_w \le 10^2$, and backoff counter $= 0$ | `2.0` | 1st reject: 0 skips; 2nd: 1; 3rd: 2; 4th+: 4 (resets on accept or monotone $\mu$ step) | Zero overhead on LPs/QPs/MILPs/MIQPs; skips heavily regularized iterates where $\delta_w I$ dominates $H$; gates Shamanskii refinement to the unregularized local basin ($\delta_w = 0, \alpha_H \ge 0.9, r \le 0.5$); backs off gently in ill-conditioned regions. |
+| `HigherOrderGate::Always` | Every eligible iteration once source is ready (including LP/QP) | `10.0` | None | Maximum aggressiveness; relies purely on filter and ratio guard. |
+| `HigherOrderGate::ResidualThreshold(tol)` | Non-quadratic model, $\delta_w = 0$, and scaled KKT error $E_0 \le \text{tol}$ | `2.0` | None | Conservative local endgame acceleration (Newton globally, cubic locally). |
+| `HigherOrderGate::CurvatureRatio { max_ratio, warmup }` | Non-quadratic model, $\delta_w = 0$, and `local_iter >= warmup` | `max_ratio` | None | Warmup + strict curvature-ratio cap. |
 
 ---
 
@@ -394,6 +407,60 @@ release build) across all 302 continuous NLPs:
 | `halley-shamanskii` / `hosu` | 208/228 / 0.93x | 6/6 / 0.75x | 58/68 / 1.12x | 272/302 (11 fail) | -17.7% (13.87) | 8,328.2 (1.05x) |
 | `full-halley` / `exact` | 207/228 / 1.14x | 6/6 / 1.01x | **59/68** / **0.96x** | 272/302 (11 fail) | -21.6% (13.46) | 8,262.0 (1.01x) |
 
+#### Full 6-class `GEKKO-bench` `core` suite (454 problems: 83 LP, 75 QP, 143 NLP, 64 MILP, 34 MIQP, 55 MINLP)
+
+Evaluated with rotated per-problem interleaved execution (`MAX_TIME = 3 s`, `MAX_ITER = 250`) using
+the paired **robustness + speed** protocol: per-class `# solved` with full accounting reconciliation
+(all 454 rows accounted for; 31–32 empty `solver_time` rows are 26 missing-`matplotlib` + 4
+missing-`scipy` native scripts, 1 unsupported feature, and 0–1 hard subprocess timeouts),
+**common-solved geometric mean and median** (`0.1 ms` floor, `N_common = 286` across all 5 solvers),
+and **Dolan–Moré performance profiles** ($\tau = \log_2(t_{p,s}/\min_k t_{p,k})$, `0.1 ms` floor):
+
+| Solver (`Adaptive` gate) | LP / QP / NLP / MILP / MIQP / MINLP | **OK / 454** | Com GMean (`×N`) | Com Median (`×N`) | NLP GMean (`×N`) | MINLP GMean (`×N`) | 5-Way DM `τ=0.25 / 0.5 / ∞` | **5-Way DM AUC[0,2]** | **2-Way DM AUC vs N (ALL / NLP)** |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `newton` *(baseline)* | 62 / 66 / 92 / 28 / 19 / 28 | 295 | 6.71 ms (1.00x) | 6.88 ms (1.00x) | 3.90 ms (1.00x) | 21.41 ms (1.00x) | 71.8% / 84.4% / 95.8% | 0.8694 | — |
+| **`hs-exact`** *(default)* | 61 / 66 / **96** / 27 / 19 / 28 | **297** | **6.57 ms (0.98x)** | **6.58 ms (0.96x)** | **3.69 ms (0.95x)** | **21.08 ms (0.98x)** | **77.9% / 88.0% / 96.4%** | **0.8871** | **+0.0203 / +0.0703** |
+| `halley-exact` | 61 / 66 / **96** / 27 / 19 / 28 | **297** | 6.72 ms (1.00x) | 6.65 ms (0.97x) | **3.67 ms (0.94x)** | 21.83 ms (1.02x) | 73.7% / 86.4% / 96.4% | 0.8729 | +0.0059 / +0.0776 |
+| `cheb-exact` | 61 / 66 / 95 / 28 / 19 / 27 | 296 | 6.73 ms (1.00x) | 7.01 ms (1.02x) | 3.74 ms (0.96x) | 23.69 ms (1.11x) | 72.7% / 85.1% / 96.1% | 0.8694 | +0.0009 / +0.0546 |
+| `hs-sf` | 61 / 66 / 93 / 28 / 19 / 28 | 295 | 6.88 ms (1.03x) | 7.32 ms (1.06x) | 4.11 ms (1.06x) | 23.61 ms (1.10x) | 72.7% / 83.4% / 95.8% | 0.8596 | −0.0146 / −0.0164 |
+
+The two 1-problem differences on LP (`L2/cplex1`) and MILP (`IM6/dcap342_500`) both ran with
+`halley_attempted = 0` (identical Newton path) right at the `3.000 s` timeout boundary; LP (`0.99x`),
+QP (`1.00x`), MILP (`0.98x`), and MIQP (`1.00x`) confirm zero overhead from the quadratic auto-bypass.
+
+#### Complete 8-variant NLP (143 problems) & 6-variant MINLP (55 problems) interleaved comparison
+
+Because all 256 LP / QP / MILP / MIQP problems bypass higher-order work identically under
+`Adaptive` gating, all remaining methods (`halley-hosu`, `hs-hosu`, `halley-sf`, `full-halley`,
+and conservative residual-gated `hs-res1`) were benchmarked head-to-head via rotated interleaved
+execution on all 143 `core` NLPs (`N_common = 86`) and 55 `core` MINLPs (`N_common = 27`):
+
+| Solver | NLP OK/143 | NLP GMean (`×N`) | `<1 ms` / `1–10` / `10–100` / `>100 ms` | **NLP 8-Way DM AUC** (`2-Way Δ`) | MINLP OK/55 | MINLP GMean / Med (`×N`) | **MINLP 6-Way DM AUC** |
+|---|---:|---:|---|---:|---:|---:|---:|
+| `newton` *(baseline)* | 92 | 4.39 ms (1.00x) | `1.00x / 1.00x / 1.00x / 1.00x` | 0.6794 (—) | **28** | 1.00x / 1.00x | 0.8567 |
+| **`hs-exact`** *(default)* | **96** | 4.06 ms (0.93x) | `1.03x / 0.90x / 0.90x / 0.76x` | 0.7521 (+0.0854) | **28** | **1.00x / 0.88x** | **0.8656** |
+| **`halley-exact`** | **96** | **3.90 ms (0.89x)** | **`1.02x / 0.91x / 0.81x / 0.71x`** | **0.7852 (+0.1080)** | **28** | 1.09x / 0.97x | 0.7973 |
+| `hs-res1` *(residual ≤ 1)* | 92 | 4.09 ms (0.93x) | `1.04x / 0.91x / 0.91x / 0.73x` | 0.7208 (+0.0496) | — | — | — |
+| `halley-sf` | **96** | 4.72 ms (1.08x) | `1.17x / 1.10x / 1.01x / 0.94x` | 0.6915 (+0.0036) | **28** | 1.21x / 0.95x | 0.7313 |
+| `full-halley` | **96** | 5.09 ms (1.16x) | `1.16x / 1.29x / 1.16x / 0.96x` | 0.6187 (−0.0464) | 27 | 1.03x / 1.16x | 0.8027 |
+| `hs-hosu` | 94 | 5.18 ms (1.18x) | `1.50x / 1.14x / 1.04x / 0.84x` | 0.6121 (−0.0758) | — | — | — |
+| `halley-hosu` | 94 | 5.44 ms (1.24x) | `1.82x / 1.19x / 0.95x / 0.82x` | 0.5943 (−0.0899) | 27 | 1.21x / 1.12x | 0.6942 |
+
+Key takeaways exposed by the paired geometric-mean & Dolan–Moré protocol:
+- **`hs-exact` vs `halley-exact`:** `halley-exact` is strictly fastest on pure NLPs (`0.89x` GMean,
+  `0.71x` on `>100 ms` NLPs, `#1` Dolan–Moré `0.7852`) because it avoids the extra Shamanskii
+  `eval(f, g, grad, jac)` on medium NLPs where outer barrier-$\mu$ updates govern the iteration
+  count. Conversely, **`hs-exact` is the only higher-order method beating Newton on MINLP**
+  (`0.88x` median, `AUC = 0.8656` vs Newton `0.8567` and `halley-exact` `0.7973`, `-15.2%` iters)
+  and is **#1 overall across all 6 classes (454 problems)** (`0.98x` GMean, `0.96x` median,
+  `AUC = 0.8871`).
+- **HOSU (`halley-hosu`, `hs-hosu`) & Schnabel–Frank (`halley-sf`, `hs-sf`):** both exhibit a sharp
+  scale split hidden by earlier arithmetic sums. Dense secant-Gram / tensor algebra slows `<10 ms`
+  NLPs (`1.50x–1.82x` for HOSU, `1.17x` for `halley-sf`), dragging geometric mean above `1.0x`,
+  even though on `>100 ms` NLPs `halley-hosu` reaches **`0.82x`** and `halley-sf` reaches
+  **`0.94x`** (with `96/143` solves and a slight `+0.0036` 2-way Dolan–Moré win over Newton).
+  When exact Hessians are available, exact directional 3rd-order AD strictly dominates both.
+
 #### Large-scale scaling up to 100,000 variables (release build)
 
 | Family & Size | `newton` | **`hs-exact`** *(default)* | `halley-exact` | `halley-sf` | `halley-hosu` *(opt)* | `full-halley` |
@@ -405,36 +472,42 @@ release build) across all 302 continuous NLPs:
 
 ### 5.3 Practical guidance & optional presets
 
-- **Default (tied #1 solves + fewest failures + faster than Newton across all suites & 2D PDEs):**
+- **Default (#1 overall 6-class Dolan–Moré AUC, #1 common-solved GMean & median, #1 MINLP, tied #1 solves):**
   `step_method="halley-shamanskii"`, `third_order="exact"`, `higher_order_gate="adaptive"`.
-  Solves **274/302** continuous NLPs (tied #1 overall, **#1 on Suite 1 at 213/228**, **fewest
-  failures of any method: 4/302 vs Newton's 13/302**, 0 failures on `IE2+IE3` ODEs), beats Newton in
-  CPU time on every suite (`0.89x` on 228 NLPs, `0.74x` on 6 MPC, `0.98x` on 68 ODEs → **`0.94x`
-  overall**; **220 wins vs 26 losses**, `-23.3%` iterations, SGM `12.52`), achieves true **quartic
-  (order 4)** convergence from iteration 1, and leads at large scale (**`0.93x`** on 100k
-  Rosenbrock, **`0.63x`** on 100k Arrhenius CSTR MPC, **`0.84x`** on 24.2k 2D Bratu PDE). When
-  `hessian_approximation` is `bfgs` or `limited-memory`, an unset `third_order` automatically
-  resolves to first-order-only `schnabel-frank` so exact Hessians and 3rd-order AD are never called.
-- **Fastest on 100k-var 1D collocation MPC & memory-bandwidth-bound 1D chains:**
-  - `step_method="halley"`, `third_order="exact"` (**`0.58x`** on 100,002-var Arrhenius CSTR MPC,
-    **`0.73x`** on 100k Exp-Cubic, **`0.72x`** on 6 MPC, **`0.92x`** overall CPU across 302 NLPs,
-    only `+15 MB` RSS over Newton).
-  - `step_method="halley"`, `third_order="schnabel-frank"` (**`0.68x`** on 100k Exp-Cubic with zero
-    extra AD sweeps, avoiding 3rd-order tape cache pressure on thin tridiagonal chains).
-- **Zero-AD higher-order presets (BFGS / L-BFGS compatible or no 3rd-order AD):**
-  - `step_method="halley-shamanskii"`, `third_order="schnabel-frank"` (**`0.87x`** on 228 NLPs,
-    `0.76x` on 6 MPC, zero extra AD sweeps).
-  - `step_method="halley"`, `third_order="hosu"` (tied #1 **274/302** solved, **59/68 with 0
-    failures on `IE2+IE3` ODEs**).
-- **Alternative 3rd-order exact corrector (tied #1 solves):**
-  `step_method="chebyshev"`, `third_order="exact"` (tied #1 **274/302** solved, `212/228` on Suite 1).
+  Auto-bypasses LPs/QPs/MILPs/MIQPs with zero overhead, achieves **297/454** (`96/143` NLPs vs
+  Newton's `92/143`) on `core`, is the only configuration beating Newton across the combined 6-class
+  geometric mean (`0.98x`), median (`0.96x`), MINLP Dolan–Moré (`0.8656` vs `0.8567`, `0.88x`
+  median), and every overall Dolan–Moré threshold (`τ ∈ [0, ∞]`, 2-way `ΔAUC = +0.0203`), and leads
+  on factorization-dominated large problems (**`0.93x`** on 100k Rosenbrock, **`0.63x`** on 100k
+  Arrhenius CSTR MPC, **`0.84x`** on 24.2k 2D Bratu PDE). When `hessian_approximation` is `bfgs` or
+  `limited-memory`, an unset `third_order` automatically resolves to first-order-only
+  `schnabel-frank` so exact Hessians and 3rd-order AD are never called.
+- **Fastest on pure smooth NLPs & 100k-var 1D collocation MPC:**
+  `step_method="halley"`, `third_order="exact"` (**#1 on pure NLPs**: **`0.89x`** NLP GMean,
+  **`0.81x`** on `10–100 ms` NLPs, **`0.71x`** on `>100 ms` NLPs, **`0.7852`** 8-way NLP Dolan–Moré
+  AUC / `2-way ΔAUC = +0.1080`, **`0.58x`** on 100,002-var Arrhenius CSTR MPC, **`0.73x`** on 100k
+  Exp-Cubic, tied #1 **297/454** solves, only `+15 MB` RSS over Newton). Choose this preset when
+  solving pure continuous NLPs where function/Jacobian evaluation is significant relative to KKT
+  factorization.
+- **Zero-AD higher-order presets (BFGS/L-BFGS, bandwidth-bound 100k-var 1D chains, or multi-modal ODEs):**
+  - `step_method="halley"`, `third_order="schnabel-frank"`: recommended when exact Hessians are
+    unavailable (`bfgs`/`limited-memory`) or on thin 100k-var 1D chains (`0.68x` on 100k Exp-Cubic);
+    reaches `96/143` solves and `0.94x` on `>100 ms` NLPs, but lags exact AD on `<10 ms` NLPs
+    (`1.10x–1.17x`) and MINLP (`1.21x`).
+  - `step_method="halley"`, `third_order="hosu"` (or `halley-shamanskii` + `hosu`): speeds up large
+    `>100 ms` NLPs (`0.82x`–`0.84x`) and ties #1 on multi-modal ODEs (`59/68` on `IE2+IE3`), but
+    dense tensor algebra penalizes `<10 ms` NLPs (`1.50x–1.82x`) and MINLP (`1.21x`).
+- **Alternative 3rd-order exact corrector:**
+  `step_method="chebyshev"`, `third_order="exact"` (`0.96x` NLP GMean, `0.88x` on `1–10 ms` NLPs,
+  `296/454` on `core`).
 - **Chaotic / multi-modal dynamic ODE parameter estimation (`IE2+IE3`):**
-  `step_method="full-halley"` (**59/68**, `-29.1%` iters, `0.96x` CPU time). Avoid `full-halley` on
+  `step_method="full-halley"` (**59/68** on `IE2+IE3`, `96/143` on `core` NLPs, `-18.6%` MINLP
+  iters, `0.96x` on `>100 ms` NLPs). Avoid `full-halley` on small `<100 ms` NLPs (`1.16x–1.29x`) or
   2D/3D PDEs with heavy sparse fill-in (`1.67x–1.91x` from doubling $O(n^{1.5})$ factorizations).
 - **Classic 2nd-order baseline or conservative local-endgame mode:**
   `step_method="newton"` (lowest memory footprint, simple baseline) or
-  `higher_order_gate="residual"` with `higher_order_tol=1.0` (matches Newton's solve rate with 85
-  wins vs 4 losses).
+  `higher_order_gate="residual"` with `higher_order_tol=1.0` (`0.93x` NLP GMean, `0.73x` on `>100 ms`
+  NLPs, `ΔAUC = +0.0496` with exact Newton global trajectory parity).
 
 ---
 

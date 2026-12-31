@@ -698,12 +698,14 @@ def _vdp_implicit_euler(horizon, npts):
 
 
 def test_imode4_locally_infeasible_retries_from_sequential_start(isolated_solve, ext, capsys):
-    # Van der Pol (mu = 1) on [0, 20], 201 points: the simultaneous solve from GEKKO's constant
-    # start ends locally_infeasible; one retry from the COLDSTART = 2 sequential start solves the
-    # same problem (A-31). GEKKO solves it directly (115 IPOPT iterations, bench/README.md).
+    # Van der Pol (mu = 1) on [0, 20], 201 points: under classic Newton the simultaneous solve from
+    # GEKKO's constant start ends locally_infeasible; one retry from the COLDSTART = 2 sequential
+    # start solves the same problem (A-31). GEKKO solves it directly (115 IPOPT iterations,
+    # bench/README.md), as does the default basin-gated Halley-Shamanskii solver.
     m = GEKKO(remote=False)
     x1, x2 = _vdp(m, 20.0, 201)
     m.options.SOLVER_EXTENSION = "RUST"
+    m.solver_options = ["step_method newton"]
     m.solve(disp=True)
     res = m._rust_result
     assert res.success and res.retry is not None
@@ -719,6 +721,16 @@ def test_imode4_locally_infeasible_retries_from_sequential_start(isolated_solve,
     assert m.options.APPSTATUS == 1
     assert m.options.COLDSTART == 0  # the user's option is not changed
     isolated_solve.assert_clean(m)
+
+    # Default Halley-Shamanskii solves the exact same problem directly without needing a retry.
+    m_hs = GEKKO(remote=False)
+    hx1, hx2 = _vdp(m_hs, 20.0, 201)
+    m_hs.options.SOLVER_EXTENSION = "RUST"
+    m_hs.solve(disp=False)
+    assert m_hs._rust_result.success and m_hs._rust_result.retry is None
+    assert np.max(np.abs(np.array(hx1.value) - ref[:, 0])) < 1e-4
+    assert np.max(np.abs(np.array(hx2.value) - ref[:, 1])) < 1e-4
+    isolated_solve.assert_clean(m_hs)
 
 
 def test_imode4_retry_shares_the_iteration_and_time_budget(isolated_solve):
