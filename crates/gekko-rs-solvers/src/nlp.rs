@@ -65,6 +65,11 @@ pub trait Nlp {
     fn has_linear_constraints(&self) -> bool {
         false
     }
+    /// True when all constraints are linear and the objective is linear or quadratic
+    /// (constant Jacobian, constant Hessian, and identically zero third derivatives).
+    fn is_qp(&self) -> bool {
+        false
+    }
     /// For a restoration problem: the inner problem's objective and residuals at the inner part
     /// of `w`. `None` for any other NLP.
     fn inner_point(&mut self, _w: &[f64]) -> Option<Result<(f64, Vec<f64>), ModelError>> {
@@ -459,6 +464,9 @@ impl Nlp for ModelNlp<'_> {
     }
     fn has_linear_constraints(&self) -> bool {
         self.d.has_linear_constraints()
+    }
+    fn is_qp(&self) -> bool {
+        self.d.is_qp()
     }
     fn hessian(
         &mut self,

@@ -40,7 +40,7 @@ use gekko_rs_core::diag::ModelError;
 use gekko_rs_linalg::sparse::minimum_degree;
 use gekko_rs_linalg::{Inertia, LinalgError};
 
-use crate::active_set::ActiveSetStats;
+use crate::active_set::{try_active_set_probe, ActiveSetProbe, ActiveSetStats};
 use crate::bfgs::{CompactLbfgs, DenseBfgs, HessianApproximation, LowRankHessian};
 use crate::filter::{fixed_variable_multipliers, penalty_rounds};
 use crate::halley::{GateState, HigherOrderStats, StepMethod};
@@ -1147,6 +1147,7 @@ fn try_higher_order_sa(
     rf: Ref,
     filter: &Filter,
     opts: &SolveOptions,
+    is_qp: bool,
     ho_gate: &mut GateState,
     ctx: &mut CtxSA,
 ) -> Option<AcceptedHoSA> {
@@ -1162,17 +1163,22 @@ fn try_higher_order_sa(
 
     ctx.halley_stats.attempted += 1;
 
-    let z_cur = lay.build_z(x, Some(s));
-    let dz_n = lay.build_z(&step.dx, Some(&step.ds));
     let mut c_dd = vec![0.0; m];
     let mut tvvp = vec![0.0; lay.n_total];
-    let ok = matches!(
-        nlp.third_order_directional(&z_cur, 1.0, lambda, &dz_n, &step.dl, &mut c_dd, &mut tvvp),
-        Some(Ok(()))
-    );
-    if !ok || c_dd.iter().any(|v| !v.is_finite()) || tvvp.iter().any(|v| !v.is_finite()) {
-        ho_gate.record_rejected();
-        return None;
+    // For LPs and QPs, objective and constraint third/second-constraint derivatives are
+    // identically zero: skip the third-order AD sweep and apply only the exact barrier
+    // complementarity corrector (Mehrotra's second-order corrector) at zero AD cost.
+    if !is_qp {
+        let z_cur = lay.build_z(x, Some(s));
+        let dz_n = lay.build_z(&step.dx, Some(&step.ds));
+        let ok = matches!(
+            nlp.third_order_directional(&z_cur, 1.0, lambda, &dz_n, &step.dl, &mut c_dd, &mut tvvp),
+            Some(Ok(()))
+        );
+        if !ok || c_dd.iter().any(|v| !v.is_finite()) || tvvp.iter().any(|v| !v.is_finite()) {
+            ho_gate.record_rejected();
+            return None;
+        }
     }
 
     // Analytically condensed Chebyshev RHS on `(free_vars, inc_rows)`:
@@ -1485,6 +1491,7 @@ fn run_semi_active(
 ) -> Result<OutSA, ModelError> {
     let resto = hook.is_some();
     let sa_opts = &opts.semi_active;
+    let is_qp = !resto && nlp.is_qp();
     let nb_bfgs = nlp.bfgs_dim();
 
     let (hess_struct, mut hess_state) = match opts.hessian_approximation {
@@ -1518,36 +1525,52 @@ fn run_semi_active(
     let m = lay.m_total;
     let m_eq = m - lay.ineq_rows.len();
 
-    // Push initial primal variables strictly inside their bounds (exact W&B §3.6 push).
-    // Inside restoration, `RestorationNlp::initial(mu_r)` already satisfies `g - p + n = 0`
-    // strictly inside bounds, so leave `x` untouched to preserve exact feasibility `inf_pr = 0`.
-    let (k1, k2) = if opts.warm_start_mu.is_some() && !resto {
+    let nb_total = lay.has_x_lo.iter().filter(|&&b| b).count()
+        + lay.has_x_hi.iter().filter(|&&b| b).count()
+        + lay
+            .ineq_rows
+            .iter()
+            .map(|&r| usize::from(lay.has_c_lo[r]) + usize::from(lay.has_c_hi[r]))
+            .sum::<usize>();
+
+    // ---- Iteration-0 evaluation & active-set pre-identification ----
+    // Evaluate at the untouched (bound-clamped) start first so already-active bounds (e.g. B&B
+    // child nodes, box QPs, warm starts) can be identified at iteration 0 instead of being
+    // pushed away into the barrier. Fall back to W&B §3.6 interior push if a bound causes a
+    // domain error (e.g. `log(0)`).
+    let (k1_base, k2_base) = if opts.warm_start_mu.is_some() && !resto {
         (1e-9, 1e-9)
     } else {
         (KAPPA_1, KAPPA_2)
     };
-    if !resto {
-        for j in 0..n_p {
-            x[j] = push_strictly_inside(x[j], lay.x_lo[j], lay.x_hi[j], k1, k2);
-        }
-    }
-
-    let mut e = eval_sa(nlp, &lay, &x)?;
-
-    // Initialize slacks strictly inside [c_lo, c_hi] from c_val(x0).
-    let mut s = vec![0.0; m];
-    for &r in &lay.ineq_rows {
-        s[r] = push_strictly_inside(e.c_val[r], lay.c_lo[r], lay.c_hi[r], k1, k2);
-    }
-
-    // ---- Initial three-way partition (A_0 = empty, S_0 vs I_0) ----
-    // Never pin bounds speculatively at iter 0 before dual multipliers are known. Bounded primal
-    // variables start in S_0 (moving a variable between S and I does not change KKT dimension,
-    // while keeping its barrier preserves global robustness on nonconvex traps such as W&B wb_*).
-    // Far-interior inequality constraints start in I_0 (when `init_inactive` is enabled and not in
-    // restoration), immediately shrinking the KKT dimension by 2 per omitted inequality.
     let mut var_st = vec![ConstraintState::Inactive; n_p];
     let mut ineq_st = vec![ConstraintState::Inactive; m];
+    let mut s = vec![0.0; m];
+    let mut vl = vec![0.0; n_p];
+    let mut vu = vec![0.0; n_p];
+    let mut vsl = vec![0.0; m];
+    let mut vsu = vec![0.0; m];
+    let mut lambda = vec![0.0; m];
+    let mut cache = SemiKktCache::new(
+        opts.linear_solver,
+        matches!(hess_state, HessianStateSA::Lbfgs { .. }),
+    );
+    let mut mu = opts.warm_start_mu.unwrap_or(MU0);
+
+    // Push initial primal variables strictly inside their bounds (exact W&B §3.6 push).
+    // Fast LP/QP/box-QP starts were already attempted by Phase 0 above, so any problem reaching
+    // the condensed-slack barrier loop benefits from full interior-point globalization.
+    if !resto {
+        for j in 0..n_p {
+            x[j] = push_strictly_inside(x[j], lay.x_lo[j], lay.x_hi[j], k1_base, k2_base);
+        }
+    }
+    let mut e = eval_sa(nlp, &lay, &x)?;
+
+    for &r in &lay.ineq_rows {
+        s[r] = push_strictly_inside(e.c_val[r], lay.c_lo[r], lay.c_hi[r], k1_base, k2_base);
+    }
+
     let init_band = (sa_opts.enter_tol * 100.0).max(1.0);
     for j in 0..n_p {
         if lay.has_x_lo[j] || lay.has_x_hi[j] {
@@ -1572,21 +1595,8 @@ fn run_semi_active(
         }
     }
 
-    let mut var_switches = vec![0usize; n_p];
-    let mut ineq_switches = vec![0usize; m];
-    let mut var_inact_streak = vec![0usize; n_p];
-    let mut ineq_inact_streak = vec![0usize; m];
-    let mut prev_x_gap_lo = vec![f64::INFINITY; n_p];
-    let mut prev_x_gap_hi = vec![f64::INFINITY; n_p];
-    let mut prev_c_gap_lo = vec![f64::INFINITY; m];
-    let mut prev_c_gap_hi = vec![f64::INFINITY; m];
-
-    let mut mu = opts.warm_start_mu.unwrap_or(MU0);
-
-    // Initialize multipliers at 1.0 on semi-active sides (W&B §3.6), or `mu / x` on restoration
+    // Initialize multipliers on SemiActive sides (W&B §3.6), or `mu / x` on restoration
     // slacks `(p, n)` matching W&B §3.3.
-    let mut vl = vec![0.0; n_p];
-    let mut vu = vec![0.0; n_p];
     let n_in_resto = if resto && n_p >= 2 * m {
         n_p - 2 * m
     } else {
@@ -1617,9 +1627,6 @@ fn run_semi_active(
             }
         }
     }
-    let mut vsl = vec![0.0; m];
-    let mut vsu = vec![0.0; m];
-    let mut lambda = vec![0.0; m];
     for &r in &lay.ineq_rows {
         if ineq_st[r] == ConstraintState::SemiActive {
             if lay.has_c_lo[r] {
@@ -1632,13 +1639,10 @@ fn run_semi_active(
         }
     }
 
-    let mut cache = SemiKktCache::new(
-        opts.linear_solver,
-        matches!(hess_state, HessianStateSA::Lbfgs { .. }),
-    );
-
-    // Least-squares initial multiplier estimate for equality rows (and semi-active rows).
-    if !resto && m > 0 && cache.prepare(&lay, &var_st, &ineq_st).is_ok() {
+    // Least-squares initial multiplier estimate for equality rows only (preserving exact
+    // slack dual stationarity `-lambda[r] - vsl[r] + vsu[r] = 0` on semi-active inequalities,
+    // and skipping the factorization completely when `m_eq == 0`).
+    if !resto && m_eq > 0 && cache.prepare(&lay, &var_st, &ineq_st).is_ok() {
         let n_f = cache.free_vars.len();
         let m_r = cache.inc_rows.len();
         if n_f > 0 && m_r > 0 {
@@ -1695,20 +1699,21 @@ fn run_semi_active(
         }
     }
 
+    let mut var_switches = vec![0usize; n_p];
+    let mut ineq_switches = vec![0usize; m];
+    let mut var_inact_streak = vec![0usize; n_p];
+    let mut ineq_inact_streak = vec![0usize; m];
+    let mut prev_x_gap_lo = vec![f64::INFINITY; n_p];
+    let mut prev_x_gap_hi = vec![f64::INFINITY; n_p];
+    let mut prev_c_gap_lo = vec![f64::INFINITY; m];
+    let mut prev_c_gap_hi = vec![f64::INFINITY; m];
+
     let theta0 = theta_l1_sa(&lay, &e.c_val, &s, &ineq_st);
     let theta_min = 1e-4 * theta0.max(1.0);
     let mut filter = Filter {
         entries: Vec::new(),
         theta_max: 1e4 * theta0.max(1.0),
     };
-
-    let nb_total = lay.has_x_lo.iter().filter(|&&b| b).count()
-        + lay.has_x_hi.iter().filter(|&&b| b).count()
-        + lay
-            .ineq_rows
-            .iter()
-            .map(|&r| usize::from(lay.has_c_lo[r]) + usize::from(lay.has_c_hi[r]))
-            .sum::<usize>();
 
     let adaptive = !resto && nb_total > 0 && opts.mu_strategy != MuStrategy::Monotone;
     let mut free_mu = adaptive;
@@ -2005,13 +2010,17 @@ fn run_semi_active(
 
         // ---- Partition update (after iter 0, not inside restoration) ----
         // Transitions:
-        //   1. I -> S: immediately if inactive constraint is violated or within `enter_tol`.
-        //   2. A -> S: immediately if active multiplier violates dual sign (`< -rel_tol`).
-        //   3. S -> A: when primal gap & primal-dual ratio < `active_tol`, Tapia-consistent,
-        //              DOF guard passes, and `switches < max_switches`.
-        //   4. S -> I: when primal gap > `inactive_tol`, multiplier negligible, streak >= 2,
-        //              and `switches < max_switches`.
+        //   1. I -> S (or I -> A in pure active-set mode): if inactive constraint is violated or
+        //      within `enter_tol`.
+        //   2. A -> I (pure active-set drop when `nb_semi == 0`, low switches, and feasible) or
+        //      A -> S (barrier release on cycling / general NLP): if active multiplier violates
+        //      dual sign (`< -rel_tol`).
+        //   3. S -> A: starting at iter 1 using primal-dual ratio + Tapia shrinking OR affine
+        //      predictor binding, allowing exact vertices (`n_free >= m_hard`).
+        //   4. S -> I: box-aware interior margin + tiny dual, batched on large sparse problems to
+        //      avoid one-by-one symbolic refactorizations.
         let mut part_changed = false;
+        let mut x_changed = false;
         if !resto && local_iter > 0 {
             let release_tol = (opts.tol * 1e-1).max(1e-8) * (1.0 + inf_norm(&e.grad));
             let mut n_free_cur = var_st
@@ -2031,26 +2040,94 @@ fn run_semi_active(
                         )
                     })
                     .count();
+            let nb_semi_pre = var_st
+                .iter()
+                .filter(|&&st| st == ConstraintState::SemiActive)
+                .count()
+                + lay
+                    .ineq_rows
+                    .iter()
+                    .filter(|&&r| ineq_st[r] == ConstraintState::SemiActive)
+                    .count();
+            let pure_as_mode = nb_semi_pre == 0;
 
-            // 1. I -> S (entry guard — ALWAYS active, even if `partition_frozen`, so violated
-            //    or near-boundary inactive constraints are never ignored).
+            // 1. I -> S (or direct I -> A in pure active-set mode when a step landed right on a
+            //    bound with outward gradient). Always active even if `partition_frozen`.
             for j in 0..n_p {
                 if var_st[j] != ConstraintState::Inactive || (!lay.has_x_lo[j] && !lay.has_x_hi[j])
                 {
                     continue;
                 }
-                let near_lo = lay.has_x_lo[j]
-                    && (x[j] - lay.x_lo[j]) <= sa_opts.enter_tol * lay.x_lo[j].abs().max(1.0);
-                let near_hi = lay.has_x_hi[j]
-                    && (lay.x_hi[j] - x[j]) <= sa_opts.enter_tol * lay.x_hi[j].abs().max(1.0);
+                let lo_scale = lay.x_lo[j].abs().max(1.0);
+                let hi_scale = lay.x_hi[j].abs().max(1.0);
+                let g_tot = e.grad[j] + jt_l[j];
+                if pure_as_mode {
+                    // In pure active-set mode (`mu == 0`), snap directly to Active when sitting
+                    // right on the bound with outward reduced gradient; only pull into SemiActive
+                    // if cycling or over-constrained.
+                    let hit_lo = lay.has_x_lo[j] && (x[j] - lay.x_lo[j]) <= 1e-10 * lo_scale;
+                    let hit_hi = lay.has_x_hi[j] && (lay.x_hi[j] - x[j]) <= 1e-10 * hi_scale;
+                    if hit_lo
+                        && g_tot >= -release_tol
+                        && n_free_cur > m_hard_cur
+                        && var_switches[j] < sa_opts.max_switches
+                    {
+                        if x[j] != lay.x_lo[j] {
+                            x[j] = lay.x_lo[j];
+                            x_changed = true;
+                        }
+                        var_st[j] = ConstraintState::ActiveLower;
+                        vl[j] = g_tot.max(0.0);
+                        vu[j] = 0.0;
+                        var_switches[j] += 1;
+                        n_free_cur -= 1;
+                        ctx.stats.working_set_changes += 1;
+                        part_changed = true;
+                        continue;
+                    }
+                    if hit_hi
+                        && -g_tot >= -release_tol
+                        && n_free_cur > m_hard_cur
+                        && var_switches[j] < sa_opts.max_switches
+                    {
+                        if x[j] != lay.x_hi[j] {
+                            x[j] = lay.x_hi[j];
+                            x_changed = true;
+                        }
+                        var_st[j] = ConstraintState::ActiveUpper;
+                        vu[j] = (-g_tot).max(0.0);
+                        vl[j] = 0.0;
+                        var_switches[j] += 1;
+                        n_free_cur -= 1;
+                        ctx.stats.working_set_changes += 1;
+                        part_changed = true;
+                        continue;
+                    }
+                    if !hit_lo && !hit_hi {
+                        continue;
+                    }
+                }
+                let near_lo =
+                    lay.has_x_lo[j] && (x[j] - lay.x_lo[j]) <= sa_opts.enter_tol * lo_scale;
+                let near_hi =
+                    lay.has_x_hi[j] && (lay.x_hi[j] - x[j]) <= sa_opts.enter_tol * hi_scale;
                 if near_lo || near_hi {
-                    x[j] = push_strictly_inside(x[j], lay.x_lo[j], lay.x_hi[j], 1e-6, 1e-6);
+                    let x_new = push_strictly_inside(x[j], lay.x_lo[j], lay.x_hi[j], 1e-6, 1e-6);
+                    if x_new != x[j] {
+                        x[j] = x_new;
+                        x_changed = true;
+                    }
                     var_st[j] = ConstraintState::SemiActive;
+                    let mu_init = mu.max(1e-4);
                     if lay.has_x_lo[j] {
-                        vl[j] = (mu / (x[j] - lay.x_lo[j])).clamp(1e-4, BOUND_MULT_RESET);
+                        vl[j] = (mu_init / (x[j] - lay.x_lo[j])).clamp(1e-4, BOUND_MULT_RESET);
                     }
                     if lay.has_x_hi[j] {
-                        vu[j] = (mu / (lay.x_hi[j] - x[j])).clamp(1e-4, BOUND_MULT_RESET);
+                        vu[j] = (mu_init / (lay.x_hi[j] - x[j])).clamp(1e-4, BOUND_MULT_RESET);
+                    }
+                    if mu <= 0.0 {
+                        mu = mu_init;
+                        free_mu = adaptive;
                     }
                     var_switches[j] += 1;
                     var_inact_streak[j] = 0;
@@ -2063,20 +2140,51 @@ fn run_semi_active(
                 {
                     continue;
                 }
-                let near_lo = lay.has_c_lo[r]
-                    && (e.c_val[r] - lay.c_lo[r]) <= sa_opts.enter_tol * lay.c_lo[r].abs().max(1.0);
-                let near_hi = lay.has_c_hi[r]
-                    && (lay.c_hi[r] - e.c_val[r]) <= sa_opts.enter_tol * lay.c_hi[r].abs().max(1.0);
+                let lo_scale = lay.c_lo[r].abs().max(1.0);
+                let hi_scale = lay.c_hi[r].abs().max(1.0);
+                let near_lo =
+                    lay.has_c_lo[r] && (e.c_val[r] - lay.c_lo[r]) <= sa_opts.enter_tol * lo_scale;
+                let near_hi =
+                    lay.has_c_hi[r] && (lay.c_hi[r] - e.c_val[r]) <= sa_opts.enter_tol * hi_scale;
                 if near_lo || near_hi {
+                    if pure_as_mode
+                        && is_qp
+                        && m_hard_cur < n_free_cur
+                        && ineq_switches[r] < sa_opts.max_switches
+                    {
+                        if lay.has_c_lo[r] && (e.c_val[r] - lay.c_lo[r]) <= 1e-8 * lo_scale {
+                            s[r] = lay.c_lo[r];
+                            ineq_st[r] = ConstraintState::ActiveLower;
+                            ineq_switches[r] += 1;
+                            m_hard_cur += 1;
+                            ctx.stats.working_set_changes += 1;
+                            part_changed = true;
+                            continue;
+                        }
+                        if lay.has_c_hi[r] && (lay.c_hi[r] - e.c_val[r]) <= 1e-8 * hi_scale {
+                            s[r] = lay.c_hi[r];
+                            ineq_st[r] = ConstraintState::ActiveUpper;
+                            ineq_switches[r] += 1;
+                            m_hard_cur += 1;
+                            ctx.stats.working_set_changes += 1;
+                            part_changed = true;
+                            continue;
+                        }
+                    }
                     s[r] = push_strictly_inside(e.c_val[r], lay.c_lo[r], lay.c_hi[r], 1e-6, 1e-6);
                     ineq_st[r] = ConstraintState::SemiActive;
+                    let mu_init = mu.max(1e-4);
                     if lay.has_c_lo[r] {
-                        vsl[r] = (mu / (s[r] - lay.c_lo[r])).clamp(1e-4, BOUND_MULT_RESET);
+                        vsl[r] = (mu_init / (s[r] - lay.c_lo[r])).clamp(1e-4, BOUND_MULT_RESET);
                     }
                     if lay.has_c_hi[r] {
-                        vsu[r] = (mu / (lay.c_hi[r] - s[r])).clamp(1e-4, BOUND_MULT_RESET);
+                        vsu[r] = (mu_init / (lay.c_hi[r] - s[r])).clamp(1e-4, BOUND_MULT_RESET);
                     }
                     lambda[r] = vsu[r] - vsl[r];
+                    if mu <= 0.0 {
+                        mu = mu_init;
+                        free_mu = adaptive;
+                    }
                     ineq_switches[r] += 1;
                     ineq_inact_streak[r] = 0;
                     ctx.stats.working_set_changes += 1;
@@ -2084,7 +2192,8 @@ fn run_semi_active(
                 }
             }
 
-            // 2. A -> S (dual sign violation release — ALWAYS active so wrong actives recover).
+            // 2. A -> I (direct active-set drop when in pure active-set mode with low switch count)
+            //    or A -> S (barrier release — always active so wrong actives recover cleanly).
             for j in 0..n_p {
                 let g_tot = e.grad[j] + jt_l[j];
                 let bad_active = match var_st[j] {
@@ -2093,19 +2202,39 @@ fn run_semi_active(
                     _ => false,
                 };
                 if bad_active {
-                    let push = mu.sqrt().clamp(1e-6, 1e-2);
-                    x[j] = push_strictly_inside(x[j], lay.x_lo[j], lay.x_hi[j], push, 1e-2);
-                    var_st[j] = ConstraintState::SemiActive;
-                    if lay.has_x_lo[j] {
-                        vl[j] = (mu / (x[j] - lay.x_lo[j])).clamp(1e-4, BOUND_MULT_RESET);
+                    if pure_as_mode && (is_qp || m == 0) && inf_pr <= 1e-4 && var_switches[j] < 2 {
+                        var_st[j] = ConstraintState::Inactive;
+                        vl[j] = 0.0;
+                        vu[j] = 0.0;
+                        var_switches[j] += 1;
+                        n_free_cur += 1;
+                        ctx.stats.working_set_changes += 1;
+                        part_changed = true;
+                    } else {
+                        let mu_init = mu.max(1e-4);
+                        let push = mu_init.sqrt().clamp(1e-6, 1e-2);
+                        let x_new =
+                            push_strictly_inside(x[j], lay.x_lo[j], lay.x_hi[j], push, 1e-2);
+                        if x_new != x[j] {
+                            x[j] = x_new;
+                            x_changed = true;
+                        }
+                        var_st[j] = ConstraintState::SemiActive;
+                        if lay.has_x_lo[j] {
+                            vl[j] = (mu_init / (x[j] - lay.x_lo[j])).clamp(1e-4, BOUND_MULT_RESET);
+                        }
+                        if lay.has_x_hi[j] {
+                            vu[j] = (mu_init / (lay.x_hi[j] - x[j])).clamp(1e-4, BOUND_MULT_RESET);
+                        }
+                        if mu <= 0.0 {
+                            mu = mu_init;
+                            free_mu = adaptive;
+                        }
+                        var_switches[j] += 1;
+                        n_free_cur += 1;
+                        ctx.stats.working_set_changes += 1;
+                        part_changed = true;
                     }
-                    if lay.has_x_hi[j] {
-                        vu[j] = (mu / (lay.x_hi[j] - x[j])).clamp(1e-4, BOUND_MULT_RESET);
-                    }
-                    var_switches[j] += 1;
-                    n_free_cur += 1;
-                    ctx.stats.working_set_changes += 1;
-                    part_changed = true;
                 }
             }
             for &r in &lay.ineq_rows {
@@ -2115,30 +2244,56 @@ fn run_semi_active(
                     _ => false,
                 };
                 if bad_active {
-                    let push = mu.sqrt().clamp(1e-6, 1e-2);
-                    s[r] = push_strictly_inside(e.c_val[r], lay.c_lo[r], lay.c_hi[r], push, 1e-2);
-                    ineq_st[r] = ConstraintState::SemiActive;
-                    if lay.has_c_lo[r] {
-                        vsl[r] = (mu / (s[r] - lay.c_lo[r])).clamp(1e-4, BOUND_MULT_RESET);
+                    if pure_as_mode && is_qp && inf_pr <= 1e-4 && ineq_switches[r] < 2 {
+                        ineq_st[r] = ConstraintState::Inactive;
+                        lambda[r] = 0.0;
+                        vsl[r] = 0.0;
+                        vsu[r] = 0.0;
+                        s[r] = e.c_val[r];
+                        ineq_switches[r] += 1;
+                        m_hard_cur = m_hard_cur.saturating_sub(1);
+                        ctx.stats.working_set_changes += 1;
+                        part_changed = true;
+                    } else {
+                        let mu_init = mu.max(1e-4);
+                        let push = mu_init.sqrt().clamp(1e-6, 1e-2);
+                        s[r] =
+                            push_strictly_inside(e.c_val[r], lay.c_lo[r], lay.c_hi[r], push, 1e-2);
+                        ineq_st[r] = ConstraintState::SemiActive;
+                        if lay.has_c_lo[r] {
+                            vsl[r] = (mu_init / (s[r] - lay.c_lo[r])).clamp(1e-4, BOUND_MULT_RESET);
+                        }
+                        if lay.has_c_hi[r] {
+                            vsu[r] = (mu_init / (lay.c_hi[r] - s[r])).clamp(1e-4, BOUND_MULT_RESET);
+                        }
+                        lambda[r] = vsu[r] - vsl[r];
+                        if mu <= 0.0 {
+                            mu = mu_init;
+                            free_mu = adaptive;
+                        }
+                        ineq_switches[r] += 1;
+                        m_hard_cur = m_hard_cur.saturating_sub(1);
+                        ctx.stats.working_set_changes += 1;
+                        part_changed = true;
                     }
-                    if lay.has_c_hi[r] {
-                        vsu[r] = (mu / (lay.c_hi[r] - s[r])).clamp(1e-4, BOUND_MULT_RESET);
-                    }
-                    lambda[r] = vsu[r] - vsl[r];
-                    ineq_switches[r] += 1;
-                    m_hard_cur = m_hard_cur.saturating_sub(1);
-                    ctx.stats.working_set_changes += 1;
-                    part_changed = true;
                 }
             }
 
-            // 3. S -> A and S -> I (only when primal infeasibility is moderate and partition is
-            //    not frozen by stagnation).
-            if !partition_frozen && inf_pr <= 1.0 && local_iter >= 2 {
+            // 3. S -> A and S -> I (when primal infeasibility is moderate and partition is not
+            //    frozen). Keep conservative v5 criteria inside the barrier fallback (fast LPs/QPs
+            //    are already handled by Phase 0) while batching pattern-changing switches on large
+            //    sparse problems to avoid one-by-one symbolic refactorizations.
+            if !partition_frozen && inf_pr <= 1.0 && local_iter >= 2 && nb_semi_pre > 0 {
                 let act_tol = sa_opts.active_tol;
                 let inact_tol = sa_opts.inactive_tol.max(sa_opts.enter_tol * 2.0);
-                // Promote S -> A when mu has dropped enough that primal-dual separation is reliable.
                 let can_promote = mu <= 1e-2 && inf_pr <= 1e-1;
+
+                let mut cand_var_act: Vec<(usize, ConstraintState)> = Vec::new();
+                let mut cand_var_inact: Vec<usize> = Vec::new();
+                let mut cand_ineq_act: Vec<(usize, ConstraintState)> = Vec::new();
+                let mut cand_ineq_inact: Vec<usize> = Vec::new();
+                let mut n_free_sim = n_free_cur;
+                let mut m_hard_sim = m_hard_cur;
 
                 for j in 0..n_p {
                     if var_st[j] != ConstraintState::SemiActive
@@ -2160,7 +2315,7 @@ fn run_semi_active(
                     let hi_scale = lay.x_hi[j].abs().max(1.0);
 
                     // Check S -> A (primal tight + strong dual + Tapia shrinking + DOF guard).
-                    if can_promote && n_free_cur > m_hard_cur + 1 {
+                    if can_promote && n_free_sim > m_hard_sim + 1 {
                         let tapia_lo = lo_gap <= 1e-5 * lo_scale || lo_gap < 0.5 * prev_x_gap_lo[j];
                         let tapia_hi = hi_gap <= 1e-5 * hi_scale || hi_gap < 0.5 * prev_x_gap_hi[j];
                         if lay.has_x_lo[j]
@@ -2169,14 +2324,8 @@ fn run_semi_active(
                             && lo_gap / vl[j] <= act_tol
                             && tapia_lo
                         {
-                            x[j] = lay.x_lo[j];
-                            vu[j] = 0.0;
-                            var_st[j] = ConstraintState::ActiveLower;
-                            var_switches[j] += 1;
-                            var_inact_streak[j] = 0;
-                            n_free_cur -= 1;
-                            ctx.stats.working_set_changes += 1;
-                            part_changed = true;
+                            cand_var_act.push((j, ConstraintState::ActiveLower));
+                            n_free_sim -= 1;
                             continue;
                         }
                         if lay.has_x_hi[j]
@@ -2185,14 +2334,8 @@ fn run_semi_active(
                             && hi_gap / vu[j] <= act_tol
                             && tapia_hi
                         {
-                            x[j] = lay.x_hi[j];
-                            vl[j] = 0.0;
-                            var_st[j] = ConstraintState::ActiveUpper;
-                            var_switches[j] += 1;
-                            var_inact_streak[j] = 0;
-                            n_free_cur -= 1;
-                            ctx.stats.working_set_changes += 1;
-                            part_changed = true;
+                            cand_var_act.push((j, ConstraintState::ActiveUpper));
+                            n_free_sim -= 1;
                             continue;
                         }
                     }
@@ -2209,13 +2352,7 @@ fn run_semi_active(
                     if lo_far && hi_far {
                         var_inact_streak[j] += 1;
                         if var_inact_streak[j] >= 2 {
-                            var_st[j] = ConstraintState::Inactive;
-                            vl[j] = 0.0;
-                            vu[j] = 0.0;
-                            var_switches[j] += 1;
-                            var_inact_streak[j] = 0;
-                            ctx.stats.working_set_changes += 1;
-                            part_changed = true;
+                            cand_var_inact.push(j);
                         }
                     } else {
                         var_inact_streak[j] = 0;
@@ -2241,7 +2378,7 @@ fn run_semi_active(
                     let lo_scale = lay.c_lo[r].abs().max(1.0);
                     let hi_scale = lay.c_hi[r].abs().max(1.0);
 
-                    if can_promote && m_hard_cur + 1 < n_free_cur {
+                    if can_promote && m_hard_sim + 1 < n_free_sim {
                         let tapia_lo = lo_gap <= 1e-5 * lo_scale || lo_gap < 0.5 * prev_c_gap_lo[r];
                         let tapia_hi = hi_gap <= 1e-5 * hi_scale || hi_gap < 0.5 * prev_c_gap_hi[r];
                         if lay.has_c_lo[r]
@@ -2251,16 +2388,8 @@ fn run_semi_active(
                             && (e.c_val[r] - lay.c_lo[r]).abs() <= act_tol * lo_scale
                             && tapia_lo
                         {
-                            s[r] = lay.c_lo[r];
-                            lambda[r] = -vsl[r];
-                            vsl[r] = 0.0;
-                            vsu[r] = 0.0;
-                            ineq_st[r] = ConstraintState::ActiveLower;
-                            ineq_switches[r] += 1;
-                            ineq_inact_streak[r] = 0;
-                            m_hard_cur += 1;
-                            ctx.stats.working_set_changes += 1;
-                            part_changed = true;
+                            cand_ineq_act.push((r, ConstraintState::ActiveLower));
+                            m_hard_sim += 1;
                             continue;
                         }
                         if lay.has_c_hi[r]
@@ -2270,16 +2399,8 @@ fn run_semi_active(
                             && (lay.c_hi[r] - e.c_val[r]).abs() <= act_tol * hi_scale
                             && tapia_hi
                         {
-                            s[r] = lay.c_hi[r];
-                            lambda[r] = vsu[r];
-                            vsl[r] = 0.0;
-                            vsu[r] = 0.0;
-                            ineq_st[r] = ConstraintState::ActiveUpper;
-                            ineq_switches[r] += 1;
-                            ineq_inact_streak[r] = 0;
-                            m_hard_cur += 1;
-                            ctx.stats.working_set_changes += 1;
-                            part_changed = true;
+                            cand_ineq_act.push((r, ConstraintState::ActiveUpper));
+                            m_hard_sim += 1;
                             continue;
                         }
                     }
@@ -2297,17 +2418,82 @@ fn run_semi_active(
                     if lo_far && hi_far {
                         ineq_inact_streak[r] += 1;
                         if ineq_inact_streak[r] >= 2 {
-                            ineq_st[r] = ConstraintState::Inactive;
-                            lambda[r] = 0.0;
-                            vsl[r] = 0.0;
-                            vsu[r] = 0.0;
-                            ineq_switches[r] += 1;
-                            ineq_inact_streak[r] = 0;
-                            ctx.stats.working_set_changes += 1;
-                            part_changed = true;
+                            cand_ineq_inact.push(r);
                         }
                     } else {
                         ineq_inact_streak[r] = 0;
+                    }
+                }
+
+                // Always apply non-pattern-changing switches (`var: S -> I` and `ineq: S -> A`),
+                // since they incur ZERO symbolic refactorization cost.
+                let non_pat_changes = cand_var_inact.len() + cand_ineq_act.len();
+                for j in cand_var_inact {
+                    var_st[j] = ConstraintState::Inactive;
+                    vl[j] = 0.0;
+                    vu[j] = 0.0;
+                    var_switches[j] += 1;
+                    var_inact_streak[j] = 0;
+                    ctx.stats.working_set_changes += 1;
+                    part_changed = true;
+                }
+                for (r, st_new) in cand_ineq_act {
+                    if st_new == ConstraintState::ActiveLower {
+                        s[r] = lay.c_lo[r];
+                        lambda[r] = -vsl[r];
+                    } else {
+                        s[r] = lay.c_hi[r];
+                        lambda[r] = vsu[r];
+                    }
+                    vsl[r] = 0.0;
+                    vsu[r] = 0.0;
+                    ineq_st[r] = st_new;
+                    ineq_switches[r] += 1;
+                    ineq_inact_streak[r] = 0;
+                    ctx.stats.working_set_changes += 1;
+                    part_changed = true;
+                }
+
+                // Pattern-changing switches (`var: S -> A` and `ineq: S -> I`): commit immediately
+                // on small/medium problems, or on large sparse problems once a meaningful batch
+                // accumulates (or when committing clears all remaining semi-active constraints).
+                let pat_changes = cand_var_act.len() + cand_ineq_inact.len();
+                let remaining_semi = nb_semi_pre.saturating_sub(non_pat_changes + pat_changes);
+                let commit_pat = pat_changes > 0
+                    && (n_p + m <= 200
+                        || pat_changes >= (nb_semi_pre / 10).max(4)
+                        || remaining_semi == 0);
+                if commit_pat {
+                    for (j, st_new) in cand_var_act {
+                        if st_new == ConstraintState::ActiveLower {
+                            if x[j] != lay.x_lo[j] {
+                                x[j] = lay.x_lo[j];
+                                x_changed = true;
+                            }
+                            vu[j] = 0.0;
+                        } else {
+                            if x[j] != lay.x_hi[j] {
+                                x[j] = lay.x_hi[j];
+                                x_changed = true;
+                            }
+                            vl[j] = 0.0;
+                        }
+                        var_st[j] = st_new;
+                        var_switches[j] += 1;
+                        var_inact_streak[j] = 0;
+                        ctx.stats.working_set_changes += 1;
+                        part_changed = true;
+                    }
+                    for r in cand_ineq_inact {
+                        ineq_st[r] = ConstraintState::Inactive;
+                        lambda[r] = 0.0;
+                        vsl[r] = 0.0;
+                        vsu[r] = 0.0;
+                        s[r] = e.c_val[r];
+                        ineq_switches[r] += 1;
+                        ineq_inact_streak[r] = 0;
+                        ctx.stats.working_set_changes += 1;
+                        part_changed = true;
                     }
                 }
             }
@@ -2330,9 +2516,11 @@ fn run_semi_active(
                 }
             }
 
-            if part_changed {
-                // Re-evaluate if any variable snapped to an active bound or was pushed inside.
+            if x_changed {
+                // Only re-evaluate AD derivatives when primal `x` was actually snapped or pushed!
                 e = eval_sa(nlp, &lay, &x)?;
+            }
+            if part_changed {
                 filter.entries.clear();
                 watchdog = None;
             }
@@ -2559,7 +2747,10 @@ fn run_semi_active(
                 let mut inr = inr;
                 let correct = |i: &Inertia| i.positive == n_f && i.negative == m_r && i.zero == 0;
                 if correct(&inr) {
-                    let probe_mu = if nb_semi_now > 0 { mu } else { 0.0 };
+                    // When in adaptive mode (`free_mu && nb_semi_now > 0`), solve directly for the
+                    // affine-scaling step (`mu_rhs = 0.0`) inside the inertia loop so we reuse it
+                    // for the Mehrotra/adaptive `mu` oracle without a wasted extra backsolve!
+                    let probe_mu = if nb_semi_now == 0 || free_mu { 0.0 } else { mu };
                     let mut solved = solve_condensed_step(
                         &lay,
                         &cache,
@@ -2672,10 +2863,51 @@ fn run_semi_active(
             delta_w_last = dw;
         }
 
-        // ---- Adaptive probing mu oracle (reuses already-factored condensed KKT!) ----
+        // ---- Adaptive probing mu oracle (reuses affine step already solved in inertia loop!) ----
         let mut step = step_opt.expect("factored");
         if free_mu && nb_semi_now > 0 && dim > 0 {
-            if let Some((aff, ratio_aff)) = solve_condensed_step(
+            let (a_pr_aff, a_du_aff) = fraction_to_boundary_sa(
+                &lay, &x, &s, &vl, &vu, &vsl, &vsu, &var_st, &ineq_st, &step, 1.0,
+            );
+            let mut mu_aff = 0.0;
+            for j in 0..n_p {
+                if var_st[j] == ConstraintState::SemiActive {
+                    if lay.has_x_lo[j] {
+                        mu_aff += ((x[j] + a_pr_aff * step.dx[j] - lay.x_lo[j]).max(0.0))
+                            * ((vl[j] + a_du_aff * step.dvl[j]).max(0.0));
+                    }
+                    if lay.has_x_hi[j] {
+                        mu_aff += ((lay.x_hi[j] - (x[j] + a_pr_aff * step.dx[j])).max(0.0))
+                            * ((vu[j] + a_du_aff * step.dvu[j]).max(0.0));
+                    }
+                }
+            }
+            for &r in &lay.ineq_rows {
+                if ineq_st[r] == ConstraintState::SemiActive {
+                    if lay.has_c_lo[r] {
+                        mu_aff += ((s[r] + a_pr_aff * step.ds[r] - lay.c_lo[r]).max(0.0))
+                            * ((vsl[r] + a_du_aff * step.dvsl[r]).max(0.0));
+                    }
+                    if lay.has_c_hi[r] {
+                        mu_aff += ((lay.c_hi[r] - (s[r] + a_pr_aff * step.ds[r])).max(0.0))
+                            * ((vsu[r] + a_du_aff * step.dvsu[r]).max(0.0));
+                    }
+                }
+            }
+            mu_aff /= nb_semi_now as f64;
+            let aff_ratio = if avg_compl > 0.0 {
+                (mu_aff / avg_compl).clamp(0.0, 100.0)
+            } else {
+                0.0
+            };
+            let sigma_c = if avg_compl > 0.0 {
+                aff_ratio.powi(3).clamp(SIGMA_MIN, SIGMA_MAX)
+            } else {
+                SIGMA_MIN
+            };
+            let mu_cand = (sigma_c * avg_compl).clamp(mu_min_free, mu_max);
+            let mut got_centered = false;
+            if let Some((st_c, ratio_c)) = solve_condensed_step(
                 &lay,
                 &cache,
                 &e,
@@ -2690,78 +2922,70 @@ fn run_semi_active(
                 &ineq_st,
                 &jt_l_now,
                 &c_diag_full,
-                0.0,
+                mu_cand,
             ) {
-                if ratio_aff < RESIDUAL_RATIO_SINGULAR {
-                    let (a_pr_aff, a_du_aff) = fraction_to_boundary_sa(
-                        &lay, &x, &s, &vl, &vu, &vsl, &vsu, &var_st, &ineq_st, &aff, 1.0,
-                    );
-                    let mut mu_aff = 0.0;
-                    for j in 0..n_p {
-                        if var_st[j] == ConstraintState::SemiActive {
-                            if lay.has_x_lo[j] {
-                                mu_aff += ((x[j] + a_pr_aff * aff.dx[j] - lay.x_lo[j]).max(0.0))
-                                    * ((vl[j] + a_du_aff * aff.dvl[j]).max(0.0));
-                            }
-                            if lay.has_x_hi[j] {
-                                mu_aff += ((lay.x_hi[j] - (x[j] + a_pr_aff * aff.dx[j])).max(0.0))
-                                    * ((vu[j] + a_du_aff * aff.dvu[j]).max(0.0));
-                            }
-                        }
-                    }
-                    for &r in &lay.ineq_rows {
-                        if ineq_st[r] == ConstraintState::SemiActive {
-                            if lay.has_c_lo[r] {
-                                mu_aff += ((s[r] + a_pr_aff * aff.ds[r] - lay.c_lo[r]).max(0.0))
-                                    * ((vsl[r] + a_du_aff * aff.dvsl[r]).max(0.0));
-                            }
-                            if lay.has_c_hi[r] {
-                                mu_aff += ((lay.c_hi[r] - (s[r] + a_pr_aff * aff.ds[r])).max(0.0))
-                                    * ((vsu[r] + a_du_aff * aff.dvsu[r]).max(0.0));
-                            }
-                        }
-                    }
-                    mu_aff /= nb_semi_now as f64;
-                    let sigma_c = if avg_compl > 0.0 {
-                        (mu_aff / avg_compl).powi(3).clamp(SIGMA_MIN, SIGMA_MAX)
-                    } else {
-                        SIGMA_MIN
-                    };
-                    let mu_cand = (sigma_c * avg_compl).clamp(mu_min_free, mu_max);
-                    if let Some((st_c, ratio_c)) = solve_condensed_step(
-                        &lay,
-                        &cache,
-                        &e,
-                        &x,
-                        &s,
-                        &lambda,
-                        &vl,
-                        &vu,
-                        &vsl,
-                        &vsu,
-                        &var_st,
-                        &ineq_st,
-                        &jt_l_now,
-                        &c_diag_full,
-                        mu_cand,
-                    ) {
-                        if ratio_c < RESIDUAL_RATIO_SINGULAR {
-                            mu = mu_cand;
-                            step = st_c;
-                        }
-                    }
+                if ratio_c < RESIDUAL_RATIO_SINGULAR {
+                    mu = mu_cand;
+                    step = st_c;
+                    got_centered = true;
+                }
+            }
+            if !got_centered {
+                if let Some((st_m, _)) = solve_condensed_step(
+                    &lay,
+                    &cache,
+                    &e,
+                    &x,
+                    &s,
+                    &lambda,
+                    &vl,
+                    &vu,
+                    &vsl,
+                    &vsu,
+                    &var_st,
+                    &ineq_st,
+                    &jt_l_now,
+                    &c_diag_full,
+                    mu,
+                ) {
+                    step = st_m;
                 }
             }
         }
 
-        let tau = if free_mu {
+        let tau = if nb_semi_now == 0 {
+            1.0
+        } else if free_mu {
             TAU_MIN.max(1.0 - nlp_err)
         } else {
             TAU_MIN.max(1.0 - mu)
         };
-        let (a_max, a_du) = fraction_to_boundary_sa(
+        let (mut a_max, a_du) = fraction_to_boundary_sa(
             &lay, &x, &s, &vl, &vu, &vsl, &vsu, &var_st, &ineq_st, &step, tau,
         );
+        // In pure active-set mode on linear constraints (`is_qp && nb_semi_now == 0`), respect
+        // inactive linear inequalities directly via exact linear step-to-bound so the step lands
+        // cleanly on the first blocking inequality rather than overshooting and triggering a retry.
+        if nb_semi_now == 0 && is_qp && !lay.ineq_rows.is_empty() {
+            for &r in &lay.ineq_rows {
+                if ineq_st[r] != ConstraintState::Inactive {
+                    continue;
+                }
+                let mut d_r = 0.0;
+                for k in lay.jac_row_ptr[r]..lay.jac_row_ptr[r + 1] {
+                    let (_, pc, src) = lay.jac_entries[k];
+                    d_r += e.jv[src] * step.dx[pc];
+                }
+                if d_r < -1e-15 && lay.has_c_lo[r] {
+                    let gap = (e.c_val[r] - lay.c_lo[r]).max(0.0);
+                    a_max = a_max.min(gap / (-d_r));
+                } else if d_r > 1e-15 && lay.has_c_hi[r] {
+                    let gap = (lay.c_hi[r] - e.c_val[r]).max(0.0);
+                    a_max = a_max.min(gap / d_r);
+                }
+            }
+            a_max = a_max.clamp(0.0, 1.0);
+        }
 
         // ---- Filter line search with SOC and inactive-violation recovery ----
         let theta = theta_l1_sa(&lay, &e.c_val, &s, &ineq_st);
@@ -2810,8 +3034,11 @@ fn run_semi_active(
         let mut violated_inactive: Vec<usize> = Vec::new();
         let mut pull_inactive_retry = false;
 
+        // On linear/quadratic problems with zero semi-active barriers (`is_qp && nb_semi_now == 0`),
+        // the reduced KKT system is exact linear, so Newton already gives the exact step!
         let ho_try = if !resto
             && opts.step_method != StepMethod::Newton
+            && !(is_qp && nb_semi_now == 0)
             && watchdog.is_none()
             && step_norm > STALL_STEP * x_scale
             && ho_gate.should_attempt(opts.higher_order_gate, local_iter, e0, dw, dc)
@@ -2837,6 +3064,7 @@ fn run_semi_active(
                 rf,
                 &filter,
                 opts,
+                is_qp,
                 &mut ho_gate,
                 ctx,
             )
@@ -3097,24 +3325,29 @@ fn run_semi_active(
                 continue;
             }
 
-            // If any active constraints are currently pinned, release ALL active constraints back
-            // to S before escalating to full feasibility restoration!
-            if !resto && active_count > 0 {
-                let push = mu.sqrt().clamp(1e-6, 1e-2);
+            // If any active constraints are currently pinned (or we are in pure active-set mode on a
+            // bounded problem), release active/inactive bounded constraints into S before
+            // escalating to full feasibility restoration!
+            if !resto
+                && (active_count > 0 || (nb_semi_now == 0 && nb_total > 0 && !partition_frozen))
+            {
+                let mu_fb = mu.max(1e-4);
+                let push = mu_fb.sqrt().clamp(1e-6, 1e-2);
                 for j in 0..n_p {
                     if matches!(
                         var_st[j],
                         ConstraintState::ActiveLower | ConstraintState::ActiveUpper
-                    ) {
+                    ) || (nb_semi_now == 0
+                        && var_st[j] == ConstraintState::Inactive
+                        && (lay.has_x_lo[j] || lay.has_x_hi[j]))
+                    {
                         x[j] = push_strictly_inside(x[j], lay.x_lo[j], lay.x_hi[j], push, 1e-2);
                         var_st[j] = ConstraintState::SemiActive;
                         if lay.has_x_lo[j] {
-                            vl[j] =
-                                (mu.max(1e-4) / (x[j] - lay.x_lo[j])).clamp(1e-4, BOUND_MULT_RESET);
+                            vl[j] = (mu_fb / (x[j] - lay.x_lo[j])).clamp(1e-4, BOUND_MULT_RESET);
                         }
                         if lay.has_x_hi[j] {
-                            vu[j] =
-                                (mu.max(1e-4) / (lay.x_hi[j] - x[j])).clamp(1e-4, BOUND_MULT_RESET);
+                            vu[j] = (mu_fb / (lay.x_hi[j] - x[j])).clamp(1e-4, BOUND_MULT_RESET);
                         }
                         var_switches[j] = sa_opts.max_switches;
                         ctx.stats.working_set_changes += 1;
@@ -3124,17 +3357,18 @@ fn run_semi_active(
                     if matches!(
                         ineq_st[r],
                         ConstraintState::ActiveLower | ConstraintState::ActiveUpper
-                    ) {
+                    ) || (nb_semi_now == 0
+                        && ineq_st[r] == ConstraintState::Inactive
+                        && (lay.has_c_lo[r] || lay.has_c_hi[r]))
+                    {
                         s[r] =
                             push_strictly_inside(e.c_val[r], lay.c_lo[r], lay.c_hi[r], push, 1e-2);
                         ineq_st[r] = ConstraintState::SemiActive;
                         if lay.has_c_lo[r] {
-                            vsl[r] =
-                                (mu.max(1e-4) / (s[r] - lay.c_lo[r])).clamp(1e-4, BOUND_MULT_RESET);
+                            vsl[r] = (mu_fb / (s[r] - lay.c_lo[r])).clamp(1e-4, BOUND_MULT_RESET);
                         }
                         if lay.has_c_hi[r] {
-                            vsu[r] =
-                                (mu.max(1e-4) / (lay.c_hi[r] - s[r])).clamp(1e-4, BOUND_MULT_RESET);
+                            vsu[r] = (mu_fb / (lay.c_hi[r] - s[r])).clamp(1e-4, BOUND_MULT_RESET);
                         }
                         lambda[r] = vsu[r] - vsl[r];
                         ineq_switches[r] = sa_opts.max_switches;
@@ -3145,7 +3379,8 @@ fn run_semi_active(
                 filter.entries.clear();
                 partition_frozen = true;
                 if mu <= 0.0 {
-                    mu = 1e-4;
+                    mu = mu_fb;
+                    free_mu = adaptive;
                 }
                 local_iter += 1;
                 continue;
@@ -3413,181 +3648,207 @@ fn run_semi_active(
                 let th_cur = theta_l1_sa(&lay, &e.c_val, &s, &ineq_st);
                 let ph_cur = barrier_sa(&lay, &x, &s, e.f, &var_st, &ineq_st, mu);
                 let jt_l_sh = lay.jt_mul(&e.jv, &lambda);
-                let mut rhs_s = vec![0.0; dim];
-                for (fi, &j) in cache.free_vars.iter().enumerate() {
-                    let mut f_x = e.grad[j] + jt_l_sh[j];
+                // Skip Shamanskii if the Halley point already satisfies KKT tolerance (matching filter.rs).
+                let mut du_post = 0.0f64;
+                let mut c0_post = 0.0f64;
+                for &j in &cache.free_vars {
+                    let mut g = e.grad[j] + jt_l_sh[j];
                     if var_st[j] == ConstraintState::SemiActive {
-                        f_x += -vl[j] + vu[j] + damping(lay.x_lo[j], lay.x_hi[j], mu);
-                    }
-                    let mut r = -f_x;
-                    if var_st[j] == ConstraintState::SemiActive {
+                        g += -vl[j] + vu[j];
                         if lay.has_x_lo[j] {
-                            let r_lo = (x[j] - lay.x_lo[j]) * vl[j] - mu;
-                            r -= r_lo / (x_old[j] - lay.x_lo[j]);
+                            c0_post = c0_post.max(((x[j] - lay.x_lo[j]) * vl[j]).abs());
                         }
                         if lay.has_x_hi[j] {
-                            let r_hi = (lay.x_hi[j] - x[j]) * vu[j] - mu;
-                            r += r_hi / (lay.x_hi[j] - x_old[j]);
+                            c0_post = c0_post.max(((lay.x_hi[j] - x[j]) * vu[j]).abs());
                         }
                     }
-                    rhs_s[fi] = r;
+                    du_post = du_post.max(g.abs());
                 }
-                let mut eta_s = vec![0.0; m];
-                for (ri, &r) in cache.inc_rows.iter().enumerate() {
-                    if lay.slack_of_row[r].is_some() {
-                        match ineq_st[r] {
-                            ConstraintState::ActiveLower => {
-                                rhs_s[n_f + ri] = -(e.c_val[r] - lay.c_lo[r]);
+                let already_conv =
+                    th_cur <= opts.tol && du_post <= opts.tol * os && c0_post <= opts.tol * os;
+                let mut rhs_s = if already_conv {
+                    Vec::new()
+                } else {
+                    vec![0.0; dim]
+                };
+                if !already_conv {
+                    for (fi, &j) in cache.free_vars.iter().enumerate() {
+                        let mut f_x = e.grad[j] + jt_l_sh[j];
+                        if var_st[j] == ConstraintState::SemiActive {
+                            f_x += -vl[j] + vu[j] + damping(lay.x_lo[j], lay.x_hi[j], mu);
+                        }
+                        let mut r = -f_x;
+                        if var_st[j] == ConstraintState::SemiActive {
+                            if lay.has_x_lo[j] {
+                                let r_lo = (x[j] - lay.x_lo[j]) * vl[j] - mu;
+                                r -= r_lo / (x_old[j] - lay.x_lo[j]);
                             }
-                            ConstraintState::ActiveUpper => {
-                                rhs_s[n_f + ri] = -(e.c_val[r] - lay.c_hi[r]);
+                            if lay.has_x_hi[j] {
+                                let r_hi = (lay.x_hi[j] - x[j]) * vu[j] - mu;
+                                r += r_hi / (lay.x_hi[j] - x_old[j]);
                             }
-                            ConstraintState::SemiActive => {
-                                let f_s = -lambda[r] - vsl[r]
-                                    + vsu[r]
-                                    + damping(lay.c_lo[r], lay.c_hi[r], mu);
-                                let mut eta = -f_s;
+                        }
+                        rhs_s[fi] = r;
+                    }
+                    let mut eta_s = vec![0.0; m];
+                    for (ri, &r) in cache.inc_rows.iter().enumerate() {
+                        if lay.slack_of_row[r].is_some() {
+                            match ineq_st[r] {
+                                ConstraintState::ActiveLower => {
+                                    rhs_s[n_f + ri] = -(e.c_val[r] - lay.c_lo[r]);
+                                }
+                                ConstraintState::ActiveUpper => {
+                                    rhs_s[n_f + ri] = -(e.c_val[r] - lay.c_hi[r]);
+                                }
+                                ConstraintState::SemiActive => {
+                                    let f_s = -lambda[r] - vsl[r]
+                                        + vsu[r]
+                                        + damping(lay.c_lo[r], lay.c_hi[r], mu);
+                                    let mut eta = -f_s;
+                                    if lay.has_c_lo[r] {
+                                        let r_lo = (s[r] - lay.c_lo[r]) * vsl[r] - mu;
+                                        eta -= r_lo / (s_old[r] - lay.c_lo[r]);
+                                    }
+                                    if lay.has_c_hi[r] {
+                                        let r_hi = (lay.c_hi[r] - s[r]) * vsu[r] - mu;
+                                        eta += r_hi / (lay.c_hi[r] - s_old[r]);
+                                    }
+                                    eta_s[r] = eta;
+                                    rhs_s[n_f + ri] = -(e.c_val[r] - s[r]) + c_diag_full[r] * eta;
+                                }
+                                ConstraintState::Inactive => unreachable!(),
+                            }
+                        } else {
+                            rhs_s[n_f + ri] = -e.c_val[r];
+                        }
+                    }
+                    if rhs_s.iter().all(|v| v.is_finite())
+                        && matches!(kkt.solve(&mut rhs_s), Ok(r) if r < RESIDUAL_RATIO_SINGULAR)
+                        && rhs_s.iter().all(|v| v.is_finite())
+                    {
+                        let mut dx_s = vec![0.0; n_p];
+                        for (fi, &j) in cache.free_vars.iter().enumerate() {
+                            dx_s[j] = rhs_s[fi];
+                        }
+                        let mut dl_s = vec![0.0; m];
+                        for (ri, &r) in cache.inc_rows.iter().enumerate() {
+                            dl_s[r] = rhs_s[n_f + ri];
+                        }
+                        let mut dvl_s = vec![0.0; n_p];
+                        let mut dvu_s = vec![0.0; n_p];
+                        for &j in &cache.free_vars {
+                            if var_st[j] != ConstraintState::SemiActive {
+                                continue;
+                            }
+                            if lay.has_x_lo[j] {
+                                let r_lo = (x[j] - lay.x_lo[j]) * vl[j] - mu;
+                                dvl_s[j] = -(r_lo + vl_old[j] * dx_s[j]) / (x_old[j] - lay.x_lo[j]);
+                            }
+                            if lay.has_x_hi[j] {
+                                let r_hi = (lay.x_hi[j] - x[j]) * vu[j] - mu;
+                                dvu_s[j] = -(r_hi - vu_old[j] * dx_s[j]) / (lay.x_hi[j] - x_old[j]);
+                            }
+                        }
+                        let mut ds_s = vec![0.0; m];
+                        let mut dvsl_s = vec![0.0; m];
+                        let mut dvsu_s = vec![0.0; m];
+                        for &r in &cache.inc_rows {
+                            if lay.slack_of_row[r].is_some()
+                                && ineq_st[r] == ConstraintState::SemiActive
+                            {
+                                let dsr = c_diag_full[r] * (dl_s[r] + eta_s[r]);
+                                ds_s[r] = dsr;
                                 if lay.has_c_lo[r] {
                                     let r_lo = (s[r] - lay.c_lo[r]) * vsl[r] - mu;
-                                    eta -= r_lo / (s_old[r] - lay.c_lo[r]);
+                                    dvsl_s[r] =
+                                        -(r_lo + vsl_old[r] * dsr) / (s_old[r] - lay.c_lo[r]);
                                 }
                                 if lay.has_c_hi[r] {
                                     let r_hi = (lay.c_hi[r] - s[r]) * vsu[r] - mu;
-                                    eta += r_hi / (lay.c_hi[r] - s_old[r]);
+                                    dvsu_s[r] =
+                                        -(r_hi - vsu_old[r] * dsr) / (lay.c_hi[r] - s_old[r]);
                                 }
-                                eta_s[r] = eta;
-                                rhs_s[n_f + ri] = -(e.c_val[r] - s[r]) + c_diag_full[r] * eta;
-                            }
-                            ConstraintState::Inactive => unreachable!(),
-                        }
-                    } else {
-                        rhs_s[n_f + ri] = -e.c_val[r];
-                    }
-                }
-                if rhs_s.iter().all(|v| v.is_finite())
-                    && matches!(kkt.solve(&mut rhs_s), Ok(r) if r < RESIDUAL_RATIO_SINGULAR)
-                    && rhs_s.iter().all(|v| v.is_finite())
-                {
-                    let mut dx_s = vec![0.0; n_p];
-                    for (fi, &j) in cache.free_vars.iter().enumerate() {
-                        dx_s[j] = rhs_s[fi];
-                    }
-                    let mut dl_s = vec![0.0; m];
-                    for (ri, &r) in cache.inc_rows.iter().enumerate() {
-                        dl_s[r] = rhs_s[n_f + ri];
-                    }
-                    let mut dvl_s = vec![0.0; n_p];
-                    let mut dvu_s = vec![0.0; n_p];
-                    for &j in &cache.free_vars {
-                        if var_st[j] != ConstraintState::SemiActive {
-                            continue;
-                        }
-                        if lay.has_x_lo[j] {
-                            let r_lo = (x[j] - lay.x_lo[j]) * vl[j] - mu;
-                            dvl_s[j] = -(r_lo + vl_old[j] * dx_s[j]) / (x_old[j] - lay.x_lo[j]);
-                        }
-                        if lay.has_x_hi[j] {
-                            let r_hi = (lay.x_hi[j] - x[j]) * vu[j] - mu;
-                            dvu_s[j] = -(r_hi - vu_old[j] * dx_s[j]) / (lay.x_hi[j] - x_old[j]);
-                        }
-                    }
-                    let mut ds_s = vec![0.0; m];
-                    let mut dvsl_s = vec![0.0; m];
-                    let mut dvsu_s = vec![0.0; m];
-                    for &r in &cache.inc_rows {
-                        if lay.slack_of_row[r].is_some()
-                            && ineq_st[r] == ConstraintState::SemiActive
-                        {
-                            let dsr = c_diag_full[r] * (dl_s[r] + eta_s[r]);
-                            ds_s[r] = dsr;
-                            if lay.has_c_lo[r] {
-                                let r_lo = (s[r] - lay.c_lo[r]) * vsl[r] - mu;
-                                dvsl_s[r] = -(r_lo + vsl_old[r] * dsr) / (s_old[r] - lay.c_lo[r]);
-                            }
-                            if lay.has_c_hi[r] {
-                                let r_hi = (lay.c_hi[r] - s[r]) * vsu[r] - mu;
-                                dvsu_s[r] = -(r_hi - vsu_old[r] * dsr) / (lay.c_hi[r] - s_old[r]);
                             }
                         }
-                    }
-                    let sh = StepSA {
-                        dx: dx_s,
-                        ds: ds_s,
-                        dl: dl_s,
-                        dvl: dvl_s,
-                        dvu: dvu_s,
-                        dvsl: dvsl_s,
-                        dvsu: dvsu_s,
-                    };
-                    let finite_sh = sh.dx.iter().all(|v| v.is_finite())
-                        && sh.ds.iter().all(|v| v.is_finite())
-                        && sh.dl.iter().all(|v| v.is_finite())
-                        && sh.dvl.iter().all(|v| v.is_finite())
-                        && sh.dvu.iter().all(|v| v.is_finite())
-                        && sh.dvsl.iter().all(|v| v.is_finite())
-                        && sh.dvsu.iter().all(|v| v.is_finite());
-                    let sh_norm = inf_norm(&sh.dx);
-                    if finite_sh && sh_norm <= (alpha * step_norm).max(1e-12) {
-                        let (a_sh, a_du_sh) = fraction_to_boundary_sa(
-                            &lay, &x, &s, &vl, &vu, &vsl, &vsu, &var_st, &ineq_st, &sh, tau,
-                        );
-                        if a_sh.is_finite() && a_du_sh.is_finite() && a_sh >= 0.5 {
-                            let x_sh: Vec<f64> =
-                                x.iter().zip(&sh.dx).map(|(a, b)| a + a_sh * b).collect();
-                            let mut s_sh: Vec<f64> =
-                                s.iter().zip(&sh.ds).map(|(a, b)| a + a_sh * b).collect();
-                            if let Some((f_sh, c_sh)) = trial_sa(nlp, &lay, &x_sh) {
-                                let th_sh = theta_l1_sa(&lay, &c_sh, &s_sh, &ineq_st);
-                                let ph_sh =
-                                    barrier_sa(&lay, &x_sh, &s_sh, f_sh, &var_st, &ineq_st, mu);
-                                if th_sh <= th_cur.max(opts.tol)
-                                    && (th_sh < th_cur || ph_sh < ph_cur)
-                                    && rf.accept(a_sh, th_sh, ph_sh, &filter).is_some()
-                                {
-                                    if let Ok(e_sh) = eval_sa(nlp, &lay, &x_sh) {
-                                        for &r in &lay.ineq_rows {
-                                            if ineq_st[r] == ConstraintState::Inactive {
-                                                s_sh[r] = e_sh.c_val[r];
-                                            }
-                                        }
-                                        for r in 0..m {
-                                            lambda[r] += a_sh * sh.dl[r];
-                                        }
-                                        for j in 0..n_p {
-                                            if var_st[j] == ConstraintState::SemiActive {
-                                                if lay.has_x_lo[j] {
-                                                    vl[j] = clamp_mult(
-                                                        vl[j] + a_du_sh * sh.dvl[j],
-                                                        x_sh[j] - lay.x_lo[j],
-                                                    );
-                                                }
-                                                if lay.has_x_hi[j] {
-                                                    vu[j] = clamp_mult(
-                                                        vu[j] + a_du_sh * sh.dvu[j],
-                                                        lay.x_hi[j] - x_sh[j],
-                                                    );
+                        let sh = StepSA {
+                            dx: dx_s,
+                            ds: ds_s,
+                            dl: dl_s,
+                            dvl: dvl_s,
+                            dvu: dvu_s,
+                            dvsl: dvsl_s,
+                            dvsu: dvsu_s,
+                        };
+                        let finite_sh = sh.dx.iter().all(|v| v.is_finite())
+                            && sh.ds.iter().all(|v| v.is_finite())
+                            && sh.dl.iter().all(|v| v.is_finite())
+                            && sh.dvl.iter().all(|v| v.is_finite())
+                            && sh.dvu.iter().all(|v| v.is_finite())
+                            && sh.dvsl.iter().all(|v| v.is_finite())
+                            && sh.dvsu.iter().all(|v| v.is_finite());
+                        let sh_norm = inf_norm(&sh.dx);
+                        if finite_sh && sh_norm <= (alpha * step_norm).max(1e-12) {
+                            let (a_sh, a_du_sh) = fraction_to_boundary_sa(
+                                &lay, &x, &s, &vl, &vu, &vsl, &vsu, &var_st, &ineq_st, &sh, tau,
+                            );
+                            if a_sh.is_finite() && a_du_sh.is_finite() && a_sh >= 0.5 {
+                                let x_sh: Vec<f64> =
+                                    x.iter().zip(&sh.dx).map(|(a, b)| a + a_sh * b).collect();
+                                let mut s_sh: Vec<f64> =
+                                    s.iter().zip(&sh.ds).map(|(a, b)| a + a_sh * b).collect();
+                                if let Some((f_sh, c_sh)) = trial_sa(nlp, &lay, &x_sh) {
+                                    let th_sh = theta_l1_sa(&lay, &c_sh, &s_sh, &ineq_st);
+                                    let ph_sh =
+                                        barrier_sa(&lay, &x_sh, &s_sh, f_sh, &var_st, &ineq_st, mu);
+                                    if th_sh <= th_cur.max(opts.tol)
+                                        && (th_sh < th_cur || ph_sh < ph_cur)
+                                        && rf.accept(a_sh, th_sh, ph_sh, &filter).is_some()
+                                    {
+                                        if let Ok(e_sh) = eval_sa(nlp, &lay, &x_sh) {
+                                            for &r in &lay.ineq_rows {
+                                                if ineq_st[r] == ConstraintState::Inactive {
+                                                    s_sh[r] = e_sh.c_val[r];
                                                 }
                                             }
-                                        }
-                                        for &r in &lay.ineq_rows {
-                                            if ineq_st[r] == ConstraintState::SemiActive {
-                                                if lay.has_c_lo[r] {
-                                                    vsl[r] = clamp_mult(
-                                                        vsl[r] + a_du_sh * sh.dvsl[r],
-                                                        s_sh[r] - lay.c_lo[r],
-                                                    );
-                                                }
-                                                if lay.has_c_hi[r] {
-                                                    vsu[r] = clamp_mult(
-                                                        vsu[r] + a_du_sh * sh.dvsu[r],
-                                                        lay.c_hi[r] - s_sh[r],
-                                                    );
+                                            for r in 0..m {
+                                                lambda[r] += a_sh * sh.dl[r];
+                                            }
+                                            for j in 0..n_p {
+                                                if var_st[j] == ConstraintState::SemiActive {
+                                                    if lay.has_x_lo[j] {
+                                                        vl[j] = clamp_mult(
+                                                            vl[j] + a_du_sh * sh.dvl[j],
+                                                            x_sh[j] - lay.x_lo[j],
+                                                        );
+                                                    }
+                                                    if lay.has_x_hi[j] {
+                                                        vu[j] = clamp_mult(
+                                                            vu[j] + a_du_sh * sh.dvu[j],
+                                                            lay.x_hi[j] - x_sh[j],
+                                                        );
+                                                    }
                                                 }
                                             }
+                                            for &r in &lay.ineq_rows {
+                                                if ineq_st[r] == ConstraintState::SemiActive {
+                                                    if lay.has_c_lo[r] {
+                                                        vsl[r] = clamp_mult(
+                                                            vsl[r] + a_du_sh * sh.dvsl[r],
+                                                            s_sh[r] - lay.c_lo[r],
+                                                        );
+                                                    }
+                                                    if lay.has_c_hi[r] {
+                                                        vsu[r] = clamp_mult(
+                                                            vsu[r] + a_du_sh * sh.dvsu[r],
+                                                            lay.c_hi[r] - s_sh[r],
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            x = x_sh;
+                                            s = s_sh;
+                                            e = e_sh;
                                         }
-                                        x = x_sh;
-                                        s = s_sh;
-                                        e = e_sh;
                                     }
                                 }
                             }
@@ -3668,7 +3929,63 @@ fn solve_once(
         halley_stats: HigherOrderStats::default(),
     };
 
-    let o = run_semi_active(&mut nlp, x_init, opts, &mut ctx, None)?.or_acceptable();
+    // ---- Phase 0: short-budget reduced-space active-set opening for LPs / QPs ----
+    // On linear and quadratic problems (LP, QP, MILP/MIQP B&B relaxations), a single reduced-space
+    // active-set QP solve identifies the exact optimal vertex/face in 1–2 major iterations with
+    // zero barrier overhead. If the probe exceeds its tiny pivot/time budget (e.g. degenerate LPs
+    // or infeasible/hard subproblems), we hand off immediately to the condensed-slack semi-active
+    // barrier loop. Nonlinear problems go straight to the semi-active barrier solver to avoid
+    // nonconvex local-optimum traps and wasted probe iterations.
+    let dim0 = n_free + nlp.m();
+    let probe_cfg = if nlp.is_qp() {
+        let m_per = if dim0 <= 200 {
+            24
+        } else if dim0 <= 2000 {
+            12
+        } else {
+            6
+        };
+        Some(ActiveSetProbe {
+            max_major: 2,
+            max_minor_per_major: m_per,
+            max_minor_total: m_per + 4,
+            max_time: opts.max_time.min(0.25),
+        })
+    } else {
+        None
+    };
+
+    let o = if let Some(pb) = probe_cfg {
+        let po = try_active_set_probe(&mut nlp, x_init.clone(), opts, pb, start)?;
+        ctx.stats.minor_iterations += po.stats.minor_iterations;
+        ctx.stats.working_set_changes += po.stats.working_set_changes;
+        ctx.stats.symbolic_rebuilds += po.stats.symbolic_rebuilds;
+        ctx.stats.factorizations += po.stats.factorizations;
+        ctx.halley_stats.attempted += po.halley_stats.attempted;
+        ctx.halley_stats.accepted += po.halley_stats.accepted;
+        if let Some(hit) = po.hit {
+            ctx.iter = po.iterations;
+            ctx.log = po.log;
+            OutSA {
+                x: hit.x,
+                c_val: hit.c_val,
+                lambda: hit.lambda,
+                vl: hit.vl,
+                vu: hit.vu,
+                exit: ExitSA::Converged,
+                scaled_error: hit.scaled_error,
+                inf_du: hit.inf_du,
+                compl: hit.compl,
+                active_count: hit.active_count,
+                semi_active_count: 0,
+                acceptable: None,
+            }
+        } else {
+            run_semi_active(&mut nlp, x_init, opts, &mut ctx, None)?.or_acceptable()
+        }
+    } else {
+        run_semi_active(&mut nlp, x_init, opts, &mut ctx, None)?.or_acceptable()
+    };
     ctx.stats.active_constraints = o.active_count;
     ctx.stats.semi_active_constraints = o.semi_active_count;
     let iter = ctx.iter;

@@ -941,6 +941,7 @@ fn solve_qp_subproblem(
     linear_constraints: bool,
     start: Instant,
     max_time: f64,
+    minor_cap: Option<usize>,
     stats: &mut ActiveSetStats,
 ) -> Result<Option<QpResult>, LinalgError> {
     let n_p = lay.n_p();
@@ -1018,7 +1019,9 @@ fn solve_qp_subproblem(
     }
 
     let pure_lp = linear_constraints && lay.hess_entries.is_empty();
-    let max_minor = if linear_constraints {
+    let max_minor = if let Some(cap) = minor_cap {
+        cap.max(1)
+    } else if linear_constraints {
         as_opts.max_minor_iter.max(2 * (n_p + m).max(20)).min(500)
     } else {
         as_opts.max_minor_iter.max(1)
@@ -2079,6 +2082,81 @@ struct WatchdogAS {
     left: usize,
 }
 
+/// Short-budget configuration for Phase-0 active-set identification inside `Algorithm::SemiActive`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ActiveSetProbe {
+    pub max_major: usize,
+    pub max_minor_per_major: usize,
+    pub max_minor_total: usize,
+    pub max_time: f64,
+}
+
+/// Converged result returned by [`try_active_set_probe`].
+pub(crate) struct ProbeHit {
+    pub x: Vec<f64>,
+    pub c_val: Vec<f64>,
+    pub lambda: Vec<f64>,
+    pub vl: Vec<f64>,
+    pub vu: Vec<f64>,
+    pub scaled_error: f64,
+    pub inf_du: f64,
+    pub compl: f64,
+    pub active_count: usize,
+}
+
+/// Result of [`try_active_set_probe`]: either immediate full convergence, or handoff counters.
+pub(crate) struct ProbeOutcome {
+    pub hit: Option<ProbeHit>,
+    pub iterations: usize,
+    pub stats: ActiveSetStats,
+    pub halley_stats: HigherOrderStats,
+    pub log: Vec<IterationRecord>,
+}
+
+/// Run a short-budget reduced-space active-set opening probe (no restoration, strict minor/major
+/// and time caps) for `Algorithm::SemiActive` to capture active-set speed on well-posed LPs, QPs,
+/// B&B nodes, and smooth NLPs whose active set settles immediately.
+pub(crate) fn try_active_set_probe(
+    nlp: &mut dyn Nlp,
+    x0: Vec<f64>,
+    opts: &SolveOptions,
+    probe: ActiveSetProbe,
+    start: Instant,
+) -> Result<ProbeOutcome, ModelError> {
+    let mut ctx = CtxAS {
+        start,
+        iter: 0,
+        log: Vec::new(),
+        restorations: 0,
+        stats: ActiveSetStats::default(),
+        halley_stats: HigherOrderStats::default(),
+    };
+    let o = run_active_set(nlp, x0, opts, &mut ctx, None, Some(probe))?;
+    let hit = if o.exit == ExitAS::Converged {
+        ctx.stats.active_constraints = o.active_count;
+        Some(ProbeHit {
+            x: o.x,
+            c_val: o.c_val,
+            lambda: o.lambda,
+            vl: o.vl,
+            vu: o.vu,
+            scaled_error: o.scaled_error,
+            inf_du: o.inf_du,
+            compl: o.compl,
+            active_count: o.active_count,
+        })
+    } else {
+        None
+    };
+    Ok(ProbeOutcome {
+        hit,
+        iterations: ctx.iter,
+        stats: ctx.stats,
+        halley_stats: ctx.halley_stats,
+        log: ctx.log,
+    })
+}
+
 /// Core filter-SQP active-set loop on any [`Nlp`].
 fn run_active_set(
     nlp: &mut dyn Nlp,
@@ -2086,6 +2164,7 @@ fn run_active_set(
     opts: &SolveOptions,
     ctx: &mut CtxAS,
     hook: Option<&HookAS<'_>>,
+    probe: Option<ActiveSetProbe>,
 ) -> Result<OutAS, ModelError> {
     let resto = hook.is_some();
     let linear_constraints = nlp.has_linear_constraints();
@@ -2329,6 +2408,14 @@ fn run_active_set(
         if ctx.iter >= opts.max_iter {
             return Ok(out!(ExitAS::MaxIterations));
         }
+        if let Some(pb) = probe {
+            if local_iter >= pb.max_major
+                || ctx.stats.minor_iterations >= pb.max_minor_total
+                || ctx.start.elapsed().as_secs_f64() > pb.max_time
+            {
+                return Ok(out!(ExitAS::MaxIterations));
+            }
+        }
         if ctx.start.elapsed().as_secs_f64() > opts.max_time {
             return Ok(out!(ExitAS::TimeLimit));
         }
@@ -2400,7 +2487,8 @@ fn run_active_set(
             &opts.active_set,
             linear_constraints,
             ctx.start,
-            opts.max_time,
+            probe.map_or(opts.max_time, |pb| pb.max_time),
+            probe.map(|pb| pb.max_minor_per_major),
             &mut ctx.stats,
         ) {
             Ok(res) => res,
@@ -2410,6 +2498,9 @@ fn run_active_set(
         let Some(qp) = qp_opt else {
             return Ok(out!(ExitAS::RegularizationFailed));
         };
+        if probe.is_some() && (!qp.qp_converged || qp.infeasible_qp) {
+            return Ok(out!(ExitAS::MaxIterations));
+        }
         if qp.dw > 0.0 {
             let pure_lp_outer = linear_constraints && lay.hess_entries.is_empty();
             delta_w_last = if pure_lp_outer {
@@ -2657,7 +2748,7 @@ fn run_active_set(
 
         let Some((xt, ftype, et)) = accepted else {
             // ---- Feasibility restoration (pure active-set on RestorationNlp) ----
-            if resto || m == 0 {
+            if resto || m == 0 || probe.is_some() {
                 return Ok(out!(ExitAS::LineSearchFailed));
             }
             if inf_pr <= opts.tol && p_norm <= 1e-10 * x_scale {
@@ -2694,7 +2785,7 @@ fn run_active_set(
                     mu_r,
                     opts.hessian_approximation == HessianApproximation::Exact,
                 );
-                let r = run_active_set(&mut rn, w0, opts, ctx, Some(&hk))?;
+                let r = run_active_set(&mut rn, w0, opts, ctx, Some(&hk), None)?;
                 let back = match &r.exit {
                     ExitAS::Returned => Ok(false),
                     ExitAS::Converged | ExitAS::Acceptable => match rn.inner_values(&r.x) {
@@ -2893,7 +2984,7 @@ fn solve_once(
         halley_stats: HigherOrderStats::default(),
     };
 
-    let o = run_active_set(&mut nlp, x_init, opts, &mut ctx, None)?.or_acceptable();
+    let o = run_active_set(&mut nlp, x_init, opts, &mut ctx, None, None)?.or_acceptable();
     ctx.stats.active_constraints = o.active_count;
     let iter = ctx.iter;
     let status = match o.exit {
