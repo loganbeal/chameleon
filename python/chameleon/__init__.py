@@ -1,19 +1,23 @@
-"""gekko_rust: a Rust-native solver backend for GEKKO models.
+"""Chameleon: a fast, drop-in Rust-native optimization and MPC engine compatible with GEKKO.
 
-**Pre-alpha.** Solves GEKKO models in every mode (IMODE 1 to 9) with a Rust
-interior-point solver and writes the results back into the GEKKO model, as ``m.solve()`` does.
-Also: detection of unsupported features before solving, compilation to a Rust evaluation tape,
-and exact sparse first and second derivatives by automatic differentiation.
+One-line drop-in replacement for GEKKO::
 
-User guide: ``docs/guide/README.md`` in the source repository.
+    from chameleon import gekko  # or: from chameleon import GEKKO
+
+    m = gekko(remote=False)
+    x = m.Var(value=1, lb=1, ub=5)
+    ...
+    m.solve(disp=False)
 
 Public API:
 
-* :func:`inspect` -- the ``raw-gekko/0`` dictionary for a GEKKO model.
+* :class:`GEKKO` (aliased as :data:`gekko`, :data:`Gekko`, and :data:`Chameleon`) -- GEKKO-compatible
+  modeling interface whose ``m.solve()`` runs directly in-process on Chameleon's Rust engine.
+* :func:`inspect` -- the ``raw-gekko/0`` dictionary for a model.
 * :func:`check` -- list of diagnostics (empty = nothing unsupported or invalid found).
 * :func:`compile_model` -- compile to a :class:`CompiledModel`.
 * :func:`solve` -- solve ``m`` in Rust and write results back (like ``m.solve()``).
-* :func:`install_extension` -- make ``m.solve()`` honour ``m.options.SOLVER_EXTENSION = "RUST"``.
+* :func:`install_extension` -- optionally route upstream ``gekko.GEKKO.solve()`` to Chameleon.
 """
 
 from __future__ import annotations
@@ -21,7 +25,9 @@ from __future__ import annotations
 from typing import Any
 
 from . import _native
+from ._gekko import GEKKO
 from ._native import (
+    ChameleonError,
     CompiledModel,
     DomainEvaluationError,
     GekkoRustError,
@@ -34,15 +40,26 @@ from .model_adapter import UnsupportedGekkoVersion, extract
 from .solve import (
     RustSolveResult,
     SolveError,
+    SolveResult,
     install_extension,
     solve,
     solver_options,
     uninstall_extension,
 )
 
+# Drop-in aliases matching GEKKO's top-level exports (`from gekko import gekko / GEKKO / Gekko`)
+Gekko = GEKKO
+gekko = GEKKO
+Chameleon = GEKKO
+
 __version__ = _native.__version__
 
 __all__ = [
+    "GEKKO",
+    "Gekko",
+    "gekko",
+    "Chameleon",
+    "ChameleonError",
     "CompiledModel",
     "DomainEvaluationError",
     "GekkoRustError",
@@ -51,6 +68,7 @@ __all__ = [
     "ParseError",
     "RustSolveResult",
     "SolveError",
+    "SolveResult",
     "UnsupportedFeatureError",
     "UnsupportedGekkoVersion",
     "check",
@@ -65,7 +83,7 @@ __all__ = [
 
 
 def inspect(m: Any) -> dict:
-    """Return the GEKKO model as a ``raw-gekko/0`` dictionary (no side effects on ``m``)."""
+    """Return the model as a ``raw-gekko/0`` dictionary (no side effects on ``m``)."""
     return extract(m)
 
 
@@ -82,9 +100,9 @@ def check(m: Any, purpose: str = "evaluate") -> list:
 
 
 def compile_model(m: Any, reduce: bool | None = None) -> CompiledModel:
-    """Compile a GEKKO model into a Rust :class:`CompiledModel`.
+    """Compile a model into a Rust :class:`CompiledModel`.
 
-    The returned object evaluates the actual GEKKO equations in Rust::
+    The returned object evaluates the model equations in Rust::
 
         compiled = compile_model(m)
         compiled.evaluate_constraints()     # residuals lhs - rhs at the model's current values

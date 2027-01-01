@@ -13,8 +13,10 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 default = []
-# Python bindings (built by maturin with `--features python`).
+# Python bindings (for tests/linking against libpython).
 python = ["dep:pyo3"]
+# Portable Python extension module (used by maturin for wheels and sdists).
+extension-module = ["python", "pyo3/extension-module"]
 
 [dependencies]
 gekko-rs-autodiff = { workspace = true }

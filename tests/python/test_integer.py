@@ -8,16 +8,13 @@ come from local GEKKO (reference environment, 2026-12-11) and agree with them.
 import numpy as np
 import pytest
 
-gekko = pytest.importorskip("gekko")
-gekko_rust = pytest.importorskip("gekko_rust")
-from gekko import GEKKO  # noqa: E402
+import chameleon
+from chameleon import GEKKO
 
 
 @pytest.fixture
 def ext():
-    gekko_rust.install_extension()
     yield
-    gekko_rust.uninstall_extension()
 
 
 def _solve(m, debug=1):
@@ -98,7 +95,7 @@ def test_no_integer_solution_fails(isolated_solve, ext):
     res = _rust(m)
     assert not res.success
     assert "no integer solution" in res.message
-    with pytest.raises(gekko_rust.SolveError):
+    with pytest.raises(chameleon.SolveError):
         _solve(m, debug=1)
     isolated_solve.assert_clean(m)
 
@@ -179,7 +176,7 @@ def test_imode8_9_reject_integers(isolated_solve, ext, imode):
     m.Minimize((k - 1.7) ** 2)
     m.options.IMODE = imode
     m.options.SOLVER_EXTENSION = "RUST"
-    with pytest.raises(gekko_rust.ModelError) as ei:
+    with pytest.raises(chameleon.ModelError) as ei:
         m.solve(disp=False)
     assert "entity.integer" in [d["feature"] for d in ei.value.diagnostics]
     isolated_solve.assert_clean(m)
@@ -357,7 +354,7 @@ def test_unknown_solver_option_is_rejected(isolated_solve, ext):
     m.Minimize((k - 1.7) ** 2)
     m.solver_options = ["minlp_integer_leaves 2"]
     m.options.SOLVER_EXTENSION = "RUST"
-    with pytest.raises(gekko_rust.ModelError) as ei:
+    with pytest.raises(chameleon.ModelError) as ei:
         m.solve(disp=False)
     assert "model.solver_options" in [d["feature"] for d in ei.value.diagnostics]
     isolated_solve.assert_clean(m)

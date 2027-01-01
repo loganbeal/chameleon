@@ -8,9 +8,9 @@ import math
 
 import numpy as np
 import pytest
-from gekko import GEKKO
+from chameleon import GEKKO
 
-import gekko_rust
+import chameleon
 
 
 def _m() -> GEKKO:
@@ -38,19 +38,19 @@ def test_explicit_arrhenius_intermediates_match_implicit_and_reduce(isolated_sol
         return m, [T, Ca, q, k, r]
 
     m_exp, v_exp = build(True)
-    res_exp = gekko_rust.solve(m_exp, disp=False)
+    res_exp = chameleon.solve(m_exp, disp=False)
     assert res_exp.success
     assert res_exp.domain_guards == 0
     assert res_exp.eliminated_intermediates == 0
 
     m_imp, v_imp = build(False)
-    res_imp = gekko_rust.solve(m_imp, disp=False)
+    res_imp = chameleon.solve(m_imp, disp=False)
     assert res_imp.success
     assert res_imp.eliminated_intermediates == 0
 
     m_red, v_red = build(False)
     m_red.options.REDUCE = 3
-    res_red = gekko_rust.solve(m_red, disp=False)
+    res_red = chameleon.solve(m_red, disp=False)
     assert res_red.success
     assert res_red.eliminated_intermediates == 2
 
@@ -77,7 +77,7 @@ def test_intermediate_jacobian_and_cpr_forward_coloring(isolated_solve):
     for r in range(16):
         m.Equation((1.0 + 0.1 * r) * prev + 0.2 * (r + 1) * xs[r % 4] == float(r))
 
-    c = gekko_rust.compile_model(m)
+    c = chameleon.compile_model(m)
     assert c.jacobian_uses_forward_coloring is True
     assert c.jacobian_colors == 4
 
@@ -106,8 +106,8 @@ def test_intermediate_relational_expression_is_rejected(isolated_solve):
     m = _m()
     x = m.Var(1.0)
     m.Intermediate(x == 2.0)
-    with pytest.raises(gekko_rust.ModelError):
-        gekko_rust.compile_model(m)
+    with pytest.raises(chameleon.ModelError):
+        chameleon.compile_model(m)
     isolated_solve.assert_clean(m)
 
 
@@ -127,7 +127,7 @@ def test_dynamic_imode6_with_nonlinear_and_derivative_intermediates(isolated_sol
     m.Equation(rate == -k_eff * x + u)
     m.options.IMODE = 6
     m.options.CV_TYPE = 2
-    res = gekko_rust.solve(m, disp=False)
+    res = chameleon.solve(m, disp=False)
     assert res.success
     for uk, kk in zip(u.value, k_eff.value):
         assert kk == pytest.approx(0.5 + 0.3 * math.exp(-uk), abs=1e-10)
@@ -141,7 +141,7 @@ def test_solver_options_intermediate_elimination_controls(isolated_solve):
     m.Equation(y == m.exp(0.5 * x))
     m.Minimize((y - 2.0) ** 2)
     m.solver_options = ["intermediate_elimination on", "intermediate_max_vars 4"]
-    res = gekko_rust.solve(m, disp=False)
+    res = chameleon.solve(m, disp=False)
     assert res.success
     assert res.eliminated_intermediates == 1
     assert x.value[0] == pytest.approx(2.0 * math.log(2.0), abs=1e-6)

@@ -1,11 +1,11 @@
 """Automatic-differentiation API (gradient, Jacobian, JVP/VJP, Hessian, HVP) of CompiledModel."""
 
 import pytest
-from gekko import GEKKO
+from chameleon import GEKKO
 from hypothesis import HealthCheck, assume, given, settings
 from hypothesis import strategies as st
 
-from gekko_rust import DomainEvaluationError, compile_model
+from chameleon import DomainEvaluationError, compile_model
 
 
 def close(a, b, tol):

@@ -2021,15 +2021,28 @@ class GEKKO(object):
 
     #%% Import functions from other scripts
     from .gk_debug import gk_logic_tree, verify_input_options, like, name_check
-    from .gk_solver_extension import solver_extension, solve_with_converter, is_eopt
-    from .gk_solver_extension_amplpy import solver_extension_amplpy, create_amplpy_object, generate_ampl_file
-    from .gk_solver_extension_pyomo import solver_extension_pyomo, create_pyomo_object
 
+    def solver_extension(self, disp=True, debug=1):
+        """Dispatch ``SOLVER_EXTENSION`` requests on Chameleon models."""
+        ext = self.options.SOLVER_EXTENSION
+        if ext in (None, 0) or (
+            isinstance(ext, str) and ext.strip().upper() in ("", "GEKKO", "RUST", "CHAMELEON")
+        ):
+            from .solve import solve as _rust_solve
+
+            _rust_solve(self, disp=disp, debug=debug)
+            return
+        from ._native import UnsupportedFeatureError
+
+        raise UnsupportedFeatureError(
+            f"Unsupported SOLVER_EXTENSION={ext!r} in chameleon. "
+            "Chameleon solves models directly in Rust (use SOLVER_EXTENSION=0, 'RUST', or 'CHAMELEON')."
+        )
 
     #%% Get a solution
-    def solve(self,disp=True,debug=1,GUI=False,**kwargs):
-        """Solve the optimization problem using the Rust solver backend (gekko_rust)."""
-        if 'remote' in kwargs:
+    def solve(self, disp=True, debug=1, GUI=False, **kwargs):
+        """Solve the optimization problem using Chameleon's Rust solver backend."""
+        if "remote" in kwargs:
             raise TypeError('"remote" argument has been moved to model initialization (GEKKO(remote=False))')
 
         self.model_class = None
@@ -2043,27 +2056,21 @@ class GEKKO(object):
             self.solver_options = options
 
         solver_extension_option = self.options.SOLVER_EXTENSION
-        if (
-            solver_extension_option
-            and not (
-                isinstance(solver_extension_option, str)
-                and solver_extension_option.strip().upper() in ("GEKKO", "RUST")
-            )
+        if solver_extension_option and not (
+            isinstance(solver_extension_option, str)
+            and solver_extension_option.strip().upper() in ("GEKKO", "RUST", "CHAMELEON")
         ):
             self.solver_extension(disp=disp, debug=debug)
             return
 
-        from gekko_rust import solve as _rust_solve
+        from .solve import solve as _rust_solve
 
         _rust_solve(self, disp=disp, debug=debug)
 
-        if self._gui_open:
-            self.gui.update()
-        elif GUI is True:
-            from .gk_gui import GK_GUI
-            self._gui_open = True
-            self.gui = GK_GUI(self._path)
-            self.gui.display()
+        if GUI is True:
+            raise NotImplementedError(
+                "Interactive GEKKO web GUI is not included in chameleon; use matplotlib or inspect m._chameleon_result."
+            )
 
     #%% Name matching
     def get_names(self):
@@ -2188,11 +2195,9 @@ class GEKKO(object):
         return GK_Operators._call('sigmd', other)
 
     def GUI(self):
-        if not self._gui_open:
-            from .gk_gui import GK_GUI
-            self._gui_open = True
-            self.gui = GK_GUI(self._path)
-            self.gui.display()
+        raise NotImplementedError(
+            "Interactive GEKKO web GUI is not included in chameleon; use matplotlib or inspect m._chameleon_result."
+        )
 
 
 

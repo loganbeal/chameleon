@@ -7,9 +7,9 @@ import math
 
 import numpy as np
 import pytest
-from gekko import GEKKO
+from chameleon import GEKKO
 
-import gekko_rust
+import chameleon
 
 
 def test_tape_reduction_condenses_and_can_be_disabled():
@@ -21,8 +21,8 @@ def test_tape_reduction_condenses_and_can_be_disabled():
     m.Equation((x + y) + (y + x) - 2 * x - 2 * y + 0 * m.sin(x) + x**2 == 4)
     m.Minimize((x / 2 + x / 2 - 2.0) ** 2 + (y - 3.0) ** 2 + m.log(m.exp(y)) - y)
 
-    c_red = gekko_rust.compile_model(m)
-    c_raw = gekko_rust.compile_model(m, reduce=False)
+    c_red = chameleon.compile_model(m)
+    c_raw = chameleon.compile_model(m, reduce=False)
     assert c_red.reduction_stats["enabled"] is True
     assert c_raw.reduction_stats["enabled"] is False
     assert c_red.tape_len < c_raw.tape_len
@@ -42,13 +42,13 @@ def test_tape_reduction_condenses_and_can_be_disabled():
 
     # Disabling via m.solver_options is honoured during solve too.
     m.solver_options = ["model_reduce off"]
-    res_off = gekko_rust.solve(m, disp=False)
+    res_off = chameleon.solve(m, disp=False)
     assert res_off.success
     assert res_off.reduction_stats["enabled"] is False
     assert res_off.reduction_stats["ops_removed"] == 0
 
     m.solver_options = ["model_reduce on"]
-    res_on = gekko_rust.solve(m, disp=False)
+    res_on = chameleon.solve(m, disp=False)
     assert res_on.success
     assert res_on.reduction_stats["enabled"] is True
     assert res_on.reduction_stats["ops_removed"] > 0
@@ -62,7 +62,7 @@ def test_domain_guard_protects_and_can_be_disabled():
     m.Equation(m.log(x - 1.0) == 0.0)
     m.Minimize((x - 5.0) ** 2)
 
-    res = gekko_rust.solve(m, disp=False)
+    res = chameleon.solve(m, disp=False)
     assert res.success
     assert res.domain_guards >= 1
     assert x.value[0] == pytest.approx(2.0, abs=1e-5)
@@ -73,12 +73,12 @@ def test_domain_guard_protects_and_can_be_disabled():
     m2.Equation(m2.log(x2 - 1.0) == 0.0)
     m2.Minimize((x2 - 5.0) ** 2)
     m2.solver_options = ["domain_guard off"]
-    with pytest.raises(gekko_rust.DomainEvaluationError):
-        gekko_rust.solve(m2, disp=False)
+    with pytest.raises(chameleon.DomainEvaluationError):
+        chameleon.solve(m2, disp=False)
 
 
 def test_tiered_equations_and_automatic_equation_give_up():
-    gekko_rust.install_extension()
+    chameleon.install_extension()
     try:
         # Explicit priority tiers: Tier 1 (x >= 5) beats Tier 2 (x <= 3).
         m = GEKKO(remote=False)
@@ -87,7 +87,7 @@ def test_tiered_equations_and_automatic_equation_give_up():
         m.Equation(x <= 3.0, tier=2)
         m.Minimize(x**2)
 
-        res = gekko_rust.solve(m, disp=False)
+        res = chameleon.solve(m, disp=False)
         assert res.success
         assert x.value[0] == pytest.approx(5.0, abs=1e-4)
         assert len(res.released_equations) == 1
@@ -99,11 +99,11 @@ def test_tiered_equations_and_automatic_equation_give_up():
         xl = m_list.Var(value=1.0, lb=0.0, ub=10.0)
         m_list.Equations([xl >= 5.0, xl <= 3.0], tier=[1, 2], weight=[10.0, 1.0])
         m_list.Minimize(xl**2)
-        res_list = gekko_rust.solve(m_list, disp=False)
+        res_list = chameleon.solve(m_list, disp=False)
         assert res_list.success
         assert xl.value[0] == pytest.approx(5.0, abs=1e-4)
     finally:
-        gekko_rust.uninstall_extension()
+        chameleon.uninstall_extension()
 
     # Without install_extension(), setting .tier/.weight on the returned EquationObj also works.
     m_attr = GEKKO(remote=False)
@@ -113,7 +113,7 @@ def test_tiered_equations_and_automatic_equation_give_up():
     e2 = m_attr.Equation(xa <= 3.0)
     e2.tier = 2
     m_attr.Minimize(xa**2)
-    res_attr = gekko_rust.solve(m_attr, disp=False)
+    res_attr = chameleon.solve(m_attr, disp=False)
     assert res_attr.success
     assert xa.value[0] == pytest.approx(5.0, abs=1e-4)
 
@@ -124,7 +124,7 @@ def test_tiered_equations_and_automatic_equation_give_up():
     m_off.Equation(x_off >= 6.0)
     m_off.Equation(x_off <= 4.0)
     m_off.Minimize((x_off - 5.0) ** 2)
-    res_off = gekko_rust.solve(m_off, disp=False, debug=0)
+    res_off = chameleon.solve(m_off, disp=False, debug=0)
     assert not res_off.success
 
     m_on = GEKKO(remote=False)
@@ -133,7 +133,7 @@ def test_tiered_equations_and_automatic_equation_give_up():
     m_on.Equation(x_on <= 4.0)
     m_on.Minimize((x_on - 5.0) ** 2)
     m_on.solver_options = ["equation_give_up on"]
-    res_on = gekko_rust.solve(m_on, disp=False)
+    res_on = chameleon.solve(m_on, disp=False)
     assert res_on.success
     assert len(res_on.released_equations) >= 1
     assert math.isfinite(x_on.value[0])
@@ -155,6 +155,6 @@ def test_dynamic_mpc_cv_tier_and_move_blocking():
     m.options.CV_TYPE = 2
     m.solver_options = ["control_horizon 4", "move_blocking 1,1,2"]
 
-    res = gekko_rust.solve(m, disp=False)
+    res = chameleon.solve(m, disp=False)
     assert res.success
     assert y.value[-1] > 0.9

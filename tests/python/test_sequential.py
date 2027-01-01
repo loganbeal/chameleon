@@ -7,16 +7,13 @@ runs under ``isolated_solve``.
 import numpy as np
 import pytest
 
-gekko = pytest.importorskip("gekko")
-gekko_rust = pytest.importorskip("gekko_rust")
-from gekko import GEKKO  # noqa: E402
+import chameleon
+from chameleon import GEKKO
 
 
 @pytest.fixture
 def ext():
-    gekko_rust.install_extension()
     yield
-    gekko_rust.uninstall_extension()
 
 
 def _decay(nodes, k, options=()):
@@ -137,8 +134,8 @@ def test_a_fixed_point_is_rejected(isolated_solve, ext):
     m.fix(x, pos=2, val=0.5)
     m.options.IMODE = 7
     m.options.SOLVER_EXTENSION = "RUST"
-    with pytest.raises(gekko_rust.ModelError) as ei:
-        gekko_rust.solve(m, disp=False)
+    with pytest.raises(chameleon.ModelError) as ei:
+        chameleon.solve(m, disp=False)
     # x_2 is fixed and nothing is freed: 0 freed values for 1 fixed (shooting-pins.md §4).
     assert "shooting.pins_dof" in [d["feature"] for d in ei.value.diagnostics]
     isolated_solve.assert_clean(m)
@@ -152,8 +149,8 @@ def test_unknown_solver_option_is_rejected(isolated_solve, ext):
     m.options.IMODE = 7
     m.options.SOLVER_EXTENSION = "RUST"
     m.solver_options = ["max_iter 10"]
-    with pytest.raises(gekko_rust.ModelError) as ei:
-        gekko_rust.solve(m, disp=False)
+    with pytest.raises(chameleon.ModelError) as ei:
+        chameleon.solve(m, disp=False)
     assert "model.solver_options" in [d["feature"] for d in ei.value.diagnostics]
     isolated_solve.assert_clean(m)
 
@@ -268,8 +265,8 @@ def test_imode9_reports_its_hessian_and_profile(isolated_solve, ext):
 
 
 def test_imode9_is_optimal_for_the_exact_dynamics(isolated_solve, ext):
-    from gekko_rust import _native
-    from gekko_rust.model_adapter import extract
+    from chameleon import _native
+    from chameleon.model_adapter import extract
 
     m, u, x = _control(9)
     t = np.array(m.time)
@@ -541,8 +538,8 @@ def test_interior_pin_is_rejected(isolated_solve, ext):
     m.options.IMODE = 9
     m.options.NODES = 3
     m.options.SOLVER_EXTENSION = "RUST"
-    with pytest.raises(gekko_rust.ModelError) as ei:
-        gekko_rust.solve(m, disp=False)
+    with pytest.raises(chameleon.ModelError) as ei:
+        chameleon.solve(m, disp=False)
     assert "shooting.interior_pin" in [d["feature"] for d in ei.value.diagnostics]
     isolated_solve.assert_clean(m)
 
@@ -620,8 +617,8 @@ def test_imode7_pins_must_match_freed_values(isolated_solve, ext):
     m.fix_final(x, 0.5)
     m.options.IMODE = 7
     m.options.SOLVER_EXTENSION = "RUST"
-    with pytest.raises(gekko_rust.ModelError) as ei:
-        gekko_rust.solve(m, disp=False)
+    with pytest.raises(chameleon.ModelError) as ei:
+        chameleon.solve(m, disp=False)
     d = [d for d in ei.value.diagnostics if d["feature"] == "shooting.pins_dof"]
     assert d and "0 freed" in d[0]["message"]
     isolated_solve.assert_clean(m)
@@ -750,8 +747,8 @@ def test_imode7_free_variable_is_rejected(isolated_solve, ext, kind):
     _free_var(m, kind)
     m.options.IMODE = 7
     m.options.SOLVER_EXTENSION = "RUST"
-    with pytest.raises(gekko_rust.ModelError) as ei:
-        gekko_rust.solve(m, disp=False)
+    with pytest.raises(chameleon.ModelError) as ei:
+        chameleon.solve(m, disp=False)
     d = [d for d in ei.value.diagnostics if d["feature"] == "shooting.free_variable"]
     assert d and "no equation determines" in d[0]["message"]
     isolated_solve.assert_clean(m)

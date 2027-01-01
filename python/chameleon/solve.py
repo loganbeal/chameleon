@@ -20,7 +20,7 @@ from time import perf_counter
 from typing import Any
 
 from . import _native
-from ._native import GekkoRustError, ModelError
+from ._native import ChameleonError, ModelError
 from .model_adapter import CV_SET_POINTS_ATTR, MEAS_WINDOWS_ATTR, REF_STARTS_ATTR, extract
 
 #: Iteration log columns (in the order the Rust solver reports them).
@@ -38,10 +38,10 @@ LOG_COLUMNS = (
 )
 
 
-class SolveError(GekkoRustError):
+class SolveError(ChameleonError):
     """The Rust solver did not converge (raised by :func:`solve` when ``debug >= 1``).
 
-    The full diagnostics are in ``.result`` (and in ``m._rust_result``).
+    The full diagnostics are in ``.result`` (and in ``m._chameleon_result`` / ``m._rust_result``).
     """
 
     def __init__(self, message: str, result: RustSolveResult):
@@ -141,6 +141,9 @@ class RustSolveResult:
         )
 
 
+SolveResult = RustSolveResult
+
+
 def _option_number(opts: dict, name: str, default: float) -> float:
     v = opts.get(name)
     if v is None:
@@ -176,7 +179,7 @@ def solver_options(m: Any) -> dict:
 def _print_log(res: RustSolveResult, compiled: Any) -> None:
     n_free = len(res.variable_names)
     print("-" * 74)
-    print(f" gekko_rust: Rust interior-point solver ({res.options['algorithm']} method, ADR-0007)")
+    print(f" chameleon: Rust interior-point solver ({res.options['algorithm']} method)")
     print(f" Variables: {n_free}   Constraints: {compiled.num_constraints}")
     hess = res.options.get("hessian_approximation", "exact")
     hess_note = f" hessian={hess}" if hess != "exact" else ""
@@ -258,6 +261,20 @@ def _set_output(m: Any, name: str, value: Any) -> None:
     m.options.__dict__[name] = value
 
 
+def _write_entity_outputs(e: Any, vals: list[float]) -> None:
+    """Populate standard GEKKO post-solve output attributes (NEWVAL, LSTVAL, MODEL)."""
+    if not vals:
+        return
+    gtype = e.__dict__.get("type")
+    if gtype in ("MV", "FV"):
+        e.__dict__["LSTVAL"] = float(vals[0])
+        e.__dict__["NEWVAL"] = float(vals[1] if len(vals) > 1 else vals[0])
+    elif gtype in ("CV", "SV"):
+        e.__dict__["MODEL"] = float(vals[0])
+        if gtype == "CV":
+            e.__dict__["LSTVAL"] = float(vals[0])
+
+
 def _write_back(m: Any, res: RustSolveResult) -> None:
     if res.time is not None:
         _write_back_dynamic(m, res)
@@ -269,8 +286,10 @@ def _write_back(m: Any, res: RustSolveResult) -> None:
     for e in list(m._parameters) + list(m._variables):
         name = e.__dict__["NAME"]
         if name in values:
-            e.VALUE = [values[name]]
+            vals = [values[name]]
+            e.VALUE = vals
             e.value.change = False
+            _write_entity_outputs(e, vals)
     inter = dict(zip(res.intermediate_names, res.intermediates))
     for i in m._intermediates:
         name = i.__dict__["NAME"]
@@ -286,8 +305,10 @@ def _write_back_dynamic(m: Any, res: RustSolveResult) -> None:
     for e in list(m._parameters) + list(m._variables):
         name = e.__dict__["NAME"]
         if name in traj:
-            e.VALUE = list(traj[name])
+            vals = list(traj[name])
+            e.VALUE = vals
             e.value.change = False
+            _write_entity_outputs(e, vals)
     for i in m._intermediates:
         name = i.__dict__["NAME"]
         if name in traj:
@@ -466,6 +487,7 @@ def solve(
         # ITERATIONS and SOLVETIME count every solve of the retry, not only the last.
         res.iterations += retry["extra_iterations"]
         res.solve_time += retry["extra_solve_time"]
+    m._chameleon_result = res
     m._rust_result = res
     if disp:
         _print_log(res, compiled)
@@ -475,7 +497,7 @@ def solve(
         # Review R-13: the failed intermediates are written back as NaN (never left stale) and
         # the failure is reported; the solve itself succeeded (drop-in.md, "Intermediates").
         warnings.warn(
-            "gekko_rust: an intermediate could not be evaluated at the solution and is set to "
+            "chameleon: an intermediate could not be evaluated at the solution and is set to "
             f"NaN: {res.intermediates_error}",
             RuntimeWarning,
             stacklevel=2,
@@ -487,7 +509,7 @@ def solve(
     ):
         # Review S-10: the incumbent is written back, but the search did not finish.
         warnings.warn(
-            "gekko_rust: branch and bound stopped before the search was exhaustive "
+            "chameleon: branch and bound stopped before the search was exhaustive "
             f"({res.minlp['stop']}, {res.minlp['unresolved']} unresolved node(s)); the integer "
             "solution may not be optimal",
             RuntimeWarning,
@@ -514,14 +536,14 @@ def solve(
         if (m.options.__dict__.get("COLDSTART") or 0) >= 1:
             _set_output(m, "COLDSTART", 0)
         if disp:
-            print(" Successful solution (gekko_rust)")
+            print(" Successful solution (chameleon)")
     else:
         _set_output(m, "APPSTATUS", 0)
         _set_output(m, "SOLVESTATUS", 0)
         if debug >= 1:
             after = " after one retry from the sequential start (A-31)" if retry else ""
             raise SolveError(
-                f"@error: Solution Not Found (gekko_rust status '{res.status}': {res.message})"
+                f"@error: Solution Not Found (chameleon status '{res.status}': {res.message})"
                 f"{after}",
                 res,
             )
@@ -608,14 +630,14 @@ _ORIGINAL: dict = {}
 
 def _is_rust_ext(m: Any) -> bool:
     ext = m.options.__dict__.get("SOLVER_EXTENSION")
-    return isinstance(ext, str) and ext.strip().upper() == "RUST"
+    return isinstance(ext, str) and ext.strip().upper() in ("RUST", "CHAMELEON")
 
 
 def _is_rust_solve(m: Any) -> bool:
     ext = m.options.__dict__.get("SOLVER_EXTENSION")
     if ext is None or ext == 0:
         return True
-    return isinstance(ext, str) and ext.strip().upper() in ("", "RUST")
+    return isinstance(ext, str) and ext.strip().upper() in ("", "RUST", "CHAMELEON")
 
 
 def install_extension() -> None:

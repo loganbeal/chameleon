@@ -8,18 +8,15 @@ discretized problem); the semantics are docs/numerical/estimation.md (contracts 
 import numpy as np
 import pytest
 
-gekko = pytest.importorskip("gekko")
-gekko_rust = pytest.importorskip("gekko_rust")
-from gekko import GEKKO  # noqa: E402
+import chameleon
+from chameleon import GEKKO
 
 optimize = pytest.importorskip("scipy.optimize")
 
 
 @pytest.fixture
 def ext():
-    gekko_rust.install_extension()
     yield
-    gekko_rust.uninstall_extension()
 
 
 XM = np.array([0, 1, 2, 3, 4, 5.0])
@@ -226,8 +223,8 @@ def test_estimation_options_rejected(isolated_solve, ext, setup, feature):
     m.Equation(y == p)
     m.options.IMODE = 5
     setup(m, y)
-    with pytest.raises(gekko_rust.ModelError) as ei:
-        gekko_rust.solve(m, disp=False)
+    with pytest.raises(chameleon.ModelError) as ei:
+        chameleon.solve(m, disp=False)
     assert feature in [d["feature"] for d in ei.value.diagnostics]
     isolated_solve.assert_clean(m)
 
@@ -243,7 +240,7 @@ def test_imode2_rows_change_between_solves(isolated_solve):
     y = m.CV(value=2.5 * np.linspace(0.0, 2.0, 41) + 0.5)
     y.FSTATUS = 1
     m.Equation(y == a * x + 0.5)
-    gekko_rust.solve(m, disp=False)
+    chameleon.solve(m, disp=False)
     assert a.value[0] == pytest.approx(2.5, abs=1e-5)
 
     # Second solve: 100 prediction points, fixed parameter a.
@@ -251,7 +248,7 @@ def test_imode2_rows_change_between_solves(isolated_solve):
     x_new = np.linspace(0.0, 4.0, 100)
     x.value = x_new
     y.FSTATUS = 0
-    gekko_rust.solve(m, disp=False)
+    chameleon.solve(m, disp=False)
     assert len(y.value) == 100
     assert list(y.value) == pytest.approx(list(2.5 * x_new + 0.5), abs=1e-5)
     isolated_solve.assert_clean(m)

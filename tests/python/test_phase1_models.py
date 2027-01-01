@@ -1,11 +1,11 @@
-"""Phase 1 test models (roadmap section 3.1) for gekko_rust."""
+"""Phase 1 test models (roadmap section 3.1) for chameleon."""
 
 import math
 
 import pytest
-from gekko import GEKKO
+from chameleon import GEKKO
 
-from gekko_rust import (
+from chameleon import (
     DomainEvaluationError,
     ModelError,
     UnsupportedFeatureError,

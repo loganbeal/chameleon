@@ -104,7 +104,7 @@ def sensitivities(raw: dict, values: dict) -> tuple[list, list, list, list] | No
             # singular Jacobian). The minimum-norm values are written, with a warning, instead
             # of plausible-looking numbers without one.
             warnings.warn(
-                "gekko_rust: SENSITIVITY: the equations do not determine the variables' "
+                "chameleon: SENSITIVITY: the equations do not determine the variables' "
                 f"sensitivities ({jx.shape[0]} equations, {len(x_cols)} variables, rank {rank}); "
                 "minimum-norm values are written",
                 RuntimeWarning,

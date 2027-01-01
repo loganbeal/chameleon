@@ -5,7 +5,7 @@ Run only through ``tools/corpus/run_examples.py``, which starts it as
 limits. Before the script runs, every route to external processes or the network is blocked:
 
 * sockets (connect, DNS), ``urllib``, subprocesses, ``os.system``/``popen``/``exec*``/``spawn*``;
-* ``GEKKO.solve`` is replaced: it records ``gekko_rust.inspect(m)`` and ``gekko_rust.check(m)``
+* ``GEKKO.solve`` is replaced: it records ``chameleon.inspect(m)`` and ``chameleon.check(m)``
   and returns without solving; ``GEKKO(remote=True)`` (the default) is constructed with
   ``remote=False`` and marked so ``check`` still reports ``model.remote_true``;
 * plotting, ``time.sleep`` and ``input`` are neutralized.
@@ -115,12 +115,12 @@ SETUP_ONLY = {"model.remote_true", "model.solver_options"}
 
 def _rust_solve(raw):
     """Solve the model in Rust (setup-only blockers stripped); never raises."""
-    import gekko_rust
+    import chameleon
 
     raw = dict(raw, remote=False, solver_options=[])
     try:
-        compiled = gekko_rust._native.compile_raw(raw, "solve")
-    except gekko_rust.ModelError as e:
+        compiled = chameleon._native.compile_raw(raw, "solve")
+    except chameleon.ModelError as e:
         feats = sorted({d["feature"] or d["kind"] for d in getattr(e, "diagnostics", [])})
         return {"compiled": False, "blockers": feats}
     except Exception as e:  # noqa: BLE001
@@ -152,7 +152,7 @@ def _rust_solve(raw):
 
 def _patch_gekko():
     import gekko  # noqa: F401
-    import gekko_rust
+    import chameleon
 
     gekko_mod = sys.modules["gekko.gekko"]
     gk = gekko_mod.GEKKO
@@ -183,15 +183,15 @@ def _patch_gekko():
             _RESERVED[0] += 1
         rec = {"model": serial, "call": n}
         try:
-            raw = gekko_rust.inspect(self)
+            raw = chameleon.inspect(self)
             rec["raw"] = raw
             rec["check_evaluate"] = [
                 {"kind": d["kind"], "feature": d["feature"], "message": d["message"]}
-                for d in gekko_rust.check(self, purpose="evaluate")
+                for d in chameleon.check(self, purpose="evaluate")
             ]
             rec["check_solve"] = [
                 {"kind": d["kind"], "feature": d["feature"]}
-                for d in gekko_rust.check(self, purpose="solve")
+                for d in chameleon.check(self, purpose="solve")
             ]
             if n == 1:
                 rec["rust_solve"] = _rust_solve(raw)

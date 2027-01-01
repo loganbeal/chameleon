@@ -1,8 +1,8 @@
 """Spec mandatory acceptance test: Rust evaluates the actual GEKKO equation."""
 
-from gekko import GEKKO
+from chameleon import GEKKO
 
-from gekko_rust import compile_model
+from chameleon import compile_model
 
 
 def test_acceptance_model_residual_zero(isolated_solve):

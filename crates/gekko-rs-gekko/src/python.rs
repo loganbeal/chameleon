@@ -38,14 +38,14 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 
 create_exception!(
     _native,
-    GekkoRustError,
+    ChameleonError,
     PyException,
-    "Base class of all gekko_rust errors."
+    "Base class of all chameleon errors."
 );
 create_exception!(
     _native,
     ModelError,
-    GekkoRustError,
+    ChameleonError,
     "The model cannot be compiled (invalid or unsupported)."
 );
 create_exception!(
@@ -63,14 +63,14 @@ create_exception!(
 create_exception!(
     _native,
     DomainEvaluationError,
-    GekkoRustError,
+    ChameleonError,
     "A function was evaluated outside its domain."
 );
 create_exception!(
     _native,
     InternalError,
-    GekkoRustError,
-    "A defect in gekko_rust itself. Please report it."
+    ChameleonError,
+    "A defect in chameleon itself. Please report it."
 );
 
 fn diag_to_py<'py>(py: Python<'py>, d: &Diagnostic) -> PyResult<Bound<'py, PyDict>> {
@@ -506,7 +506,7 @@ fn purpose(p: &str) -> PyResult<LowerPurpose> {
 // ---- compiled model ------------------------------------------------------------------------
 
 /// A GEKKO model compiled to a Rust evaluation tape.
-#[pyclass(module = "gekko_rust._native", name = "CompiledModel", frozen)]
+#[pyclass(module = "chameleon._native", name = "CompiledModel", frozen)]
 pub struct PyCompiledModel {
     diff: DiffModel,
     x0: Vec<f64>,
@@ -2046,7 +2046,7 @@ impl PyCompiledModel {
     fn __repr__(&self) -> String {
         let m = self.diff.compiled().model();
         format!(
-            "<gekko_rust.CompiledModel: {} variables, {} parameters, {} constraints, {} objective terms, tape {}>",
+            "<chameleon.CompiledModel: {} variables, {} parameters, {} constraints, {} objective terms, tape {}>",
             m.variables.len(),
             m.parameters.len(),
             m.constraints.len(),
@@ -2447,7 +2447,8 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add("RAW_SCHEMA_VERSION", RAW_SCHEMA_VERSION)?;
     m.add("IR_SCHEMA_VERSION", gekko_rs_core::IR_SCHEMA_VERSION)?;
-    m.add("GekkoRustError", py.get_type::<GekkoRustError>())?;
+    m.add("ChameleonError", py.get_type::<ChameleonError>())?;
+    m.add("GekkoRustError", py.get_type::<ChameleonError>())?;
     m.add("ModelError", py.get_type::<ModelError>())?;
     m.add("ParseError", py.get_type::<ParseError>())?;
     m.add(
