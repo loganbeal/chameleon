@@ -2,11 +2,11 @@
 
 import math
 
-from gekko import GEKKO
+from chameleon import GEKKO
 from hypothesis import HealthCheck, assume, given, settings
 from hypothesis import strategies as st
 
-from gekko_rust import compile_model
+from chameleon import compile_model
 
 VALUES = (0.7, 1.3, 2.1)
 CONSTS = (-2.0, -1.0, -0.5, 0.5, 1.0, 2.0, 3.0)

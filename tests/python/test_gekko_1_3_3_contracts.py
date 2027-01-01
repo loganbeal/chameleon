@@ -390,9 +390,9 @@ def test_c11_rust_with_string_solver_raises(m, isolated_solve):
 
 def test_c11_extension_zero_solves_locally(m, isolated_solve):
     """C-11: SOLVER_EXTENSION=0 solves locally in Rust without external processes."""
-    import gekko_rust
+    import chameleon
 
-    gekko_rust.install_extension()
+    chameleon.install_extension()
     try:
         x = m.Var(value=1)
         m.Equation(x**2 == 4)
@@ -400,7 +400,7 @@ def test_c11_extension_zero_solves_locally(m, isolated_solve):
         assert m.options.APPSTATUS == 1
         isolated_solve.assert_clean(m)
     finally:
-        gekko_rust.uninstall_extension()
+        chameleon.uninstall_extension()
 
 
 # ---------------------------------------------------------------- C-12

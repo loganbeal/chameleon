@@ -11,16 +11,13 @@ import io
 
 import pytest
 
-gekko = pytest.importorskip("gekko")
-gekko_rust = pytest.importorskip("gekko_rust")
-from gekko import GEKKO  # noqa: E402
+import chameleon
+from chameleon import GEKKO
 
 
 @pytest.fixture
 def ext():
-    gekko_rust.install_extension()
     yield
-    gekko_rust.uninstall_extension()
 
 
 A = [[1, 2, 0], [0, 1, 3]]
@@ -103,8 +100,8 @@ def test_axb_missing_data_is_reported_before_solving(isolated_solve, ext):
     m = GEKKO(remote=False)
     xs = [m.Var(0) for _ in range(2)]
     _axb(m, [[2, 1], [1, 3]], [3, 5], x=xs)
-    raw = gekko_rust.inspect(m)
+    raw = chameleon.inspect(m)
     raw["object_files"] = {k: v for k, v in raw["object_files"].items() if not k.endswith(".b.txt")}
-    with pytest.raises(gekko_rust.ModelError) as ei:
-        gekko_rust._native.compile_raw(raw, "solve")
+    with pytest.raises(chameleon.ModelError) as ei:
+        chameleon._native.compile_raw(raw, "solve")
     assert "b.txt is missing" in str(ei.value)

@@ -23,19 +23,20 @@
 
 </div>
 
-**GEKKO-RS** runs ordinary [GEKKO](https://github.com/BYU-PRISM/GEKKO) models, for simulation,
-optimization, estimation and model predictive control, in a Rust engine inside your Python
-process. You keep your GEKKO code and add one line:
+**Chameleon** is a standalone, Rust-native numerical optimization and MPC engine with a
+one-line drop-in API for [GEKKO](https://github.com/BYU-PRISM/GEKKO) models. Keep your
+existing GEKKO modeling code and change one import line:
 
 ```python
-m.options.SOLVER_EXTENSION = "RUST"
+# from gekko import gekko
+from chameleon import gekko
 ```
 
 ## Highlights
 
-- **Drop-in for GEKKO 1.3.3.** Results are written back exactly where GEKKO puts them
-  (`x.value`, `m.options.OBJFCNVAL`, `APPSTATUS`, …), so plotting and post-processing code keeps
-  working.
+- **One-line drop-in for GEKKO.** `from chameleon import gekko` (or `GEKKO` / `Gekko`) uses an
+  AST-native Python modeling layer wired directly into the Rust solver — no `install_extension()`,
+  no `SOLVER_EXTENSION`, and no runtime dependency on upstream `gekko` or APMonitor binaries.
 - **All nine modes.** Steady state (IMODE 1–3), dynamic simulation, estimation and control by
   orthogonal collocation (IMODE 4–6), and sequential modes by integration and shooting (IMODE 7–9).
 - **Fast.** No model files, no process start-up, exact sparse derivatives. Typical steady-state
@@ -47,53 +48,59 @@ m.options.SOLVER_EXTENSION = "RUST"
   place.
 - **Usable from Rust alone.** The modeling, differentiation and solver crates have no Python or
   GEKKO dependency. [Build and solve models directly in Rust](docs/guide/rust-api.md).
-- **Clean-room and permissive.** Interior-point solver with filter line search, sparse LDLᵀ,
+- **Industrially friendly licensing.** Interior-point solver with filter line search, sparse LDLᵀ,
   automatic differentiation, collocation, Radau IIA and branch and bound, all written in Rust.
-  No HSL dependency. Dual licensed MIT OR Apache-2.0.
+  No HSL, no GPL/LGPL, and no proprietary APMonitor binaries. Dual licensed `MIT OR Apache-2.0`.
 
 ## Quick start
 
-GEKKO-RS is not on PyPI yet. Build it from source with a Rust toolchain
-([rustup](https://rustup.rs)) and Python 3.9 or newer:
+### Local development install
+
+Requires Python ≥ 3.9 and a Rust toolchain ≥ 1.80 ([rustup](https://rustup.rs)):
 
 ```bash
-git clone https://github.com/abe-mart/gekko-rs.git
-cd gekko-rs
-pip install .      # compiles the Rust extension; installs gekko-rust, gekko==1.3.3 and numpy
+git clone https://github.com/loganbeal/chameleon.git
+cd chameleon
+python -m venv .venv
+source .venv/bin/activate              # Windows: .venv\Scripts\activate
+pip install "maturin>=1.9,<2.0" numpy matplotlib
+maturin develop --release              # compiles Rust extension & editable-installs chameleon
 ```
 
-Then solve a GEKKO model in Rust, here the Hock–Schittkowski problem 71:
+Or with `pip` directly (no manual `maturin` call):
+
+```bash
+pip install -e ".[plot]"               # editable dev install + matplotlib for plotting
+```
+
+Once published to PyPI, users can either install pre-compiled binary wheels (`pip install chameleon`)
+or compile Rust from source (`pip install --no-binary chameleon chameleon`).
+
+### Steady-state optimization (HS071)
 
 ```python
-from gekko import GEKKO
-import gekko_rust
+from chameleon import gekko
 
-gekko_rust.install_extension()  # route m.solve() to Rust when SOLVER_EXTENSION = "RUST"
-
-m = GEKKO(remote=False)
+m = gekko(remote=False)
 x1, x2, x3, x4 = [m.Var(value=v, lb=1, ub=5) for v in (1, 5, 5, 1)]
 m.Equation(x1 * x2 * x3 * x4 >= 25)
 m.Equation(x1**2 + x2**2 + x3**2 + x4**2 == 40)
 m.Minimize(x1 * x4 * (x1 + x2 + x3) + x3)
 
-m.options.SOLVER_EXTENSION = "RUST"
 m.solve(disp=False)
 
-print([round(v.value[0], 4) for v in (x1, x2, x3, x4)])  # [1.0, 4.743, 3.8212, 1.3794]
-print(m.options.OBJFCNVAL)                                # 17.01401748912...
-print(m._rust_result)  # RustSolveResult(status='converged', objective=17.01401749, iterations=8, ...)
+print([round(v.value[0], 4) for v in (x1, x2, x3, x4)])  # [1.0, 4.743, 3.8211, 1.3794]
+print(m.options.OBJFCNVAL)                                # 17.0140172891...
+print(m._chameleon_result)
 ```
 
-Dynamic models need no changes either. A model predictive controller (IMODE 6):
+### Model predictive control (IMODE 6)
 
 ```python
 import numpy as np
-from gekko import GEKKO
-import gekko_rust
+from chameleon import gekko
 
-gekko_rust.install_extension()
-
-m = GEKKO(remote=False)
+m = gekko(remote=False)
 m.time = np.linspace(0, 20, 41)
 u = m.MV(value=0, lb=0, ub=100)
 u.STATUS = 1          # the optimizer moves u
@@ -107,9 +114,14 @@ m.Equation(5 * y.dt() == -y + 0.8 * u)
 
 m.options.IMODE = 6
 m.options.CV_TYPE = 2
-m.options.SOLVER_EXTENSION = "RUST"
 m.solve(disp=False)
-print(u.value[1], y.value[-1])  # 81.99..., 39.99...
+print(u.NEWVAL, y.value[-1])  # 81.995..., 39.995...
+```
+
+For a full closed-loop nonlinear CSTR MPC example with plots, run:
+
+```bash
+python examples/python/cstr_mpc.py
 ```
 
 The [installation guide](docs/guide/installation.md) covers building from source and development

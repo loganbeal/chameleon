@@ -54,6 +54,22 @@ pub trait Nlp {
     fn bfgs_dim(&self) -> usize {
         self.n()
     }
+    /// For each constraint row `r`, `Some(slack_col)` if row `r` is an inequality
+    /// `c_r(x) - z[slack_col] = 0` whose slack variable `z[slack_col]` appears only in row `r`
+    /// (Jacobian entry `-1`, zero objective gradient, zero Hessian), or `None` for an equality.
+    /// Empty slice means no rows are flagged as inequality slacks.
+    fn inequality_slack(&self) -> &[Option<usize>] {
+        &[]
+    }
+    /// True when all constraints are linear (constant Jacobian).
+    fn has_linear_constraints(&self) -> bool {
+        false
+    }
+    /// True when all constraints are linear and the objective is linear or quadratic
+    /// (constant Jacobian, constant Hessian, and identically zero third derivatives).
+    fn is_qp(&self) -> bool {
+        false
+    }
     /// For a restoration problem: the inner problem's objective and residuals at the inner part
     /// of `w`. `None` for any other NLP.
     fn inner_point(&mut self, _w: &[f64]) -> Option<Result<(f64, Vec<f64>), ModelError>> {
@@ -85,6 +101,11 @@ pub trait Nlp {
         _c_dd: &mut [f64],
     ) -> Option<Result<(), ModelError>> {
         None
+    }
+    /// True when the objective is at most quadratic and all constraints are linear (LP or QP),
+    /// so all primal third-order derivatives and constraint second derivatives vanish identically.
+    fn is_quadratic(&self) -> bool {
+        false
     }
     /// Exact directional third-order Lagrangian derivative and constraint curvature along
     /// `(dz, dlambda)` in a single AD pass:
@@ -443,6 +464,15 @@ impl Nlp for ModelNlp<'_> {
     fn bfgs_dim(&self) -> usize {
         self.free.len()
     }
+    fn inequality_slack(&self) -> &[Option<usize>] {
+        &self.slack_of
+    }
+    fn has_linear_constraints(&self) -> bool {
+        self.d.has_linear_constraints()
+    }
+    fn is_qp(&self) -> bool {
+        self.d.is_qp()
+    }
     fn hessian(
         &mut self,
         z: &[f64],
@@ -534,12 +564,19 @@ impl Nlp for ModelNlp<'_> {
         }
         Some(Ok(()))
     }
+    fn is_quadratic(&self) -> bool {
+        self.d.is_qp()
+    }
     fn constraint_curvature(
         &mut self,
         z: &[f64],
         d: &[f64],
         c_dd: &mut [f64],
     ) -> Option<Result<(), ModelError>> {
+        if self.d.has_linear_constraints() {
+            c_dd.fill(0.0);
+            return Some(Ok(()));
+        }
         self.fill_x(z);
         self.buf_dx.fill(0.0);
         for (k, &i) in self.free.iter().enumerate() {
@@ -560,6 +597,11 @@ impl Nlp for ModelNlp<'_> {
         c_dd: &mut [f64],
         tvvp: &mut [f64],
     ) -> Option<Result<(), ModelError>> {
+        if self.d.is_qp() {
+            c_dd.fill(0.0);
+            tvvp.fill(0.0);
+            return Some(Ok(()));
+        }
         self.fill_x(z);
         self.buf_dx.fill(0.0);
         for (k, &i) in self.free.iter().enumerate() {

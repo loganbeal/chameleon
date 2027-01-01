@@ -15,7 +15,7 @@ import sys
 
 import pytest
 
-gekko_rust = pytest.importorskip("gekko_rust")
+chameleon = pytest.importorskip("chameleon")
 pytest.importorskip("scipy")
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -32,11 +32,11 @@ RESULTS = {}
 
 def _solve(i):
     if i not in RESULTS:
-        from gekko_rust._expr_compat import normalize_raw
+        from chameleon._expr_compat import normalize_raw
 
         raw = normalize_raw(CORPUS[i]["raw"])
         g = raw["global_options"]
-        compiled = gekko_rust._native.compile_raw(raw, "solve")
+        compiled = chameleon._native.compile_raw(raw, "solve")
         r = compiled.solve(
             tol=min(float(g.get("RTOL", 1e-6)), float(g.get("OTOL", 1e-6))),
             max_iter=int(g.get("MAX_ITER", 250)),

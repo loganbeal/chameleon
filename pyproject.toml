@@ -3,29 +3,69 @@ requires = ["maturin>=1.9,<2.0"]
 build-backend = "maturin"
 
 [project]
-name = "gekko-rust"
-description = "Rust-native solver backend for GEKKO models (pre-alpha)."
+name = "chameleon"
+description = "Chameleon: fast, drop-in Rust-native optimization, simulation, estimation, and MPC engine compatible with GEKKO."
 readme = "README.md"
 requires-python = ">=3.9"
-license = { text = "MIT OR Apache-2.0" }
-dependencies = ["gekko==1.3.3", "numpy>=1.20"]
+license = "MIT OR Apache-2.0"
+license-files = ["LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_LICENSES.md"]
+keywords = ["optimization", "mpc", "gekko", "nlp", "dae", "control", "rust"]
+dependencies = ["numpy>=1.20"]
 classifiers = [
-  "Development Status :: 2 - Pre-Alpha",
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Science/Research",
+  "Intended Audience :: Manufacturing",
+  "Intended Audience :: Developers",
   "Programming Language :: Rust",
   "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.9",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
   "Topic :: Scientific/Engineering :: Mathematics",
+  "Topic :: Scientific/Engineering :: Chemistry",
 ]
 dynamic = ["version"]
 
+[project.urls]
+Homepage = "https://github.com/loganbeal/chameleon"
+Repository = "https://github.com/loganbeal/chameleon"
+Issues = "https://github.com/loganbeal/chameleon/issues"
+
 [project.optional-dependencies]
-test = ["pytest>=8", "hypothesis>=6.100"]
+plot = ["matplotlib>=3.5"]
+test = ["pytest>=8", "hypothesis>=6.100", "scipy>=1.10"]
+gekko-compat = ["gekko==1.3.3"]
+dev = [
+  "maturin>=1.9,<2.0",
+  "pytest>=8",
+  "hypothesis>=6.100",
+  "scipy>=1.10",
+  "matplotlib>=3.5",
+  "ruff>=0.17",
+]
 
 [tool.maturin]
 manifest-path = "crates/gekko-rs-gekko/Cargo.toml"
 python-source = "python"
-python-packages = ["gekko_rust"]
-module-name = "gekko_rust._native"
-features = ["python"]
+python-packages = ["chameleon"]
+module-name = "chameleon._native"
+features = ["extension-module"]
+include = [
+  { path = "LICENSE-MIT", format = ["sdist", "wheel"] },
+  { path = "LICENSE-APACHE", format = ["sdist", "wheel"] },
+  { path = "THIRD_PARTY_LICENSES.md", format = ["sdist", "wheel"] },
+  { path = "examples/rust/*.rs", format = "sdist" },
+]
+exclude = [
+  "rust-toolchain.toml",
+  "docs/**",
+  "tests/**",
+  "tools/**",
+  "examples/python/**",
+  ".github/**",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests/python"]
@@ -34,8 +74,17 @@ testpaths = ["tests/python"]
 line-length = 100
 target-version = "py39"
 # The audit probe is a frozen evidence script (its output is checked in); keep it byte-stable.
-# python/gekko holds modified upstream GEKKO source files (not formatted with ruff).
-extend-exclude = ["tools/audit", "python/gekko"]
+# The GEKKO-derived modeling frontend modules keep upstream style for easy diffing.
+extend-exclude = [
+  "tools/audit",
+  "python/chameleon/_gekko.py",
+  "python/chameleon/gk_debug.py",
+  "python/chameleon/gk_global_options.py",
+  "python/chameleon/gk_operators.py",
+  "python/chameleon/gk_parameter.py",
+  "python/chameleon/gk_variable.py",
+  "python/chameleon/properties.py",
+]
 
 [tool.ruff.lint]
 # Pinned to ruff's classic default rule set so that newer ruff releases (and user-level configs)

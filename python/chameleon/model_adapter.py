@@ -22,7 +22,7 @@ import warnings
 from typing import Any
 
 RAW_SCHEMA_VERSION = "raw-gekko/0"
-ADAPTER_VERSION = "0.0.1"
+ADAPTER_VERSION = "0.1.0"
 TESTED_GEKKO_VERSIONS = ("1.3.3",)
 ALLOW_UNTESTED_ENV = "GEKKO_RUST_ALLOW_UNTESTED_GEKKO"
 
@@ -31,7 +31,7 @@ class UnsupportedGekkoVersion(RuntimeError):
     """The installed GEKKO version has not been audited for this adapter (ADR-0002)."""
 
 
-#: Attribute of a GEKKO model where the Rust path keeps IMODE 5 measurement windows between
+#: Attribute of a model where the Rust path keeps IMODE 5 measurement windows between
 #: solves (A-26).
 MEAS_WINDOWS_ATTR = "_gekko_rust_meas"
 #: Attribute where it keeps, for each CV with TR_INIT = 1, where its reference trajectories
@@ -46,13 +46,13 @@ BIAS_WARNED_ATTR = "_gekko_rust_bias_warned"
 
 
 def check_gekko_version() -> str:
-    """Return the GEKKO version, raising if it is not a tested version (ADR-0002)."""
+    """Return the upstream GEKKO version, raising if it is not a tested version (ADR-0002)."""
     import gekko
 
     version = getattr(gekko, "__version__", "unknown")
     if version not in TESTED_GEKKO_VERSIONS:
         msg = (
-            f"gekko_rust was audited against GEKKO {', '.join(TESTED_GEKKO_VERSIONS)}, "
+            f"chameleon was audited against GEKKO {', '.join(TESTED_GEKKO_VERSIONS)}, "
             f"but GEKKO {version} is installed."
         )
         if os.environ.get(ALLOW_UNTESTED_ENV) == "1":
@@ -62,6 +62,19 @@ def check_gekko_version() -> str:
                 msg + f" Set {ALLOW_UNTESTED_ENV}=1 to try anyway (unsupported)."
             )
     return version
+
+
+def _is_chameleon_model(m: Any) -> bool:
+    mod = getattr(type(m), "__module__", "")
+    return mod == "chameleon" or mod.startswith("chameleon.")
+
+
+def _model_source_version(m: Any) -> str:
+    if _is_chameleon_model(m):
+        from . import _native
+
+        return f"chameleon-{_native.__version__}"
+    return check_gekko_version()
 
 
 def _number(v: Any) -> float:
@@ -135,6 +148,22 @@ def _try_f64_bytes(raw_value: Any) -> bytes | None:
     return np.ascontiguousarray(raw_value, dtype="<f8").tobytes()
 
 
+def _is_operator_expr(raw_value: Any) -> bool:
+    from .gk_operators import GK_Operators
+
+    if isinstance(raw_value, GK_Operators):
+        return True
+    # Upstream GEKKO GK_Operators (only checked if upstream gekko is already imported)
+    import sys
+
+    gk_ops_mod = sys.modules.get("gekko.gk_operators")
+    if gk_ops_mod is not None:
+        ext_cls = getattr(gk_ops_mod, "GK_Operators", None)
+        if ext_cls is not None and isinstance(raw_value, ext_cls):
+            return True
+    return False
+
+
 def _value(
     raw_value: Any,
     entity: str = "",
@@ -145,9 +174,7 @@ def _value(
     to_ops = getattr(raw_value, "to_ops", None)
     if callable(to_ops):
         return to_ops()
-    from gekko.gk_operators import GK_Operators
-
-    if isinstance(raw_value, GK_Operators):
+    if _is_operator_expr(raw_value):
         return _parse_legacy_expr(str(raw_value), entity, errors)
     if isinstance(raw_value, str):
         return _parse_legacy_expr(raw_value, entity, errors)
@@ -262,7 +289,7 @@ def _entity(
     errors: list[dict] | None = None,
     binary_arrays: bool = False,
 ) -> dict:
-    from gekko.properties import parameter_options, variable_options
+    from .properties import parameter_options, variable_options
 
     d = e.__dict__
     gtype = d.get("type")
@@ -292,17 +319,17 @@ def _entity(
 
 
 def extract(m: Any, errors: list[dict] | None = None, binary_arrays: bool = False) -> dict:
-    """Read a GEKKO model into a ``raw-gekko/0`` dictionary without side effects.
+    """Read a Chameleon or GEKKO model into a ``raw-gekko/0`` dictionary without side effects.
 
-    AST-enabled ``python/gekko`` models emit flat operation lists directly (no string parsing).
+    AST-enabled ``chameleon`` models emit flat operation lists directly (no string parsing).
     Legacy string expressions are converted into the same AST form via ``_expr_compat``; when
     ``errors`` is provided, legacy parse errors are appended to it rather than raised.
     Pass ``binary_arrays=True`` on the hot solve path to transfer large numeric NumPy arrays
     as contiguous IEEE-754 ``<f8`` byte buffers without per-element Python float boxing.
     """
-    from gekko.gk_global_options import global_options_inout, global_options_inputs
+    from .gk_global_options import global_options_inout, global_options_inputs
 
-    version = check_gekko_version()
+    version = _model_source_version(m)
     opts = m.options.__dict__
     global_options = {
         k: _option(opts[k])

@@ -1,7 +1,7 @@
 """Cross-process MPC/MHE state persistence (binary default + human-readable JSON).
 
 All encoding, decoding, integrity checks, and atomic file writes are performed in Rust
-(``gekko_rs_core::state::CycleState``) via ``gekko_rust._native``.
+(``gekko_rs_core::state::CycleState``) via ``chameleon._native``.
 
 Typical scheduled/cron MPC usage (one-liner)::
 

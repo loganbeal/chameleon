@@ -92,6 +92,23 @@ pub struct DiffModel {
     /// Per constraint row: `(variable slot, nnz index)` pairs (flattened).
     row_vars: Vec<(u32, u32)>,
     row_vars_ptr: Vec<usize>,
+    /// Variable-dependent tape slots reachable from constraints, in ascending topological order.
+    live_con_nodes: Vec<u32>,
+    /// CPR column coloring seeds for compressed forward-mode Jacobian evaluation.
+    jac_color_cols: Vec<Vec<u32>>,
+    /// Per Jacobian color: `(jac nnz index, constraint row)` pairs.
+    jac_color_nnz: Vec<Vec<(u32, u32)>>,
+    /// True when CPR forward-mode coloring visits fewer tape ops than per-row reverse mode
+    /// (typically when constraints share nonlinear intermediates).
+    use_forward_jac: bool,
+    /// Intermediate Jacobian pattern `dw/dx` (rows = intermediates, columns = variables).
+    inter_jac: CsrPattern,
+    /// Per intermediate row: its sub-graph slots in decreasing order (flattened).
+    inter_row_nodes: Vec<u32>,
+    inter_row_nodes_ptr: Vec<usize>,
+    /// Per intermediate row: `(variable slot, nnz index)` pairs (flattened).
+    inter_row_vars: Vec<(u32, u32)>,
+    inter_row_vars_ptr: Vec<usize>,
     hess: CsrPattern,
     /// Columns grouped by color (see the `coloring` module).
     color_cols: Vec<Vec<u32>>,
@@ -178,19 +195,33 @@ impl DiffModel {
         }
 
         // Nodes reachable from constraints or objectives (the Lagrangian), and the nodes whose
-        // variable sets are needed: constraint roots (Jacobian rows) and the operands of
-        // nonlinear nodes (Hessian pairs, see the numerical spec §2).
+        // variable sets are needed: constraint roots (Jacobian rows), intermediate roots
+        // (intermediate Jacobian rows), and the operands of nonlinear nodes (Hessian pairs,
+        // see the numerical spec §2). Unused intermediates are NOT marked `live` so they never
+        // add spurious Hessian entries.
         let cons = model.constraint_slots().to_vec();
+        let inters = model.intermediate_slots().to_vec();
         let mut live = vec![false; n];
+        let mut live_con = vec![false; n];
         let mut needed = vec![false; n];
         for &s in &cons {
             live[s as usize] = true;
+            live_con[s as usize] = true;
+            needed[s as usize] = true;
+        }
+        for &s in &inters {
             needed[s as usize] = true;
         }
         for &(s, _) in model.objective_slots() {
             live[s as usize] = true;
         }
         for s in (0..n).rev() {
+            if live_con[s] && dep[s] {
+                let (a, b) = children(&tape[s]);
+                for c in a.into_iter().chain(b) {
+                    live_con[c as usize] = true;
+                }
+            }
             if !live[s] || !dep[s] {
                 continue;
             }
@@ -203,6 +234,10 @@ impl DiffModel {
                 needed[c as usize] = true;
             }
         }
+        let live_con_nodes: Vec<u32> = (0..n)
+            .filter(|&s| live_con[s] && dep[s])
+            .map(|s| s as u32)
+            .collect();
 
         // Variable sets of needed nodes only, in increasing slot order. Each set is collected by
         // a DFS that stops at needed descendants and reuses their sets, so a long sum costs
@@ -252,44 +287,60 @@ impl DiffModel {
         }
         let set = |k: u32| sets[k as usize].as_deref().unwrap_or(&[]);
 
-        // Jacobian rows and per-row sub-graphs (iterative DFS with a visit stamp).
-        stamp.iter_mut().for_each(|x| *x = usize::MAX);
-        let mut row_nodes = Vec::new();
-        let mut row_nodes_ptr = vec![0];
-        let mut rows: Vec<Vec<u32>> = Vec::with_capacity(cons.len());
-        let mut row_vars = Vec::new();
-        let mut row_vars_ptr = vec![0];
-        let mut col_pos = vec![u32::MAX; nvar];
-        let mut nnz_base = 0usize;
-        for (r, &root) in cons.iter().enumerate() {
-            let cols = set(root).to_vec();
-            let base = row_vars.len();
-            let start = row_nodes.len();
-            for (k, &c) in cols.iter().enumerate() {
-                col_pos[c as usize] = (nnz_base + k) as u32;
-            }
-            nnz_base += cols.len();
-            stack.push(root);
-            while let Some(s) = stack.pop() {
-                if stamp[s as usize] == r || !dep[s as usize] {
-                    continue;
+        // Build per-row CSR pattern and sub-graph tables for a list of root slots.
+        let mut build_row_jac = |roots: &[u32]| {
+            stamp.iter_mut().for_each(|x| *x = usize::MAX);
+            let mut r_nodes = Vec::new();
+            let mut r_nodes_ptr = vec![0];
+            let mut r_cols: Vec<Vec<u32>> = Vec::with_capacity(roots.len());
+            let mut r_vars = Vec::new();
+            let mut r_vars_ptr = vec![0];
+            let mut col_pos = vec![u32::MAX; nvar];
+            let mut nnz_base = 0usize;
+            for (r, &root) in roots.iter().enumerate() {
+                let cols = set(root).to_vec();
+                let base = r_vars.len();
+                let start = r_nodes.len();
+                for (k, &c) in cols.iter().enumerate() {
+                    col_pos[c as usize] = (nnz_base + k) as u32;
                 }
-                stamp[s as usize] = r;
-                row_nodes.push(s);
-                let op = &tape[s as usize];
-                if let TapeOp::Var(k) = *op {
-                    row_vars.push((s, col_pos[k as usize]));
+                nnz_base += cols.len();
+                stack.push(root);
+                while let Some(s) = stack.pop() {
+                    if stamp[s as usize] == r || !dep[s as usize] {
+                        continue;
+                    }
+                    stamp[s as usize] = r;
+                    r_nodes.push(s);
+                    let op = &tape[s as usize];
+                    if let TapeOp::Var(k) = *op {
+                        r_vars.push((s, col_pos[k as usize]));
+                    }
+                    let (a, b) = children(op);
+                    stack.extend(a.into_iter().chain(b));
                 }
-                let (a, b) = children(op);
-                stack.extend(a.into_iter().chain(b));
+                r_nodes[start..].sort_unstable_by(|x, y| y.cmp(x));
+                r_vars[base..].sort_unstable();
+                r_nodes_ptr.push(r_nodes.len());
+                r_vars_ptr.push(r_vars.len());
+                r_cols.push(cols);
             }
-            row_nodes[start..].sort_unstable_by(|x, y| y.cmp(x));
-            row_vars[base..].sort_unstable();
-            row_nodes_ptr.push(row_nodes.len());
-            row_vars_ptr.push(row_vars.len());
-            rows.push(cols);
-        }
-        let jac = CsrPattern::from_rows(nvar, &rows);
+            let pat = CsrPattern::from_rows(nvar, &r_cols);
+            (pat, r_nodes, r_nodes_ptr, r_vars, r_vars_ptr)
+        };
+
+        let (jac, row_nodes, row_nodes_ptr, row_vars, row_vars_ptr) = build_row_jac(&cons);
+        let (inter_jac, inter_row_nodes, inter_row_nodes_ptr, inter_row_vars, inter_row_vars_ptr) =
+            build_row_jac(&inters);
+
+        // CPR column coloring for compressed forward-mode Jacobian evaluation: eliminates
+        // duplicated traversal of shared intermediates across rows when
+        // `colors * live_con_nodes < sum_r |row_nodes[r]|`.
+        let (jac_color_cols, jac_color_nnz) = coloring::jacobian_column_seeds(&jac);
+        let forward_work = jac_color_cols.len().saturating_mul(live_con_nodes.len());
+        let reverse_work = row_nodes.len();
+        let use_forward_jac =
+            !jac_color_cols.is_empty() && !live_con_nodes.is_empty() && forward_work < reverse_work;
 
         // Hessian pattern of the Lagrangian: pairs created at live nonlinear nodes.
         let mut pairs: BTreeSet<(u32, u32)> = BTreeSet::new();
@@ -418,6 +469,15 @@ impl DiffModel {
             row_nodes_ptr,
             row_vars,
             row_vars_ptr,
+            live_con_nodes,
+            jac_color_cols,
+            jac_color_nnz,
+            use_forward_jac,
+            inter_jac,
+            inter_row_nodes,
+            inter_row_nodes_ptr,
+            inter_row_vars,
+            inter_row_vars_ptr,
             hess,
             color_cols,
             color_nnz,
@@ -434,6 +494,23 @@ impl DiffModel {
     /// Constraint Jacobian pattern (rows = constraints, columns = variables).
     pub fn jacobian_pattern(&self) -> &CsrPattern {
         &self.jac
+    }
+
+    /// Intermediate Jacobian pattern `dw/dx` (rows = intermediates, columns = variables).
+    pub fn intermediate_jacobian_pattern(&self) -> &CsrPattern {
+        &self.inter_jac
+    }
+
+    /// True when [`DiffModel::jacobian_values`] uses CPR column-colored forward mode instead of
+    /// per-row reverse mode (automatically chosen when shared intermediates make forward coloring
+    /// visit fewer tape slots).
+    pub fn jacobian_uses_forward_coloring(&self) -> bool {
+        self.use_forward_jac
+    }
+
+    /// Number of CPR column colors for the constraint Jacobian.
+    pub fn jacobian_colors(&self) -> usize {
+        self.jac_color_cols.len()
     }
 
     /// Lower triangle (col ≤ row) of the Lagrangian Hessian pattern.
@@ -460,6 +537,23 @@ impl DiffModel {
     /// objective), so both Jacobian and Lagrangian Hessian are constant across iterations.
     pub fn is_qp(&self) -> bool {
         self.linear_constraints && self.quadratic_objective
+    }
+
+    /// Intermediate values at `(x, p)` into `out`, sharing the cached sweep in `ws`.
+    pub fn evaluate_intermediates(
+        &self,
+        x: &[f64],
+        p: &[f64],
+        ws: &mut AdWorkspace,
+        out: &mut [f64],
+    ) -> Result<(), ModelError> {
+        self.check_len("intermediate output", out.len(), self.ninter())?;
+        self.ensure_swept(x, p, ws)?;
+        let v = ws.eval.values();
+        for (o, &s) in out.iter_mut().zip(self.model.intermediate_slots()) {
+            *o = v[s as usize];
+        }
+        Ok(())
     }
 
     /// Forward sweep at `(x, p)` into `ws`, skipped when `ws` already holds the sweep at exactly
@@ -542,6 +636,10 @@ impl DiffModel {
 
     fn ncon(&self) -> usize {
         self.model.constraint_slots().len()
+    }
+
+    fn ninter(&self) -> usize {
+        self.model.intermediate_slots().len()
     }
 
     fn check_len(&self, what: &str, got: usize, want: usize) -> Result<(), ModelError> {
@@ -769,6 +867,9 @@ impl DiffModel {
 
     /// Constraint residuals into `c` and Jacobian values in [`DiffModel::jacobian_pattern`]
     /// order into `jac`.
+    ///
+    /// Automatically chooses between per-row reverse mode and CPR column-colored forward mode
+    /// (avoiding duplicated traversal of shared intermediates across rows).
     pub fn jacobian_values(
         &self,
         x: &[f64],
@@ -781,6 +882,21 @@ impl DiffModel {
         self.check_len("Jacobian output", jac.len(), self.jac.nnz())?;
         self.ensure_swept(x, p, ws)?;
         self.fill_partials(ws);
+        if self.use_forward_jac {
+            self.jacobian_values_forward(ws, c, jac)
+        } else {
+            self.jacobian_values_reverse(ws, c, jac)
+        }
+    }
+
+    /// Constraint Jacobian via per-row reverse sweeps (always exact; used directly when fewer
+    /// ops than CPR forward coloring, and exposed for cross-verification in tests).
+    fn jacobian_values_reverse(
+        &self,
+        ws: &mut AdWorkspace,
+        c: &mut [f64],
+        jac: &mut [f64],
+    ) -> Result<(), ModelError> {
         let v = ws.eval.values();
         ws.adj.clear();
         ws.adj.resize(v.len(), 0.0);
@@ -808,6 +924,161 @@ impl DiffModel {
                 ws.adj[s as usize] = 0.0;
             }
             res?;
+        }
+        Ok(())
+    }
+
+    /// Constraint Jacobian via CPR column-colored forward tangent sweeps over `live_con_nodes`,
+    /// visiting every shared intermediate once per column color rather than once per row.
+    fn jacobian_values_forward(
+        &self,
+        ws: &mut AdWorkspace,
+        c: &mut [f64],
+        jac: &mut [f64],
+    ) -> Result<(), ModelError> {
+        let v = ws.eval.values();
+        let cons = self.model.constraint_slots();
+        for (r, &root) in cons.iter().enumerate() {
+            c[r] = v[root as usize];
+        }
+        let tape = self.model.tape();
+        let nv = self.nvar();
+        let mut dir = std::mem::take(&mut ws.dir);
+        dir.clear();
+        dir.resize(nv, 0.0);
+        ws.tan.resize(v.len(), 0.0);
+        let mut res = Ok(());
+        for (cols, nnz) in self.jac_color_cols.iter().zip(&self.jac_color_nnz) {
+            for &j in cols {
+                dir[j as usize] = 1.0;
+            }
+            for &s_u32 in &self.live_con_nodes {
+                let s = s_u32 as usize;
+                let tv = match tape[s] {
+                    TapeOp::Var(k) => Ok(dir[k as usize]),
+                    TapeOp::Neg(a) => Ok(-ws.tan[a as usize]),
+                    TapeOp::Call(_, a) | TapeOp::Table1(_, a) => {
+                        let ta = ws.tan[a as usize];
+                        if ta == 0.0 {
+                            Ok(0.0)
+                        } else {
+                            self.cached_partials(s, v, &ws.part).map(|(pa, _)| pa * ta)
+                        }
+                    }
+                    TapeOp::Bin(_, a, b) | TapeOp::Table2(_, a, b) => {
+                        let ta = if self.dep[a as usize] {
+                            ws.tan[a as usize]
+                        } else {
+                            0.0
+                        };
+                        let tb = if self.dep[b as usize] {
+                            ws.tan[b as usize]
+                        } else {
+                            0.0
+                        };
+                        if ta == 0.0 && tb == 0.0 {
+                            Ok(0.0)
+                        } else {
+                            self.cached_partials(s, v, &ws.part)
+                                .map(|(pa, pb)| pa * ta + pb * tb)
+                        }
+                    }
+                    TapeOp::Const(_) | TapeOp::Param(_) => Ok(0.0),
+                };
+                match tv {
+                    Ok(val) => ws.tan[s] = val,
+                    Err(e) => {
+                        res = Err(e);
+                        break;
+                    }
+                }
+            }
+            if res.is_ok() {
+                for &(k, row) in nnz {
+                    jac[k as usize] = ws.tan[cons[row as usize] as usize];
+                }
+            }
+            for &j in cols {
+                dir[j as usize] = 0.0;
+            }
+            if res.is_err() {
+                break;
+            }
+        }
+        ws.dir = dir;
+        res
+    }
+
+    /// Intermediate values into `w` and their exact total sensitivities `dw/dx` in
+    /// [`DiffModel::intermediate_jacobian_pattern`] order into `jac` (propagating the exact
+    /// chain rule `(I − L)⁻¹ ∂φ/∂x` across chained explicit intermediates).
+    pub fn intermediate_jacobian_values(
+        &self,
+        x: &[f64],
+        p: &[f64],
+        ws: &mut AdWorkspace,
+        w: &mut [f64],
+        jac: &mut [f64],
+    ) -> Result<(), ModelError> {
+        self.check_len("intermediate output", w.len(), self.ninter())?;
+        self.check_len(
+            "intermediate Jacobian output",
+            jac.len(),
+            self.inter_jac.nnz(),
+        )?;
+        self.ensure_swept(x, p, ws)?;
+        self.fill_partials(ws);
+        let v = ws.eval.values();
+        ws.adj.clear();
+        ws.adj.resize(v.len(), 0.0);
+        for (r, &root) in self.model.intermediate_slots().iter().enumerate() {
+            w[r] = v[root as usize];
+            let nodes =
+                &self.inter_row_nodes[self.inter_row_nodes_ptr[r]..self.inter_row_nodes_ptr[r + 1]];
+            if nodes.is_empty() {
+                continue;
+            }
+            ws.adj[root as usize] = 1.0;
+            let mut res = Ok(());
+            for &s in nodes {
+                let adj_s = ws.adj[s as usize];
+                if adj_s != 0.0 {
+                    res = self.reverse_step(s as usize, adj_s, v, &ws.part, &mut ws.adj);
+                    if res.is_err() {
+                        break;
+                    }
+                }
+            }
+            for &(s, k) in
+                &self.inter_row_vars[self.inter_row_vars_ptr[r]..self.inter_row_vars_ptr[r + 1]]
+            {
+                jac[k as usize] = ws.adj[s as usize];
+            }
+            for &s in nodes {
+                ws.adj[s as usize] = 0.0;
+            }
+            res?;
+        }
+        Ok(())
+    }
+
+    /// Directional sensitivity of all intermediates `(dw/dx) d` (`out.len() == ninter`) in a
+    /// single forward tangent sweep.
+    pub fn intermediate_jvp(
+        &self,
+        x: &[f64],
+        p: &[f64],
+        d: &[f64],
+        ws: &mut AdWorkspace,
+        out: &mut [f64],
+    ) -> Result<(), ModelError> {
+        self.check_len("direction", d.len(), self.nvar())?;
+        self.check_len("intermediate JVP output", out.len(), self.ninter())?;
+        self.ensure_swept(x, p, ws)?;
+        self.fill_partials(ws);
+        self.tangent_sweep(ws.eval.values(), &ws.part, d, &mut ws.tan)?;
+        for (o, &s) in out.iter_mut().zip(self.model.intermediate_slots()) {
+            *o = ws.tan[s as usize];
         }
         Ok(())
     }

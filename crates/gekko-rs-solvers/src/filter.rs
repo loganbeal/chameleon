@@ -24,7 +24,8 @@ use crate::bfgs::{CompactLbfgs, DenseBfgs, HessianApproximation, LowRankHessian}
 use crate::halley::{
     chebyshev_rhs, combine_corrector, full_halley_rhs, midpoint_state, recover_chebyshev_bounds,
     recover_full_halley_bounds, recover_shamanskii_bounds, shamanskii_rhs, sym_spmv, GateState,
-    HigherOrderStats, HigherOrderStep, LimitedHosu, SchnabelFrank, StepMethod, ThirdOrderSource,
+    HigherOrderGate, HigherOrderStats, HigherOrderStep, LimitedHosu, SchnabelFrank, StepMethod,
+    ThirdOrderSource,
 };
 use crate::kkt::{Kkt, RESIDUAL_RATIO_MAX, RESIDUAL_RATIO_SINGULAR};
 
@@ -937,8 +938,52 @@ fn effective_third_order(opts: &SolveOptions) -> ThirdOrderSource {
     }
 }
 
+/// Reusable scratch buffers for [`try_higher_order_step`] to avoid per-iteration heap traffic on
+/// small NLPs and branch-and-bound nodes.
+struct HigherOrderScratch {
+    c_dd: Vec<f64>,
+    tvvp: Vec<f64>,
+    zt: Vec<f64>,
+    lambda_h: Vec<f64>,
+    vl_h: Vec<f64>,
+    vu_h: Vec<f64>,
+    dual_h: Vec<f64>,
+    dual_damped_h: Vec<f64>,
+    zt_s: Vec<f64>,
+}
+
+impl HigherOrderScratch {
+    fn new(n: usize, m: usize) -> Self {
+        Self {
+            c_dd: vec![0.0; m],
+            tvvp: vec![0.0; n],
+            zt: vec![0.0; n],
+            lambda_h: vec![0.0; m],
+            vl_h: vec![0.0; n],
+            vu_h: vec![0.0; n],
+            dual_h: vec![0.0; n],
+            dual_damped_h: vec![0.0; n],
+            zt_s: vec![0.0; n],
+        }
+    }
+
+    fn empty() -> Self {
+        Self {
+            c_dd: Vec::new(),
+            tvvp: Vec::new(),
+            zt: Vec::new(),
+            lambda_h: Vec::new(),
+            vl_h: Vec::new(),
+            vu_h: Vec::new(),
+            dual_h: Vec::new(),
+            dual_damped_h: Vec::new(),
+            zt_s: Vec::new(),
+        }
+    }
+}
+
 /// Per-run higher-order step state (HOSU tensor, Schnabel–Frank point history, midpoint KKT
-/// factorization for Full Matrix Halley, and adaptive gating backoff).
+/// factorization for Full Matrix Halley, reusable scratch buffers, and adaptive gating backoff).
 struct HigherOrderState {
     enabled: bool,
     gate: GateState,
@@ -947,18 +992,26 @@ struct HigherOrderState {
     hosu_prev: Option<(Vec<f64>, Vec<f64>)>,
     sf: Option<SchnabelFrank>,
     kkt_mid: Option<Kkt>,
+    scratch: HigherOrderScratch,
 }
 
 impl HigherOrderState {
     fn new(
         resto: bool,
+        is_quadratic: bool,
         opts: &SolveOptions,
         n: usize,
         m: usize,
         hess_struct: &[(usize, usize)],
         jac_struct: &[(usize, usize)],
     ) -> Result<Self, LinalgError> {
-        let enabled = !resto && opts.step_method != StepMethod::Newton;
+        // On LP/QP/MILP/MIQP models (`is_quadratic == true`), primal third-order derivatives and
+        // constraint second derivatives vanish identically; adaptive-μ Newton is already exact for
+        // the linear primal-dual block, so higher-order steps are automatically bypassed unless
+        // the user explicitly forces `HigherOrderGate::Always`.
+        let enabled = !resto
+            && opts.step_method != StepMethod::Newton
+            && (!is_quadratic || opts.higher_order_gate == HigherOrderGate::Always);
         if !enabled {
             return Ok(Self {
                 enabled: false,
@@ -967,6 +1020,7 @@ impl HigherOrderState {
                 hosu_prev: None,
                 sf: None,
                 kkt_mid: None,
+                scratch: HigherOrderScratch::empty(),
             });
         }
         let third_order = effective_third_order(opts);
@@ -1013,6 +1067,7 @@ impl HigherOrderState {
             hosu_prev: None,
             sf,
             kkt_mid,
+            scratch: HigherOrderScratch::new(n, m),
         })
     }
 
@@ -1260,38 +1315,59 @@ fn try_higher_order_step(
     let step: HigherOrderStep = match opts.step_method {
         StepMethod::Newton => return None,
         StepMethod::Chebyshev | StepMethod::Halley | StepMethod::HalleyShamanskii => {
-            let mut c_dd = vec![0.0; m];
-            let mut tvvp = vec![0.0; n];
+            ho.scratch.c_dd.fill(0.0);
+            ho.scratch.tvvp.fill(0.0);
             let ok = match effective_third_order(opts) {
-                ThirdOrderSource::Exact => match nlp
-                    .third_order_directional(z, 1.0, lambda, dz, dl, &mut c_dd, &mut tvvp)
-                {
+                ThirdOrderSource::Exact => match nlp.third_order_directional(
+                    z,
+                    1.0,
+                    lambda,
+                    dz,
+                    dl,
+                    &mut ho.scratch.c_dd,
+                    &mut ho.scratch.tvvp,
+                ) {
                     Some(Ok(())) => true,
                     Some(Err(_)) => false,
-                    None => fd_third_order(nlp, z, lambda, dz, dl, &mut c_dd, &mut tvvp),
+                    None => fd_third_order(
+                        nlp,
+                        z,
+                        lambda,
+                        dz,
+                        dl,
+                        &mut ho.scratch.c_dd,
+                        &mut ho.scratch.tvvp,
+                    ),
                 },
                 ThirdOrderSource::Hosu { .. } => {
                     let hosu = ho.hosu.as_mut()?;
-                    tvvp = hosu.contract_dd(dz);
-                    let mut ok = tvvp.iter().all(|v| v.is_finite());
+                    let contracted = hosu.contract_dd(dz);
+                    ho.scratch.tvvp.copy_from_slice(&contracted);
+                    let mut ok = ho.scratch.tvvp.iter().all(|v| v.is_finite());
                     if ok && m > 0 {
                         let secant_ok = ho.sf.as_ref().is_some_and(|sf| {
                             sf.evaluate_constraints_and_cross(
-                                z, &e.g, &e.jac, dz, dl, &mut c_dd, &mut tvvp,
+                                z,
+                                &e.g,
+                                &e.jac,
+                                dz,
+                                dl,
+                                &mut ho.scratch.c_dd,
+                                &mut ho.scratch.tvvp,
                             )
                         });
                         if !secant_ok {
-                            ok = match nlp.constraint_curvature(z, dz, &mut c_dd) {
+                            ok = match nlp.constraint_curvature(z, dz, &mut ho.scratch.c_dd) {
                                 Some(Ok(())) => true,
                                 Some(Err(_)) => false,
-                                None => fd_constraint_curvature(nlp, z, dz, &mut c_dd),
+                                None => fd_constraint_curvature(nlp, z, dz, &mut ho.scratch.c_dd),
                             };
                             if ok && dl.iter().any(|&v| v != 0.0) {
                                 let mut cross = vec![0.0; n];
                                 ok = eval_hvp(nlp, z, 0.0, dl, dz, &mut cross);
                                 if ok {
                                     for i in 0..n {
-                                        tvvp[i] += 2.0 * cross[i];
+                                        ho.scratch.tvvp[i] += 2.0 * cross[i];
                                     }
                                 }
                             }
@@ -1325,18 +1401,37 @@ fn try_higher_order_step(
                         }
                     };
                     sf.evaluate(
-                        z, &e.grad, &e.g, &e.jac, lambda, dz, dl, hess_mul, &mut c_dd, &mut tvvp,
+                        z,
+                        &e.grad,
+                        &e.g,
+                        &e.jac,
+                        lambda,
+                        dz,
+                        dl,
+                        hess_mul,
+                        &mut ho.scratch.c_dd,
+                        &mut ho.scratch.tvvp,
                     )
                 }
-                ThirdOrderSource::FiniteDifference => {
-                    fd_third_order(nlp, z, lambda, dz, dl, &mut c_dd, &mut tvvp)
-                }
+                ThirdOrderSource::FiniteDifference => fd_third_order(
+                    nlp,
+                    z,
+                    lambda,
+                    dz,
+                    dl,
+                    &mut ho.scratch.c_dd,
+                    &mut ho.scratch.tvvp,
+                ),
             };
-            if !ok || c_dd.iter().any(|v| !v.is_finite()) || tvvp.iter().any(|v| !v.is_finite()) {
+            if !ok
+                || ho.scratch.c_dd.iter().any(|v| !v.is_finite())
+                || ho.scratch.tvvp.iter().any(|v| !v.is_finite())
+            {
                 ho.gate.record_rejected();
                 return None;
             }
-            let mut corr = chebyshev_rhs(z, lo, hi, dz, dvl, dvu, &tvvp, &c_dd);
+            let mut corr =
+                chebyshev_rhs(z, lo, hi, dz, dvl, dvu, &ho.scratch.tvvp, &ho.scratch.c_dd);
             if corr.iter().any(|v| !v.is_finite()) {
                 ho.gate.record_rejected();
                 return None;
@@ -1474,75 +1569,98 @@ fn try_higher_order_step(
         return None;
     }
 
-    let zt: Vec<f64> = z
-        .iter()
-        .zip(&step.dz)
-        .map(|(a, b)| a + a_max_h * b)
-        .collect();
-    let Some((ft, gt)) = trial(nlp, &zt) else {
+    for k in 0..n {
+        ho.scratch.zt[k] = z[k] + a_max_h * step.dz[k];
+    }
+    let Some((ft, gt)) = trial(nlp, &ho.scratch.zt) else {
         ho.gate.record_rejected();
         return None;
     };
     let th = one_norm(&gt);
-    let ph = barrier(&zt, ft, lo, hi, mu);
+    let ph = barrier(&ho.scratch.zt, ft, lo, hi, mu);
     let Some(ftype) = rf.accept(a_max_h, th, ph, filter) else {
         ho.gate.record_rejected();
         return None;
     };
-    let Ok(ev) = eval(nlp, &zt) else {
+    let Ok(ev) = eval(nlp, &ho.scratch.zt) else {
         ho.gate.record_rejected();
         return None;
     };
 
     // Halley–Shamanskii refinement (Kchouk & Dussault 2013/2014): reuse the already-factored
     // Newton KKT matrix F'_μ(w_k) for one additional backsolve F'_μ(w_k) Δw_S = −F_μ(w_H).
-    // Falls back seamlessly to the already-accepted Halley step `(zt, ftype, ev)` whenever the
-    // Halley point is already converged, heavily bound-clipped, or Shamanskii does not improve
-    // on it.
-    if opts.step_method == StepMethod::HalleyShamanskii && a_max_h >= 0.5 {
-        let lambda_h: Vec<f64> = lambda
-            .iter()
-            .zip(&step.dl)
-            .map(|(l, d)| l + a_max_h * d)
-            .collect();
-        let mut vl_h = vec![0.0; n];
-        let mut vu_h = vec![0.0; n];
+    // Only fires in the unregularized local basin (`dw == 0.0`, `a_max_h >= 0.9`, and moderate
+    // third-order correction `corr_ratio <= 0.5` unless `Always` gate is forced), where F'_μ(w_k)
+    // is genuinely close to F'_μ(w_H) and quartic order-4 acceleration pays off. Falls back
+    // seamlessly to the already-accepted Halley step whenever skipped or rejected.
+    if opts.step_method == StepMethod::HalleyShamanskii
+        && dw == 0.0
+        && a_max_h >= 0.9
+        && (opts.higher_order_gate == HigherOrderGate::Always || step.corr_ratio <= 0.5)
+    {
+        for j in 0..m {
+            ho.scratch.lambda_h[j] = lambda[j] + a_max_h * step.dl[j];
+        }
+        ho.scratch.vl_h.fill(0.0);
+        ho.scratch.vu_h.fill(0.0);
         let mut comp_h0 = 0.0f64;
         for k in 0..n {
             if has_lo[k] {
-                let s = zt[k] - lo[k];
-                vl_h[k] = (vl[k] + a_du_h * step.dvl[k])
+                let s = ho.scratch.zt[k] - lo[k];
+                let v = (vl[k] + a_du_h * step.dvl[k])
                     .clamp(mu / (KAPPA_SIGMA * s), KAPPA_SIGMA * mu / s);
-                comp_h0 = comp_h0.max((s * vl_h[k]).abs());
+                ho.scratch.vl_h[k] = v;
+                comp_h0 = comp_h0.max((s * v).abs());
             }
             if has_hi[k] {
-                let s = hi[k] - zt[k];
-                vu_h[k] = (vu[k] + a_du_h * step.dvu[k])
+                let s = hi[k] - ho.scratch.zt[k];
+                let v = (vu[k] + a_du_h * step.dvu[k])
                     .clamp(mu / (KAPPA_SIGMA * s), KAPPA_SIGMA * mu / s);
-                comp_h0 = comp_h0.max((s * vu_h[k]).abs());
+                ho.scratch.vu_h[k] = v;
+                comp_h0 = comp_h0.max((s * v).abs());
             }
         }
-        let jt_lh = jt_mul(nlp, &ev.jac, &lambda_h);
-        let dual_h: Vec<f64> = (0..n)
-            .map(|k| ev.grad[k] + jt_lh[k] - vl_h[k] + vu_h[k])
-            .collect();
-        let already_converged =
-            inf_norm(&dual_h) <= opts.tol && inf_norm(&ev.g) <= opts.tol && comp_h0 <= opts.tol;
+        let jt_lh = jt_mul(nlp, &ev.jac, &ho.scratch.lambda_h);
+        for k in 0..n {
+            let dh = ev.grad[k] + jt_lh[k] - ho.scratch.vl_h[k] + ho.scratch.vu_h[k];
+            ho.scratch.dual_h[k] = dh;
+            ho.scratch.dual_damped_h[k] = dh + damping(lo[k], hi[k], mu);
+        }
+        let already_converged = inf_norm(&ho.scratch.dual_h) <= opts.tol
+            && inf_norm(&ev.g) <= opts.tol
+            && comp_h0 <= opts.tol;
         if !already_converged {
-            let dual_damped_h: Vec<f64> = (0..n)
-                .map(|k| dual_h[k] + damping(lo[k], hi[k], mu))
-                .collect();
-            let mut sol_s = shamanskii_rhs(z, lo, hi, &zt, &vl_h, &vu_h, &dual_damped_h, &ev.g, mu);
+            let mut sol_s = shamanskii_rhs(
+                z,
+                lo,
+                hi,
+                &ho.scratch.zt,
+                &ho.scratch.vl_h,
+                &ho.scratch.vu_h,
+                &ho.scratch.dual_damped_h,
+                &ev.g,
+                mu,
+            );
             if sol_s.iter().all(|v| v.is_finite())
                 && matches!(kkt.solve(&mut sol_s), Ok(r) if r < RESIDUAL_RATIO_SINGULAR)
             {
                 let (dz_s, dl_s) = sol_s.split_at(n);
-                let (dvl_s, dvu_s) =
-                    recover_shamanskii_bounds(z, lo, hi, vl, vu, &zt, &vl_h, &vu_h, mu, dz_s);
+                let (dvl_s, dvu_s) = recover_shamanskii_bounds(
+                    z,
+                    lo,
+                    hi,
+                    vl,
+                    vu,
+                    &ho.scratch.zt,
+                    &ho.scratch.vl_h,
+                    &ho.scratch.vu_h,
+                    mu,
+                    dz_s,
+                );
                 let mut s_norm2 = 0.0;
                 let mut h_norm2 = 0.0;
                 for k in 0..n {
-                    let sc = 1.0 + zt[k].abs();
+                    let sc = 1.0 + ho.scratch.zt[k].abs();
                     let w = 1.0 / (sc * sc);
                     s_norm2 += w * dz_s[k] * dz_s[k];
                     let hd = a_max_h * step.dz[k];
@@ -1558,43 +1676,50 @@ fn try_higher_order_step(
                     for k in 0..n {
                         if has_lo[k] {
                             if dz_s[k] < 0.0 {
-                                a_s = a_s.min(-tau * (zt[k] - lo[k]) / dz_s[k]);
+                                a_s = a_s.min(-tau * (ho.scratch.zt[k] - lo[k]) / dz_s[k]);
                             }
                             if dvl_s[k] < 0.0 {
-                                a_du_s = a_du_s.min(-tau * vl_h[k] / dvl_s[k]);
+                                a_du_s = a_du_s.min(-tau * ho.scratch.vl_h[k] / dvl_s[k]);
                             }
                         }
                         if has_hi[k] {
                             if dz_s[k] > 0.0 {
-                                a_s = a_s.min(tau * (hi[k] - zt[k]) / dz_s[k]);
+                                a_s = a_s.min(tau * (hi[k] - ho.scratch.zt[k]) / dz_s[k]);
                             }
                             if dvu_s[k] < 0.0 {
-                                a_du_s = a_du_s.min(-tau * vu_h[k] / dvu_s[k]);
+                                a_du_s = a_du_s.min(-tau * ho.scratch.vu_h[k] / dvu_s[k]);
                             }
                         }
                     }
                     if a_s.is_finite() && a_du_s.is_finite() && a_s >= 0.5 {
-                        let zt_s: Vec<f64> =
-                            zt.iter().zip(dz_s).map(|(a, b)| a + a_s * b).collect();
-                        if let Some((ft_s, gt_s)) = trial(nlp, &zt_s) {
+                        for k in 0..n {
+                            ho.scratch.zt_s[k] = ho.scratch.zt[k] + a_s * dz_s[k];
+                        }
+                        if let Some((ft_s, gt_s)) = trial(nlp, &ho.scratch.zt_s) {
                             let th_s = one_norm(&gt_s);
-                            let ph_s = barrier(&zt_s, ft_s, lo, hi, mu);
+                            let ph_s = barrier(&ho.scratch.zt_s, ft_s, lo, hi, mu);
                             if th_s <= th.max(opts.tol) && (th_s < th || ph_s < ph) {
                                 if let Some(ftype_s) = rf.accept(a_s, th_s, ph_s, filter) {
-                                    if let Ok(ev_s) = eval(nlp, &zt_s) {
-                                        let dl_tot: Vec<f64> = lambda_h
+                                    if let Ok(ev_s) = eval(nlp, &ho.scratch.zt_s) {
+                                        let dl_tot: Vec<f64> = ho
+                                            .scratch
+                                            .lambda_h
                                             .iter()
                                             .zip(dl_s)
                                             .zip(lambda)
                                             .map(|((lh, ds), l0)| (lh + a_s * ds) - l0)
                                             .collect();
-                                        let dvl_tot: Vec<f64> = vl_h
+                                        let dvl_tot: Vec<f64> = ho
+                                            .scratch
+                                            .vl_h
                                             .iter()
                                             .zip(&dvl_s)
                                             .zip(vl)
                                             .map(|((vh, ds), v0)| (vh + a_du_s * ds) - v0)
                                             .collect();
-                                        let dvu_tot: Vec<f64> = vu_h
+                                        let dvu_tot: Vec<f64> = ho
+                                            .scratch
+                                            .vu_h
                                             .iter()
                                             .zip(&dvu_s)
                                             .zip(vu)
@@ -1603,7 +1728,7 @@ fn try_higher_order_step(
                                         ctx.halley_stats.accepted += 1;
                                         ho.gate.record_accepted();
                                         return Some(AcceptedHigherOrder {
-                                            zt: zt_s,
+                                            zt: ho.scratch.zt_s.clone(),
                                             ftype: ftype_s,
                                             ev: ev_s,
                                             alpha: 1.0,
@@ -1625,7 +1750,7 @@ fn try_higher_order_step(
     ctx.halley_stats.accepted += 1;
     ho.gate.record_accepted();
     Some(AcceptedHigherOrder {
-        zt,
+        zt: ho.scratch.zt.clone(),
         ftype,
         ev,
         alpha: a_max_h,
@@ -1724,30 +1849,37 @@ fn run(
             });
         }
     };
-    let mut ho_state =
-        match HigherOrderState::new(resto, opts, n, m, &hess_struct, nlp.jacobian_structure()) {
-            Ok(h) => h,
-            Err(err) => {
-                let msg = match err {
-                    LinalgError::ProblemTooLarge { n, limit } => {
-                        format!("KKT system of size {n} exceeds the dense limit {limit}")
-                    }
-                    other => other.to_string(),
-                };
-                return Ok(Out {
-                    z,
-                    lambda: lambda0.unwrap_or_else(|| vec![0.0; m]),
-                    vl,
-                    vu,
-                    mu,
-                    exit: Exit::LinearSolverFailed(msg),
-                    scaled_error: f64::INFINITY,
-                    inf_du: f64::INFINITY,
-                    compl: f64::INFINITY,
-                    acceptable: None,
-                });
-            }
-        };
+    let mut ho_state = match HigherOrderState::new(
+        resto,
+        nlp.is_quadratic(),
+        opts,
+        n,
+        m,
+        &hess_struct,
+        nlp.jacobian_structure(),
+    ) {
+        Ok(h) => h,
+        Err(err) => {
+            let msg = match err {
+                LinalgError::ProblemTooLarge { n, limit } => {
+                    format!("KKT system of size {n} exceeds the dense limit {limit}")
+                }
+                other => other.to_string(),
+            };
+            return Ok(Out {
+                z,
+                lambda: lambda0.unwrap_or_else(|| vec![0.0; m]),
+                vl,
+                vu,
+                mu,
+                exit: Exit::LinearSolverFailed(msg),
+                scaled_error: f64::INFINITY,
+                inf_du: f64::INFINITY,
+                compl: f64::INFINITY,
+                acceptable: None,
+            });
+        }
+    };
     // The least-squares multiplier system has a subset of the KKT pattern, so it reuses the KKT
     // elimination order and is analyzed once per run: ordering its own pattern took 22 s of a
     // 37 s solve at n + m = 128 400 (review O-10).
@@ -3249,11 +3381,17 @@ fn solve_once(
             format!("feasibility restoration failed at iteration {iter} (primal infeasibility {inf_pr:.3e})")
         }
     };
+    let intermediates = d
+        .compiled()
+        .evaluate_intermediates_lenient(&x, p)
+        .map(|(v, _)| v)
+        .unwrap_or_default();
     Ok(SolveReport {
         status,
         x,
         objective: f,
         constraints: c,
+        intermediates,
         lambda: o.lambda.iter().map(|v| v / nlp.obj_scale).collect(),
         z_lower: z_lower.iter().map(|v| v / nlp.obj_scale).collect(),
         z_upper: z_upper.iter().map(|v| v / nlp.obj_scale).collect(),
@@ -3266,8 +3404,10 @@ fn solve_once(
         solve_time: start.elapsed().as_secs_f64(),
         log: ctx.log,
         halley_stats: ctx.halley_stats,
+        active_set_stats: crate::active_set::ActiveSetStats::default(),
         message,
         domain_guards: 0,
+        eliminated_intermediates: 0,
         released_equations: Vec::new(),
     })
 }

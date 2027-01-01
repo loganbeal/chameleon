@@ -19,16 +19,13 @@ import sys
 import numpy as np
 import pytest
 
-gekko = pytest.importorskip("gekko")
-gekko_rust = pytest.importorskip("gekko_rust")
-from gekko import GEKKO  # noqa: E402
+import chameleon  # noqa: F401
+from chameleon import GEKKO
 
 
 @pytest.fixture
 def ext():
-    gekko_rust.install_extension()
     yield
-    gekko_rust.uninstall_extension()
 
 
 def _make_mpc(nodes=3, n_time=9):
@@ -227,9 +224,8 @@ def test_true_cross_process_mpc_restart(ext, tmp_path):
 
     state_path = tmp_path / "cross_proc.gkstate"
     script = """
-import sys, json, numpy as np, gekko_rust
-from gekko import GEKKO
-gekko_rust.install_extension()
+import sys, json, numpy as np
+from chameleon import GEKKO
 state_path = sys.argv[1]
 meas = None if sys.argv[2] == "None" else float(sys.argv[2])
 m = GEKKO(remote=False, name="reactor_mpc")

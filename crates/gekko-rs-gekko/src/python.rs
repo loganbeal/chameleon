@@ -6,9 +6,9 @@
 //! `gekko_rust.InternalError` (spec §18): no panic crosses the FFI boundary.
 
 use crate::lower::{
-    check, cold_start, connection_aliases, data_rows, higher_order_settings, imode, lower,
-    lower_dynamic_parts, minlp_settings, next_reference_start, shooting_settings,
-    HigherOrderSettings, LowerPurpose, ShootingHessian,
+    active_set_settings, check, cold_start, connection_aliases, data_rows, higher_order_settings,
+    imode, lower, lower_dynamic_parts, minlp_settings, next_reference_start, shooting_settings,
+    ActiveSetSettings, HigherOrderSettings, LowerPurpose, ShootingHessian,
 };
 use crate::raw::*;
 use gekko_rs_autodiff::DiffModel;
@@ -25,8 +25,9 @@ use gekko_rs_solvers::shooting_ocp::{
     solve_shooting, HessianMode, InputSource, OcpLayout, ShootingOcp,
 };
 use gekko_rs_solvers::{
-    Algorithm, HessianApproximation, HigherOrderGate, LinearSolver, MuStrategy, SolveOptions,
-    SolveStatus, StepMethod, ThirdOrderSource, DEFAULT_LBFGS_HISTORY, DEFAULT_THIRD_ORDER_HISTORY,
+    ActiveSetStrategy, Algorithm, HessianApproximation, HigherOrderGate, LinearSolver, MuStrategy,
+    SolveOptions, SolveStatus, StepMethod, ThirdOrderSource, DEFAULT_LBFGS_HISTORY,
+    DEFAULT_THIRD_ORDER_HISTORY,
 };
 use pyo3::create_exception;
 use pyo3::exceptions::{PyException, PyOSError, PyTypeError, PyValueError};
@@ -37,14 +38,14 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 
 create_exception!(
     _native,
-    GekkoRustError,
+    ChameleonError,
     PyException,
-    "Base class of all gekko_rust errors."
+    "Base class of all chameleon errors."
 );
 create_exception!(
     _native,
     ModelError,
-    GekkoRustError,
+    ChameleonError,
     "The model cannot be compiled (invalid or unsupported)."
 );
 create_exception!(
@@ -62,14 +63,14 @@ create_exception!(
 create_exception!(
     _native,
     DomainEvaluationError,
-    GekkoRustError,
+    ChameleonError,
     "A function was evaluated outside its domain."
 );
 create_exception!(
     _native,
     InternalError,
-    GekkoRustError,
-    "A defect in gekko_rust itself. Please report it."
+    ChameleonError,
+    "A defect in chameleon itself. Please report it."
 );
 
 fn diag_to_py<'py>(py: Python<'py>, d: &Diagnostic) -> PyResult<Bound<'py, PyDict>> {
@@ -508,7 +509,7 @@ fn raw_from_py(d: &Bound<'_, PyDict>) -> PyResult<RawModel> {
 }
 
 /// Rust-owned warm-start state carried between in-memory MPC/MHE cycles with zero Python boxing.
-#[pyclass(module = "gekko_rust._native", name = "NativeWarmStart", frozen)]
+#[pyclass(module = "chameleon._native", name = "NativeWarmStart", frozen)]
 pub struct PyNativeWarmStart {
     inner: crate::raw::RawWarmStart,
 }
@@ -536,7 +537,7 @@ impl PyNativeWarmStart {
 /// Avoids eagerly boxing `x`, `constraints`, `lambda`, `z_lower`, `z_upper`, and `intermediates`
 /// into Python `list[float]` objects on every solve; exposes both raw IEEE-754 `<f8` buffers
 /// (`*_bytes()`) for single-copy NumPy consumption and lazy list getters for compatibility.
-#[pyclass(module = "gekko_rust._native", name = "NativeSolveResult", frozen)]
+#[pyclass(module = "chameleon._native", name = "NativeSolveResult", frozen)]
 pub struct PyNativeSolveResult {
     status: String,
     success: bool,
@@ -558,14 +559,18 @@ pub struct PyNativeSolveResult {
     mu: f64,
     solve_time: f64,
     domain_guards: usize,
+    eliminated_intermediates: usize,
     halley_attempted: usize,
     halley_accepted: usize,
+    algorithm: String,
+    active_set_strategy: String,
     hessian_approximation: String,
     step_method: String,
     third_order: String,
     released_equations: Vec<gekko_rs_solvers::ReleasedEquation>,
     log: Vec<gekko_rs_solvers::IterationRecord>,
     reduction_stats: Option<Py<PyAny>>,
+    active_set_stats: Option<Py<PyAny>>,
     integrator: Option<Py<PyAny>>,
     costates: Option<Py<PyAny>>,
     minlp: Option<Py<PyAny>>,
@@ -627,15 +632,21 @@ impl PyNativeSolveResult {
         d.set_item("mu", self.mu)?;
         d.set_item("solve_time", self.solve_time)?;
         d.set_item("domain_guards", self.domain_guards)?;
+        d.set_item("eliminated_intermediates", self.eliminated_intermediates)?;
         if let Some(rs) = &self.reduction_stats {
             d.set_item("reduction_stats", rs.bind(py))?;
         }
         d.set_item("released_equations", self.released_list(py)?)?;
+        d.set_item("algorithm", &self.algorithm)?;
+        d.set_item("active_set_strategy", &self.active_set_strategy)?;
         d.set_item("hessian_approximation", &self.hessian_approximation)?;
         d.set_item("step_method", &self.step_method)?;
         d.set_item("third_order", &self.third_order)?;
         d.set_item("halley_attempted", self.halley_attempted)?;
         d.set_item("halley_accepted", self.halley_accepted)?;
+        if let Some(as_st) = &self.active_set_stats {
+            d.set_item("active_set_stats", as_st.bind(py))?;
+        }
         d.set_item("log", self.log_rows(py)?)?;
         if let Some(info) = &self.minlp {
             d.set_item("minlp", info.bind(py))?;
@@ -704,6 +715,10 @@ impl PyNativeSolveResult {
         self.domain_guards
     }
     #[getter]
+    fn eliminated_intermediates(&self) -> usize {
+        self.eliminated_intermediates
+    }
+    #[getter]
     fn halley_attempted(&self) -> usize {
         self.halley_attempted
     }
@@ -714,6 +729,14 @@ impl PyNativeSolveResult {
     #[getter]
     fn intermediates_error(&self) -> Option<String> {
         self.intermediates_error.clone()
+    }
+    #[getter]
+    fn algorithm(&self) -> &str {
+        &self.algorithm
+    }
+    #[getter]
+    fn active_set_strategy(&self) -> &str {
+        &self.active_set_strategy
     }
     #[getter]
     fn hessian_approximation(&self) -> &str {
@@ -731,6 +754,13 @@ impl PyNativeSolveResult {
     fn reduction_stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         match &self.reduction_stats {
             Some(rs) => Ok(rs.bind(py).clone()),
+            None => Ok(PyDict::new(py).into_any()),
+        }
+    }
+    #[getter]
+    fn active_set_stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        match &self.active_set_stats {
+            Some(st) => Ok(st.bind(py).clone()),
             None => Ok(PyDict::new(py).into_any()),
         }
     }
@@ -1001,7 +1031,7 @@ fn purpose(p: &str) -> PyResult<LowerPurpose> {
 // ---- compiled model ------------------------------------------------------------------------
 
 /// A GEKKO model compiled to a Rust evaluation tape.
-#[pyclass(module = "gekko_rust._native", name = "CompiledModel", frozen)]
+#[pyclass(module = "chameleon._native", name = "CompiledModel", frozen)]
 pub struct PyCompiledModel {
     diff: DiffModel,
     x0: Vec<f64>,
@@ -1025,6 +1055,8 @@ pub struct PyCompiledModel {
     dmc: crate::lower::DmcSolverSettings,
     /// Higher-order step method, third-order source and gate from `m.solver_options`.
     higher_order: HigherOrderSettings,
+    /// Algorithm and active-set settings from `m.solver_options`.
+    active_set: ActiveSetSettings,
     /// Remarks of the transcription (a tie dropped because both sides are one copy).
     notes: Vec<String>,
     /// Original GEKKO IMODE (1..=9).
@@ -1478,14 +1510,18 @@ impl PyCompiledModel {
             mu: 0.0,
             solve_time: started.elapsed().as_secs_f64(),
             domain_guards: 0,
+            eliminated_intermediates: 0,
             halley_attempted: 0,
             halley_accepted: 0,
+            algorithm: "filter".to_string(),
+            active_set_strategy: "hybrid".to_string(),
             hessian_approximation: "exact".to_string(),
             step_method: "newton".to_string(),
             third_order: "exact".to_string(),
             released_equations: Vec::new(),
             log: Vec::new(),
             reduction_stats: None,
+            active_set_stats: None,
             integrator: Some(info.into_any().unbind()),
             costates: None,
             minlp: None,
@@ -1874,6 +1910,19 @@ impl PyCompiledModel {
         self.diff.jacobian_pattern().coordinates()
     }
 
+    /// True when the constraint Jacobian uses CPR column-colored forward mode (chosen
+    /// automatically when shared intermediates make forward coloring cheaper than row-reverse).
+    #[getter]
+    fn jacobian_uses_forward_coloring(&self) -> bool {
+        self.diff.jacobian_uses_forward_coloring()
+    }
+
+    /// Number of CPR column colors for the constraint Jacobian.
+    #[getter]
+    fn jacobian_colors(&self) -> usize {
+        self.diff.jacobian_colors()
+    }
+
     /// Constraint Jacobian values in the order of `jacobian_structure()`.
     #[pyo3(signature = (x=None, p=None))]
     fn evaluate_jacobian(
@@ -1889,6 +1938,32 @@ impl PyCompiledModel {
             let mut jac = vec![0.0; self.diff.jacobian_pattern().nnz()];
             self.diff
                 .jacobian_values(&x, &p, &mut ws, &mut c, &mut jac)
+                .map_err(|e| model_error_to_py(py, &e))?;
+            Ok(jac)
+        })
+    }
+
+    /// Sparsity of the intermediate Jacobian `dw/dx` as `(rows, cols)` in stable nonzero order.
+    fn intermediate_jacobian_structure(&self) -> (Vec<u32>, Vec<u32>) {
+        self.diff.intermediate_jacobian_pattern().coordinates()
+    }
+
+    /// Exact total sensitivities `dw/dx` of all named intermediates in the order of
+    /// `intermediate_jacobian_structure()`.
+    #[pyo3(signature = (x=None, p=None))]
+    fn evaluate_intermediate_jacobian(
+        &self,
+        py: Python<'_>,
+        x: Option<Vec<f64>>,
+        p: Option<Vec<f64>>,
+    ) -> PyResult<Vec<f64>> {
+        guarded(|| {
+            let (x, p) = self.point(x, p);
+            let mut ws = self.diff.workspace();
+            let mut w = vec![0.0; self.diff.compiled().model().intermediates.len()];
+            let mut jac = vec![0.0; self.diff.intermediate_jacobian_pattern().nnz()];
+            self.diff
+                .intermediate_jacobian_values(&x, &p, &mut ws, &mut w, &mut jac)
                 .map_err(|e| model_error_to_py(py, &e))?;
             Ok(jac)
         })
@@ -2025,7 +2100,7 @@ impl PyCompiledModel {
         max_iter=250,
         max_time=1e20,
         log=true,
-        algorithm="filter",
+        algorithm=None,
         linear_solver="auto",
         mu_strategy="adaptive",
         hessian_approximation=None,
@@ -2036,7 +2111,17 @@ impl PyCompiledModel {
         higher_order_gate=None,
         higher_order_tol=None,
         higher_order_ratio=None,
-        higher_order_warmup=None
+        higher_order_warmup=None,
+        active_set_strategy=None,
+        active_set_max_minor=None,
+        active_set_tol=None,
+        active_set_drop_tol=None,
+        active_set_soc=None,
+        semi_active_active_tol=None,
+        semi_active_inactive_tol=None,
+        semi_active_enter_tol=None,
+        semi_active_max_switches=None,
+        semi_active_init_inactive=None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn solve<'py>(
@@ -2048,7 +2133,7 @@ impl PyCompiledModel {
         max_iter: usize,
         max_time: f64,
         log: bool,
-        algorithm: &str,
+        algorithm: Option<&str>,
         linear_solver: &str,
         mu_strategy: &str,
         hessian_approximation: Option<&str>,
@@ -2060,6 +2145,16 @@ impl PyCompiledModel {
         higher_order_tol: Option<f64>,
         higher_order_ratio: Option<f64>,
         higher_order_warmup: Option<usize>,
+        active_set_strategy: Option<&str>,
+        active_set_max_minor: Option<usize>,
+        active_set_tol: Option<f64>,
+        active_set_drop_tol: Option<f64>,
+        active_set_soc: Option<bool>,
+        semi_active_active_tol: Option<f64>,
+        semi_active_inactive_tol: Option<f64>,
+        semi_active_enter_tol: Option<f64>,
+        semi_active_max_switches: Option<usize>,
+        semi_active_init_inactive: Option<bool>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let native = self.solve_native(
             py,
@@ -2081,6 +2176,16 @@ impl PyCompiledModel {
             higher_order_tol,
             higher_order_ratio,
             higher_order_warmup,
+            active_set_strategy,
+            active_set_max_minor,
+            active_set_tol,
+            active_set_drop_tol,
+            active_set_soc,
+            semi_active_active_tol,
+            semi_active_inactive_tol,
+            semi_active_enter_tol,
+            semi_active_max_switches,
+            semi_active_init_inactive,
         )?;
         native.to_dict(py)
     }
@@ -2094,7 +2199,7 @@ impl PyCompiledModel {
         max_iter=250,
         max_time=1e20,
         log=true,
-        algorithm="filter",
+        algorithm=None,
         linear_solver="auto",
         mu_strategy="adaptive",
         hessian_approximation=None,
@@ -2105,7 +2210,17 @@ impl PyCompiledModel {
         higher_order_gate=None,
         higher_order_tol=None,
         higher_order_ratio=None,
-        higher_order_warmup=None
+        higher_order_warmup=None,
+        active_set_strategy=None,
+        active_set_max_minor=None,
+        active_set_tol=None,
+        active_set_drop_tol=None,
+        active_set_soc=None,
+        semi_active_active_tol=None,
+        semi_active_inactive_tol=None,
+        semi_active_enter_tol=None,
+        semi_active_max_switches=None,
+        semi_active_init_inactive=None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn solve_native(
@@ -2117,7 +2232,7 @@ impl PyCompiledModel {
         max_iter: usize,
         max_time: f64,
         log: bool,
-        algorithm: &str,
+        algorithm: Option<&str>,
         linear_solver: &str,
         mu_strategy: &str,
         hessian_approximation: Option<&str>,
@@ -2129,6 +2244,16 @@ impl PyCompiledModel {
         higher_order_tol: Option<f64>,
         higher_order_ratio: Option<f64>,
         higher_order_warmup: Option<usize>,
+        active_set_strategy: Option<&str>,
+        active_set_max_minor: Option<usize>,
+        active_set_tol: Option<f64>,
+        active_set_drop_tol: Option<f64>,
+        active_set_soc: Option<bool>,
+        semi_active_active_tol: Option<f64>,
+        semi_active_inactive_tol: Option<f64>,
+        semi_active_enter_tol: Option<f64>,
+        semi_active_max_switches: Option<usize>,
+        semi_active_init_inactive: Option<bool>,
     ) -> PyResult<PyNativeSolveResult> {
         guarded(|| {
             let x_override = x.is_some();
@@ -2146,14 +2271,93 @@ impl PyCompiledModel {
                 return Err(PyValueError::new_err("tol and max_time must be positive"));
             }
             let algorithm = match algorithm {
-                "filter" => Algorithm::Filter,
-                "interim" => Algorithm::Interim,
-                other => {
+                None => self.active_set.algorithm,
+                Some("filter") => Algorithm::Filter,
+                Some("interim") => Algorithm::Interim,
+                Some("active-set") => Algorithm::ActiveSet,
+                Some("semi-active") => Algorithm::SemiActive,
+                Some(other) => {
                     return Err(PyValueError::new_err(format!(
-                        "algorithm must be 'filter' or 'interim', got {other:?}"
+                        "algorithm must be 'filter', 'interim', 'active-set' or 'semi-active', got {other:?}"
                     )))
                 }
             };
+            let mut active_set_opts = self.active_set.options.clone();
+            if let Some(st) = active_set_strategy {
+                active_set_opts.strategy = match st {
+                    "hybrid" => ActiveSetStrategy::Hybrid,
+                    "classic" => ActiveSetStrategy::Classic,
+                    "pdas" => ActiveSetStrategy::Pdas,
+                    other => {
+                        return Err(PyValueError::new_err(format!(
+                        "active_set_strategy must be 'hybrid', 'classic' or 'pdas', got {other:?}"
+                    )))
+                    }
+                };
+            }
+            if let Some(mm) = active_set_max_minor {
+                if mm == 0 {
+                    return Err(PyValueError::new_err(
+                        "active_set_max_minor must be a whole number >= 1",
+                    ));
+                }
+                active_set_opts.max_minor_iter = mm;
+            }
+            if let Some(at) = active_set_tol {
+                if !at.is_finite() || at <= 0.0 {
+                    return Err(PyValueError::new_err(
+                        "active_set_tol must be a positive number",
+                    ));
+                }
+                active_set_opts.active_tol = at;
+            }
+            if let Some(dt) = active_set_drop_tol {
+                if !dt.is_finite() || dt < 0.0 {
+                    return Err(PyValueError::new_err(
+                        "active_set_drop_tol must be a non-negative number",
+                    ));
+                }
+                active_set_opts.drop_tol = dt;
+            }
+            if let Some(soc) = active_set_soc {
+                active_set_opts.soc = soc;
+            }
+            let mut semi_active_opts = self.active_set.semi_active.clone();
+            if let Some(at) = semi_active_active_tol {
+                if !at.is_finite() || at <= 0.0 {
+                    return Err(PyValueError::new_err(
+                        "semi_active_active_tol must be a positive number",
+                    ));
+                }
+                semi_active_opts.active_tol = at;
+            }
+            if let Some(it) = semi_active_inactive_tol {
+                if !it.is_finite() || it <= 0.0 {
+                    return Err(PyValueError::new_err(
+                        "semi_active_inactive_tol must be a positive number",
+                    ));
+                }
+                semi_active_opts.inactive_tol = it;
+            }
+            if let Some(et) = semi_active_enter_tol {
+                if !et.is_finite() || et <= 0.0 {
+                    return Err(PyValueError::new_err(
+                        "semi_active_enter_tol must be a positive number",
+                    ));
+                }
+                semi_active_opts.enter_tol = et;
+            }
+            if let Some(ms) = semi_active_max_switches {
+                if ms == 0 {
+                    return Err(PyValueError::new_err(
+                        "semi_active_max_switches must be a whole number >= 1",
+                    ));
+                }
+                semi_active_opts.max_switches = ms;
+            }
+            if let Some(ii) = semi_active_init_inactive {
+                semi_active_opts.init_inactive = ii;
+            }
             let linear_solver = match linear_solver {
                 "auto" => LinearSolver::Auto,
                 "dense" => LinearSolver::Dense,
@@ -2322,6 +2526,7 @@ impl PyCompiledModel {
                 domain_guard: self.dmc.domain_guard,
                 domain_guard_options: self.dmc.domain_guard_options,
                 reduction_options: self.dmc.model_reduce,
+                elimination_options: self.dmc.elimination_options,
                 warm_start_mu: self.dmc.warm_start_mu,
                 warm_start: if x_override {
                     None
@@ -2332,6 +2537,8 @@ impl PyCompiledModel {
                 step_method,
                 third_order,
                 higher_order_gate,
+                active_set: active_set_opts,
+                semi_active: semi_active_opts,
             };
             let mut stats = None;
             let mut costates: Vec<Vec<f64>> = Vec::new();
@@ -2416,6 +2623,31 @@ impl PyCompiledModel {
                 ThirdOrderSource::SchnabelFrank { .. } => "schnabel-frank",
                 ThirdOrderSource::FiniteDifference => "fd",
             };
+            let algo_label = match opts.algorithm {
+                Algorithm::Filter => "filter",
+                Algorithm::Interim => "interim",
+                Algorithm::ActiveSet => "active-set",
+                Algorithm::SemiActive => "semi-active",
+            };
+            let as_strat_label = match opts.active_set.strategy {
+                ActiveSetStrategy::Hybrid => "hybrid",
+                ActiveSetStrategy::Classic => "classic",
+                ActiveSetStrategy::Pdas => "pdas",
+            };
+            let as_dict = PyDict::new(py);
+            as_dict.set_item("minor_iterations", r.active_set_stats.minor_iterations)?;
+            as_dict.set_item(
+                "working_set_changes",
+                r.active_set_stats.working_set_changes,
+            )?;
+            as_dict.set_item("active_constraints", r.active_set_stats.active_constraints)?;
+            as_dict.set_item(
+                "semi_active_constraints",
+                r.active_set_stats.semi_active_constraints,
+            )?;
+            as_dict.set_item("symbolic_rebuilds", r.active_set_stats.symbolic_rebuilds)?;
+            as_dict.set_item("factorizations", r.active_set_stats.factorizations)?;
+            let active_set_stats = Some(as_dict.into_any().unbind());
             let reduction_stats = Some(self.reduction_stats(py)?.into_any().unbind());
             let minlp_py = if let Some(st) = minlp {
                 let info = PyDict::new(py);
@@ -2500,14 +2732,18 @@ impl PyCompiledModel {
                 mu: r.mu,
                 solve_time: r.solve_time,
                 domain_guards: r.domain_guards,
+                eliminated_intermediates: r.eliminated_intermediates,
                 halley_attempted: r.halley_stats.attempted,
                 halley_accepted: r.halley_stats.accepted,
+                algorithm: algo_label.to_string(),
+                active_set_strategy: as_strat_label.to_string(),
                 hessian_approximation: hess_label.to_string(),
                 step_method: step_label.to_string(),
                 third_order: third_label.to_string(),
                 released_equations: r.released_equations,
                 log: r.log,
                 reduction_stats,
+                active_set_stats,
                 integrator: integrator_py,
                 costates: costates_py,
                 minlp: minlp_py,
@@ -2519,7 +2755,7 @@ impl PyCompiledModel {
     fn __repr__(&self) -> String {
         let m = self.diff.compiled().model();
         format!(
-            "<gekko_rust.CompiledModel: {} variables, {} parameters, {} constraints, {} objective terms, tape {}>",
+            "<chameleon.CompiledModel: {} variables, {} parameters, {} constraints, {} objective terms, tape {}>",
             m.variables.len(),
             m.parameters.len(),
             m.constraints.len(),
@@ -2553,6 +2789,7 @@ fn compile_raw(
             };
         }
         let higher_order = higher_order_settings(&raw);
+        let active_set = active_set_settings(&raw);
         let purpose = self::purpose(purpose)?;
         // IMODE 8 and 9 build the IMODE 5 and 6 problems on the grid points (NODES = 2) and
         // solve them by shooting (shooting.md §5, A-36).
@@ -3067,6 +3304,7 @@ fn compile_raw(
             hessian_approximation,
             dmc,
             higher_order,
+            active_set,
             notes,
             imode: shoot_imode,
             cv_type,
@@ -3405,7 +3643,8 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("RAW_SCHEMA_VERSION", RAW_SCHEMA_VERSION)?;
     m.add("IR_SCHEMA_VERSION", gekko_rs_core::IR_SCHEMA_VERSION)?;
     m.add("STATE_SCHEMA_VERSION", gekko_rs_core::STATE_SCHEMA_VERSION)?;
-    m.add("GekkoRustError", py.get_type::<GekkoRustError>())?;
+    m.add("ChameleonError", py.get_type::<ChameleonError>())?;
+    m.add("GekkoRustError", py.get_type::<ChameleonError>())?;
     m.add("ModelError", py.get_type::<ModelError>())?;
     m.add("ParseError", py.get_type::<ParseError>())?;
     m.add(

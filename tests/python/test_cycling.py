@@ -8,16 +8,13 @@ equivalent single solve. Every test runs under ``isolated_solve`` (contracts §1
 import numpy as np
 import pytest
 
-gekko = pytest.importorskip("gekko")
-gekko_rust = pytest.importorskip("gekko_rust")
-from gekko import GEKKO  # noqa: E402
+import chameleon
+from chameleon import GEKKO
 
 
 @pytest.fixture
 def ext():
-    gekko_rust.install_extension()
     yield
-    gekko_rust.uninstall_extension()
 
 
 def _decay(m):
@@ -291,8 +288,8 @@ def test_meas_rejected_where_unspecified(isolated_solve, ext, imode, cls, featur
     x = m.Var()
     m.Equation(x == e)
     m.options.IMODE = imode
-    with pytest.raises(gekko_rust.ModelError) as ei:
-        gekko_rust.solve(m, disp=False)
+    with pytest.raises(chameleon.ModelError) as ei:
+        chameleon.solve(m, disp=False)
     assert feature in [d["feature"] for d in ei.value.diagnostics]
     isolated_solve.assert_clean(m)
 
@@ -306,7 +303,7 @@ def test_square_simulation_stops_when_feasible(isolated_solve):
     m.options.NODES = 3
     x = m.Var(value=1.0)
     m.Equation(x.dt() == -0.5 * x)
-    res = gekko_rust.solve(m, disp=False, linear_solver="dense")
+    res = chameleon.solve(m, disp=False, linear_solver="dense")
     assert res.status == "converged", res.message
     assert res.primal_infeasibility <= 1e-6
     assert x.value[-1] == pytest.approx(np.exp(-1.0), rel=1e-2)

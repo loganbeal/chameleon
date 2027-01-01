@@ -12,11 +12,12 @@ evaluations then reuse an `AdWorkspace` and caller-provided output slices.
 | Function | Output | Method |
 |---|---|---|
 | `objective_gradient` | `f`, `∇f` (n) | reverse sweep |
-| `jacobian_values` | `c`, `J` values in CSR nnz order | reverse sweep per row over that row's sub-graph |
-| `jvp(d)` | `J d` (m) | forward tangent sweep |
+| `jacobian_values` | `c`, `J` values in CSR nnz order | automatic: per-row reverse sweep or CPR column-colored forward sweep (when shared intermediates make forward coloring cheaper) |
+| `intermediate_jacobian_values` | `w`, `dw/dx` values in CSR nnz order | reverse sweep per intermediate row (exact chain rule `(I − L)⁻¹ ∂φ/∂x`) |
+| `jvp(d)` / `intermediate_jvp(d)` | `J d` (m) / `(dw/dx) d` (q) | forward tangent sweep |
 | `vjp(w)` | `Jᵀ w` (n) | reverse sweep seeded with `w` |
 | `hvp(σ, λ, d)` | `∇²L d`, `L = σ f + λᵀ c` | forward-over-reverse (second-order adjoints) |
-| `hessian_values(σ, λ)` | lower triangle of `∇²L` in CSR nnz order | one HVP per color of a distance-2 coloring, direct recovery |
+| `hessian_values(σ, λ)` | lower triangle of `∇²L` in CSR nnz order | one HVP per color of a distance-2 or star coloring, direct recovery |
 
 Derivatives are with respect to `x` only; parameter sensitivities are a later phase (MHE/MPC).
 
@@ -78,12 +79,12 @@ Error bounds: the 4th-order stencil has truncation `O(h⁴|f⁽⁵⁾|)` and rou
 1e-7 tolerance only fails for a wrong rule. Complex-step is not used (SPEC §6.3 allows it only for
 supported analytic implementations; it would need a complex evaluator).
 
-## 5. Known limits (to revisit in Phase 4)
+## 5. Known limits
 
 - Dependency sets are stored per tape slot: memory O(Σ|D(s)|), quadratic for long dense chains.
-- Jacobian rows use per-row sub-graphs; sub-graph lists cost O(Σ row sub-graph sizes), which
-  duplicates shared intermediates across rows. Forward mode with column coloring (CPR) is the
-  alternative for wide shared graphs.
+- Shared intermediates across constraint rows are now handled automatically via CPR column-colored
+  forward-mode Jacobian evaluation when `colors × |live_con_nodes| < Σ |row_nodes|` (see
+  [Explicit intermediates](intermediates.md#24-fundamental-trade-offs-and-solver-design-implications)).
 - Hessian recovery is direct (distance-2 or star); acyclic coloring with substitution can need
   fewer HVPs still and is not implemented.
 - Each Python call allocates a workspace; the Rust API does not.

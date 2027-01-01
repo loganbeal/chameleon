@@ -5,11 +5,11 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-from gekko import GEKKO
 
-import gekko_rust
-from gekko_rust.model_adapter import WARM_START_ATTR, extract
-from gekko_rust.solve import RustSolveResult
+import chameleon
+from chameleon import GEKKO
+from chameleon.model_adapter import WARM_START_ATTR, extract
+from chameleon.solve import RustSolveResult
 
 
 def _mpc_model(n_points: int = 11, nodes: int = 3):
@@ -33,9 +33,9 @@ def _mpc_model(n_points: int = 11, nodes: int = 3):
 
 def test_native_solve_result_is_lazy_and_as_numpy_matches_lists(isolated_solve):
     m, _u, _y, _z = _mpc_model(n_points=11, nodes=3)
-    res = gekko_rust.solve(m, disp=False)
+    res = chameleon.solve(m, disp=False)
     assert res.success
-    assert isinstance(res._native, gekko_rust.NativeSolveResult)
+    assert isinstance(res._native, chameleon.NativeSolveResult)
 
     # Normal solve + write-back + cycle state must NOT eagerly box solver vectors or name tables.
     for key in (
@@ -107,14 +107,14 @@ def test_binary_array_input_roundtrips_identically(isolated_solve):
     assert isinstance(u_bin["value"], bytes)
     assert len(u_bin["value"]) == n_points * 8
 
-    c_plain = gekko_rust._native.compile_raw(raw_plain, "solve")
-    c_bin = gekko_rust._native.compile_raw(raw_bin, "solve")
+    c_plain = chameleon._native.compile_raw(raw_plain, "solve")
+    c_bin = chameleon._native.compile_raw(raw_bin, "solve")
     r_plain = c_plain.solve(tol=1e-8)
     r_bin = c_bin.solve_native(tol=1e-8)
     assert r_plain["success"] and r_bin.success
     np.testing.assert_allclose(r_bin.x, r_plain["x"], rtol=0.0, atol=1e-12)
 
-    res = gekko_rust.solve(m, disp=False)
+    res = chameleon.solve(m, disp=False)
     assert res.success
     assert len(y.value) == n_points
     isolated_solve.assert_clean(m)
@@ -122,11 +122,11 @@ def test_binary_array_input_roundtrips_identically(isolated_solve):
 
 def test_native_warm_start_cycles_and_persists_without_boxing(isolated_solve, tmp_path):
     m1, u1, y1, _ = _mpc_model(n_points=11, nodes=3)
-    res1 = gekko_rust.solve(m1, disp=False)
+    res1 = chameleon.solve(m1, disp=False)
     assert res1.success
 
     warm = m1.__dict__[WARM_START_ATTR]
-    assert isinstance(warm, gekko_rust.NativeWarmStart)
+    assert isinstance(warm, chameleon.NativeWarmStart)
     assert warm.n_vars == len(res1.x)
     assert warm.n_cons == len(res1.lambda_)
     assert warm.mu is not None
@@ -137,26 +137,26 @@ def test_native_warm_start_cycles_and_persists_without_boxing(isolated_solve, tm
     paths = []
     for ext, fmt in ((".gkstate", "binary"), (".json", "json")):
         path = tmp_path / f"mpc{ext}"
-        gekko_rust.save_state(m1, path=path, fmt=fmt)
+        chameleon.save_state(m1, path=path, fmt=fmt)
         paths.append(path)
 
     # Advance m1 in-memory as the exact reference for cycle 2.
     y1.MEAS = meas_next
-    res1_c2 = gekko_rust.solve(m1, disp=False)
+    res1_c2 = chameleon.solve(m1, disp=False)
     assert res1_c2.success
 
     for path in paths:
         m2, u2, y2, _ = _mpc_model(n_points=11, nodes=3)
-        loaded = gekko_rust.load_state(m2, path=path)
+        loaded = chameleon.load_state(m2, path=path)
         assert loaded is True
         warm2 = m2.__dict__[WARM_START_ATTR]
-        assert isinstance(warm2, gekko_rust.NativeWarmStart)
+        assert isinstance(warm2, chameleon.NativeWarmStart)
         assert warm2.n_vars == warm.n_vars
         assert warm2.n_cons == warm.n_cons
         assert warm2.mu == pytest.approx(warm.mu, rel=1e-12)
 
         y2.MEAS = meas_next
-        res2 = gekko_rust.solve(m2, disp=False)
+        res2 = chameleon.solve(m2, disp=False)
         assert res2.success
         assert u2.NEWVAL == pytest.approx(u1.NEWVAL, rel=1e-10, abs=1e-10)
         assert res2.iterations == res1_c2.iterations
@@ -167,7 +167,7 @@ def test_native_warm_start_cycles_and_persists_without_boxing(isolated_solve, tm
 def test_legacy_dict_report_remains_compatible(isolated_solve):
     m, _u, _y, _z = _mpc_model(n_points=6, nodes=2)
     raw = extract(m)
-    compiled = gekko_rust._native.compile_raw(raw, "solve")
+    compiled = chameleon._native.compile_raw(raw, "solve")
     report_dict = compiled.solve(tol=1e-6)
     res = RustSolveResult(report_dict, compiled, compiled.parameter_values, {"algorithm": "filter"})
     assert res._native is None

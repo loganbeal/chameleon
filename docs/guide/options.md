@@ -68,7 +68,7 @@ is rejected: `InvalidModel: must be a number, got "6" [m.options.IMODE]`. Option
 | `MAX_ITER` (250) | Honoured | Iteration limit of the interior-point method. Reaching it is a failure (`status` `"max_iterations"`, see [section 2](#2-output-options-written-after-a-solve)). Must be a non-negative whole number: `ModelError: MAX_ITER must be a non-negative integer, got 2.5`. |
 | `MAX_TIME` (1e20) | Honoured | Wall-clock limit in seconds, checked once per iteration. Reaching it is a failure (`status` `"time_limit"`). Must be positive: `ModelError: MAX_TIME must be positive, got 0.0`. With `COLDSTART = 2` the limit covers the whole interval-by-interval start. |
 | `SCALING` (1) | Ignored | The solver scales the objective internally; variables and constraints are not scaled, so scale badly conditioned models yourself. |
-| `REDUCE` (0) | Ignored | Legacy presolve option (no effect). Provably equivalent mathematical tape reductions (identities, strength reductions, commutative CSE and dead-slot compaction) run automatically during compilation and can be toggled with `"model_reduce on|off"` in `m.solver_options`; see [Reliability and model manipulations](reliability-and-reductions.md#4-mathematical-tape-reductions). |
+| `REDUCE` (0) | Honoured | Sets the maximum number of structural explicit-equation-to-intermediate elimination passes (`0` = off; `k >= 1` eliminates unbounded explicit algebraic equalities `s_k v_k + R(x) = c` into explicit intermediates solved forward outside the Newton step, with exact full-space primal and dual recovery; overridden by `intermediate_elimination` in `m.solver_options`). Separate mathematical tape reductions (identities, strength reductions, CSE, DCE) run automatically during compilation and are controlled by `"model_reduce on|off"`. See [Explicit intermediates](../numerical/intermediates.md). |
 | `SEQUENTIAL` (0) | Ignored | IMODE 1 to 6 are always solved simultaneously. The sequential methods are the separate IMODE 7 to 9. |
 | `DIAGLEVEL` (0) | Ignored | External diagnostic files are not written. Use `disp=True` and `m._rust_result` instead. |
 
@@ -281,18 +281,31 @@ by `gekko_rust.check(m)` with its default purpose.
 | `domain_guard <mode>` | `on`, `off`, `1`, `0`, `true`, `false` | `on` | Automatically protects `log`, `log10`, `sqrt`, `asin`, `acos`, fractional/variable `pow`, and `exp`/`sinh`/`cosh` overflow by tightening free variable bounds or inserting deduplicated bounded auxiliary guard variables. Pass `domain_guard off` to disable. See [Reliability and model manipulations](reliability-and-reductions.md#3-numerical-domain-protection). |
 | `sqrt_reformulation <mode>` | `guard`, `smooth` | `guard` | `guard`: keeps `sqrt(g)` with `g >= 0`. `smooth`: replaces `sqrt(expr)` with `s >= 0` and smooth polynomial equality `s^2 - expr = 0` to eliminate the `sqrt'(0) = +inf` derivative singularity. |
 | `model_reduce <mode>` | `on`, `off`, `1`, `0`, `true`, `false` | `on` | Enables or disables provably equivalent mathematical tape reductions (zero/one/sign identities, linear merging, constant reassociation, power/division strength reductions, function identities, commutative CSE and dead-slot compaction). Pass `model_reduce off` to emit the raw unreduced tape. See [Reliability and model manipulations](reliability-and-reductions.md#4-mathematical-tape-reductions). |
+| `intermediate_elimination <mode>` | `off`, `0`, `false`, `on`, `true`, or whole number `>= 1` | `off` (unless `m.options.REDUCE >= 1`) | Automatically eliminates unbounded explicit algebraic equalities `s_k v_k + R(x) = c` into explicit intermediates solved forward outside the Newton step, with exact total AD chain rule and exact full-space multiplier recovery (`on` runs up to 3 passes; an integer sets the pass count, capped at 20). Overrides `m.options.REDUCE`. See [Explicit intermediates](../numerical/intermediates.md). |
+| `intermediate_max_vars N` | whole number `>= 1` | `16` | Fill-in guard for `intermediate_elimination` / `REDUCE`: skip eliminating an explicit equation whose RHS depends on more than `N` distinct variables. |
 | `tier_strategy <mode>` | `auto`, `iterative-release`, `lexicographic`, `exact-penalty` | `auto` | Strategy used when the model has prioritized constraints (`m.Equation(..., tier=k)` or `cv.TIER = k`). `auto` / `iterative-release` tries the hard solve first and releases tiers top-down only on failure; `lexicographic` cascades bottom-up from Tier 1; `exact-penalty` uses one augmented NLP with geometrically separated weights. |
 | `equation_give_up <policy>` | `off`, `0`, `false`, `inequalities`, `equations`, `on`, `1`, `true`, `all` | `off` | Automatic conflict-directed fallback when un-tiered constraints are infeasible. `inequalities` releases violated user/control inequalities; `equations` / `on` also allows user algebraic equalities (keeping ODE dynamics hard); `all` also allows ODE dynamics as a last resort. Domain guards, collocation equations, and `DMAX` move limits are never released. |
 | `control_horizon M` | whole number >= 1 | none (full horizon) | DMC control horizon applied to piecewise MVs in IMODE 6: MVs move for the first `M` steps and are held constant thereafter by sharing variables. |
 | `move_blocking b1,b2,...` | comma-separated positive integers | none | Non-uniform DMC move-blocking schedule in IMODE 6 (for example `move_blocking 1,1,2,4`). |
 | `warm_start_mu x` | positive finite number | none (cold start `0.1`) | Initial barrier parameter `μ₀` (and small initial bound push `1e-9`) for fast receding-horizon warm-started MPC cycles. |
-| `step_method <mode>` | `halley-shamanskii`, `halley`, `chebyshev`, `full-halley`, `newton` | `halley-shamanskii` | Rust only. Step rule of the filter interior-point solver: 4th-order Halley–Shamanskii (`halley-shamanskii`, default — Rational Halley plus one Shamanskii refinement backsolve reusing the Newton KKT factorization), Rational / Subspace Halley (`halley`), 3rd-order Chebyshev corrector (`chebyshev`), Full Matrix / Midpoint Halley (`full-halley`, dedicated midpoint KKT factorization), or classic 2nd-order primal-dual Newton (`newton`). Every candidate step is checked against the filter with automatic fallback to Halley / Newton. See [halley.md](../numerical/halley.md). |
+| `step_method <mode>` | `halley-shamanskii`, `halley`, `chebyshev`, `full-halley`, `newton` | `halley-shamanskii` | Rust only. Step rule of the `filter`, `active-set`, and `semi-active` solvers: 4th-order Halley–Shamanskii (`halley-shamanskii`, default — Rational Halley plus a basin-gated Shamanskii refinement backsolve reusing the Newton/reduced/condensed KKT factorization), Rational / Subspace Halley (`halley`), 3rd-order Chebyshev corrector (`chebyshev`), Full Matrix / Midpoint Halley (`full-halley`, dedicated midpoint KKT factorization in `filter`), or classic 2nd-order Newton (`newton`). Automatically bypasses higher-order work on pure LPs/QPs under non-`always` gates; every candidate step is checked against the filter with automatic fallback. See [halley.md](../numerical/halley.md). |
 | `third_order <source>` | `exact`, `schnabel-frank`, `hosu`, `fd` | `exact` | Rust only. How third-order curvature is obtained for `halley-shamanskii` / `halley` / `chebyshev`: exact directional third-order AD (`exact`, default — automatically switches to first-order-only `schnabel-frank` when `hessian_approximation` is `bfgs` or `limited-memory`), Schnabel–Frank (1984) low-rank tensor model (`schnabel-frank`, zero extra AD sweeps), Welzel (2024) limited-memory PSB Higher-Order Secant Update (`hosu`, requires exact Hessians), or central finite differences (`fd`). `full-halley` requires `exact` Hessians and `exact` midpoint second derivatives. |
 | `third_order_history N` | whole number >= 1 | 5 | Rust only. Rolling history length for `third_order hosu` and `third_order schnabel-frank`. |
-| `higher_order_gate <mode>` | `adaptive`, `always`, `residual`, `ratio` | `adaptive` | Rust only. Heuristic controlling when a higher-order step is attempted: `adaptive` (default — skips heavy regularization `δ_w > 10²`, caps applied relative correction `<= 2.0`, gentle consecutive-rejection backoff), `always` (every eligible iteration once ready), `residual` (unregularized and `E_0 <= higher_order_tol`), or `ratio` (unregularized after `higher_order_warmup` iterations with applied ratio `<= higher_order_ratio`). |
+| `higher_order_gate <mode>` | `adaptive`, `always`, `residual`, `ratio` | `adaptive` | Rust only. Heuristic controlling when a higher-order step is attempted: `adaptive` (default — auto-bypasses LPs/QPs, skips heavy regularization `δ_w > 10²`, caps applied relative correction `<= 2.0`, basin-gates Shamanskii refinement to `δ_w = 0, α_H >= 0.9, r <= 0.5`, gentle rejection backoff), `always` (every eligible iteration once ready, including LPs/QPs), `residual` (non-quadratic, unregularized, `E_0 <= higher_order_tol`), or `ratio` (non-quadratic, unregularized after `higher_order_warmup` iterations with applied ratio `<= higher_order_ratio`). |
 | `higher_order_tol x` | positive number | 1.0 | Rust only. Scaled KKT error threshold for `higher_order_gate residual`. |
 | `higher_order_ratio x` | positive number | 0.5 | Rust only. Applied perturbation ratio bound for `higher_order_gate ratio`. |
 | `higher_order_warmup N` | whole number >= 0 | 1 | Rust only. Minimum local iterations before higher-order steps activate under `higher_order_gate ratio`. |
+| `algorithm <mode>` | `filter`, `interim`, `active-set`, `semi-active` | `filter` | Rust only. Selects the NLP solver algorithm: `filter` (filter interior-point method, default), `interim` (legacy plain IPM), `active-set` (reduced-space filter-SQP active-set solver; see [active-set.md](../numerical/active-set.md)), or `semi-active` (hybrid active/semi-active/inactive primal-dual filter solver with condensed inequality slacks; see [semi-active.md](../numerical/semi-active.md)). |
+| `active_set_strategy <mode>` | `hybrid`, `classic`, `pdas` | `hybrid` | Rust only. Working-set update heuristic for `algorithm active-set`: `hybrid` (batch violated/tied activations + single-pivot refinement with sticky Bland anti-cycling), `classic` (single-pivot primal active-set), or `pdas` (primal-dual active-set with $\Psi$-hysteresis). |
+| `active_set_max_minor N` | whole number >= 1 | 80 | Rust only. Maximum minor QP active-set iterations per major SQP iteration on nonlinear problems. |
+| `active_set_tol x` | positive number | 1e-8 | Rust only. Primal feasibility tolerance for treating a bound or inequality as active. |
+| `active_set_drop_tol x` | positive number | 0.1 | Rust only. Multiplier hysteresis scale used with the $\Psi$ identification measure in `active_set_strategy pdas`. |
+| `active_set_soc <mode>` | `on`, `off`, `1`, `0`, `true`, `false` | `on` | Rust only. Enables second-order correction (SOC) reusing the factored reduced active-set KKT matrix. |
+| `semi_active_active_tol x` | positive number | 1e-3 | Rust only. Primal gap and primal-dual ratio threshold for promoting a semi-active constraint to the exact active set ($\mathcal{S} \to \mathcal{A}$) in `algorithm semi-active`. |
+| `semi_active_inactive_tol x` | positive number | 1e-1 | Rust only. Primal gap threshold for demoting a clearly interior semi-active constraint to the inactive set ($\mathcal{S} \to \mathcal{I}$) in `algorithm semi-active`. |
+| `semi_active_enter_tol x` | positive number | 1e-2 | Rust only. Proximity threshold for pulling an inactive constraint into the semi-active set ($\mathcal{I} \to \mathcal{S}$) and classifying initial inequalities in `algorithm semi-active`. |
+| `semi_active_max_switches N` | whole number >= 1 | 3 | Rust only. Maximum partition switches allowed per individual constraint before locking it in $\mathcal{S}$ to guarantee convergence. |
+| `semi_active_init_inactive <mode>` | `on`, `off`, `1`, `0`, `true`, `false` | `off` | Rust only. Whether far-interior inequality constraints start in $\mathcal{I}$ (omitted from the initial KKT system) in `algorithm semi-active`. When `off` (default), inequalities start in $\mathcal{S}$ with condensed slacks and demote to $\mathcal{I}$ once confirmed interior. |
 | `nlp_starts N` | whole number >= 1 | 1 | Rust only. Solve the model from your start and from N − 1 more points (the middle of each variable's bounds, then fixed-seed points in them; a side without a bound uses your value ± 10·max(1, \|value\|)), and return your start's answer unless another start converges to an objective lower by more than 1e-6·max(1, \|f\|). The answer is still a local optimum. Costs up to N solves; `m.options.ITERATIONS` is the total, `m._rust_result.multistart` lists each start's objective. A model with integer variables refuses N > 1: use `minlp_root_starts`. See [multistart.md](../numerical/multistart.md). |
 
 ### IMODE 1 to 6: integer variables (branch and bound)
@@ -323,7 +336,12 @@ Error texts (all `UnsupportedFeature`, feature `model.solver_options`):
 | `step_method cubic` | `... expected 'newton', 'chebyshev', 'halley', 'halley-shamanskii' or 'full-halley'` |
 | `third_order spsa` | `... expected 'exact', 'hosu', 'schnabel-frank' or 'fd'` |
 | `higher_order_gate never` | `... expected 'always', 'residual', 'ratio' or 'adaptive'` |
-| `domain_guard maybe` / `model_reduce maybe` | `... expected 'on' or 'off'` |
+| `algorithm simplex` | `... expected 'filter', 'interim', 'active-set' or 'semi-active'` |
+| `active_set_strategy greedy` | `... expected 'hybrid', 'classic' or 'pdas'` |
+| `active_set_max_minor 0` / `semi_active_max_switches 0` | `... expected a whole number ≥ 1` |
+| `active_set_tol 0` / `semi_active_active_tol 0` / `semi_active_inactive_tol 0` / `semi_active_enter_tol 0` | `... expected a positive number` |
+| `active_set_drop_tol -1` | `... expected a non-negative number` |
+| `active_set_soc maybe` / `semi_active_init_inactive maybe` / `domain_guard maybe` / `model_reduce maybe` | `... expected 'on' or 'off'` |
 | `sqrt_reformulation cubic` | `... expected 'guard' or 'smooth'` |
 | `tier_strategy greedy` | `... expected 'auto', 'iterative-release', 'lexicographic' or 'exact-penalty'` |
 | `equation_give_up random` | `... expected 'off', 'inequalities', 'equations', 'on' or 'all'` |
@@ -390,7 +408,7 @@ gekko_rust.solve(
     m,
     disp=True,
     debug=1,
-    algorithm="filter",
+    algorithm=None,
     linear_solver="auto",
     mu_strategy="adaptive",
     hessian_approximation=None,
@@ -402,6 +420,16 @@ gekko_rust.solve(
     higher_order_tol=None,
     higher_order_ratio=None,
     higher_order_warmup=None,
+    active_set_strategy=None,
+    active_set_max_minor=None,
+    active_set_tol=None,
+    active_set_drop_tol=None,
+    active_set_soc=None,
+    semi_active_active_tol=None,
+    semi_active_inactive_tol=None,
+    semi_active_enter_tol=None,
+    semi_active_max_switches=None,
+    semi_active_init_inactive=None,
 )
 ```
 
@@ -414,10 +442,10 @@ stored as `m._rust_result`.
 | `m` | a `GEKKO` model | The model. Its GEKKO version must be 1.3.3, else `UnsupportedGekkoVersion` (set `GEKKO_RUST_ALLOW_UNTESTED_GEKKO=1` to try another version, unsupported). |
 | `disp` | `True` (default), `False` | Print the iteration log and a summary. The final line is ` Successful solution (gekko_rust)` on success. |
 | `debug` | 1 (default), 0 | With 1 or more, a failed solve raises `SolveError`. With 0 it does not; check `m.options.APPSTATUS` or `m._rust_result.success`. Errors before solving (`ModelError`) are raised regardless. |
-| `algorithm` | `"filter"` (default), `"interim"` | `"filter"`: the robust interior-point method with filter line search, feasibility restoration and inertia correction; this is what `m.solve()` uses, and the only one with the IMODE 4 sequential retry. `"interim"`: the earlier plain method, kept as an independent check. Anything else: `ValueError: algorithm must be 'filter' or 'interim', got 'newton'`. |
+| `algorithm` | `None` (default), `"filter"`, `"interim"`, `"active-set"`, `"semi-active"` | Overrides `m.solver_options` (`None` honours `m.solver_options`, default `"filter"`). `"filter"`: the robust interior-point method with filter line search, feasibility restoration and inertia correction; `"active-set"`: reduced-space filter-SQP active-set solver (see [active-set.md](../numerical/active-set.md)); `"semi-active"`: hybrid active/semi-active/inactive primal-dual filter solver with condensed slacks (see [semi-active.md](../numerical/semi-active.md)); `"interim"`: the earlier plain IPM kept as an independent check. Anything else raises `ValueError`. |
 | `linear_solver` | `"auto"` (default), `"dense"`, `"sparse"`, `"sparse-static"` | Linear algebra of the Newton steps. `"auto"`: dense when `n + m <= 50`, sparse above. `"dense"`: dense factorization. `"sparse"`: sparse LDL^T with a threshold-pivoting fallback for zero and small pivots (ADR-0016). `"sparse-static"`: the sparse factorization without pivoting. Anything else: `ValueError: linear_solver must be 'auto', 'dense', 'sparse' or 'sparse-static', got 'ma57'`. |
-| `mu_strategy` | `"adaptive"` (default), `"adaptive-quality-function"`, `"monotone"` | Barrier parameter update strategy of the filter method (see [filter-line-search.md](../numerical/filter-line-search.md#21-barrier-parameter-update)). Anything else raises `ValueError`. |
-| `hessian_approximation` | `None` (default), `"exact"`, `"limited-memory"`, `"bfgs"` | Overrides `m.solver_options` for the Lagrangian Hessian approximation of the filter method (`None` honours `m.solver_options`, default `"exact"`). Anything else raises `ValueError`. |
+| `mu_strategy` | `"adaptive"` (default), `"adaptive-quality-function"`, `"monotone"` | Barrier parameter update strategy of the filter and semi-active methods (see [filter-line-search.md](../numerical/filter-line-search.md#21-barrier-parameter-update)). Anything else raises `ValueError`. |
+| `hessian_approximation` | `None` (default), `"exact"`, `"limited-memory"`, `"bfgs"` | Overrides `m.solver_options` for the Lagrangian Hessian approximation of the filter, active-set, and semi-active methods (`None` honours `m.solver_options`, default `"exact"`). Anything else raises `ValueError`. |
 | `limited_memory_max_history` | `None` (default), whole number >= 1 | Overrides the L-BFGS curvature history length (default 6). Values `< 1` raise `ValueError`. |
 | `step_method` | `None` (default), `"halley-shamanskii"`, `"halley"`, `"chebyshev"`, `"full-halley"`, `"newton"` | Overrides `m.solver_options` for the filter method's step rule (`None` honours `m.solver_options`, default `"halley-shamanskii"`). Incompatible combinations (such as explicitly passing `algorithm="interim"` with a higher-order step, or `step_method="full-halley"` with non-exact Hessians or non-`"exact"` `third_order`) raise `UnsupportedFeatureError` before solving. |
 | `third_order` | `None` (default), `"exact"`, `"schnabel-frank"`, `"hosu"`, `"fd"` | Overrides `m.solver_options` for the third-order derivative source (default `"exact"`; automatically resolves to `"schnabel-frank"` when `third_order=None` and `hessian_approximation` is `"bfgs"` or `"limited-memory"`). |
@@ -426,8 +454,18 @@ stored as `m._rust_result`.
 | `higher_order_tol` | `None` (default), positive float | Overrides the scaled KKT residual threshold for `"residual"` gating (default `1.0`). |
 | `higher_order_ratio` | `None` (default), positive float | Overrides the applied correction-ratio cap for `"ratio"` gating (default `0.5`). |
 | `higher_order_warmup` | `None` (default), whole number >= 0 | Overrides the local warmup iteration count for `"ratio"` gating (default `1`). |
+| `active_set_strategy` | `None` (default), `"hybrid"`, `"classic"`, `"pdas"` | Overrides `m.solver_options` for the active-set working-set update strategy (default `"hybrid"`). |
+| `active_set_max_minor` | `None` (default), whole number >= 1 | Overrides the per-major-iteration minor QP iteration budget (default `80`). |
+| `active_set_tol` | `None` (default), positive float | Overrides the primal active-set tolerance (default `1e-8`). |
+| `active_set_drop_tol` | `None` (default), positive float | Overrides the $\Psi$ dual drop hysteresis factor (default `0.1`). |
+| `active_set_soc` | `None` (default), `bool` | Overrides whether second-order correction is enabled for `algorithm="active-set"` (default `True`). |
+| `semi_active_active_tol` | `None` (default), positive float | Overrides the $\mathcal{S} \to \mathcal{A}$ promotion tolerance for `algorithm="semi-active"` (default `1e-3`). |
+| `semi_active_inactive_tol` | `None` (default), positive float | Overrides the $\mathcal{S} \to \mathcal{I}$ demotion gap tolerance for `algorithm="semi-active"` (default `1e-1`). |
+| `semi_active_enter_tol` | `None` (default), positive float | Overrides the $\mathcal{I} \to \mathcal{S}$ entry threshold for `algorithm="semi-active"` (default `1e-2`). |
+| `semi_active_max_switches` | `None` (default), whole number >= 1 | Overrides the per-constraint partition switch cap before locking in $\mathcal{S}$ (default `3`). |
+| `semi_active_init_inactive` | `None` (default), `bool` | Overrides whether far-interior inequalities start in $\mathcal{I}$ (default `False`). |
 
-`m.solve()` always uses the defaults (`filter`, `auto`, `adaptive` barrier update, `halley-shamanskii` + `exact` + `adaptive` gate, and whatever `m.solver_options` sets for the Hessian and higher-order step options). Higher-order acceptance statistics are exposed on `m._rust_result.halley_attempted` and `m._rust_result.halley_accepted`. Tolerance, iteration and time limits are
+`m.solve()` always uses the defaults (`filter`, `auto`, `adaptive` barrier update, `halley-shamanskii` + `exact` + `adaptive` gate, and whatever `m.solver_options` sets for `algorithm`, active-set, semi-active, Hessian, and higher-order step options). Higher-order acceptance statistics are exposed on `m._rust_result.halley_attempted` and `m._rust_result.halley_accepted`; active-set and semi-active statistics are exposed on `m._rust_result.active_set_stats`. Tolerance, iteration and time limits are
 taken from `m.options` as in [section 1](#1-global-options-moptions). `gekko_rust.solver_options(m)`
 returns the settings that will be used, as `{"tol": ..., "max_iter": ..., "max_time": ...}`.
 In IMODE 7 (integration, no NLP) `algorithm` and `linear_solver` have no effect.

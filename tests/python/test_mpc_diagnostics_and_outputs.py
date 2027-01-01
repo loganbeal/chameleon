@@ -16,16 +16,13 @@ import math
 import numpy as np
 import pytest
 
-gekko = pytest.importorskip("gekko")
-gekko_rust = pytest.importorskip("gekko_rust")
-from gekko import GEKKO  # noqa: E402
+import chameleon  # noqa: F401
+from chameleon import GEKKO
 
 
 @pytest.fixture
 def ext():
-    gekko_rust.install_extension()
     yield
-    gekko_rust.uninstall_extension()
 
 
 def test_fractional_fstatus_blends_mv_and_fv_measurements(isolated_solve, ext):

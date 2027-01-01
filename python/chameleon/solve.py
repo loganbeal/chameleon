@@ -21,7 +21,7 @@ from time import perf_counter
 from typing import Any
 
 from . import _native
-from ._native import GekkoRustError, ModelError
+from ._native import ChameleonError, ModelError
 from .model_adapter import (
     BIAS_WARNED_ATTR,
     CV_SET_POINTS_ATTR,
@@ -46,10 +46,10 @@ LOG_COLUMNS = (
 )
 
 
-class SolveError(GekkoRustError):
+class SolveError(ChameleonError):
     """The Rust solver did not converge (raised by :func:`solve` when ``debug >= 1``).
 
-    The full diagnostics are in ``.result`` (and in ``m._rust_result``).
+    The full diagnostics are in ``.result`` (and in ``m._chameleon_result`` / ``m._rust_result``).
     """
 
     def __init__(self, message: str, result: RustSolveResult):
@@ -58,7 +58,7 @@ class SolveError(GekkoRustError):
 
 
 class RustSolveResult:
-    """Diagnostics of one Rust solve, attached to the model as ``m._rust_result``.
+    """Diagnostics of one Rust solve, attached to the model as ``m._chameleon_result`` / ``m._rust_result``.
 
     Attributes: ``status``, ``success``, ``message``, ``objective``, ``iterations``,
     ``solve_time``, ``primal_infeasibility``, ``dual_infeasibility``, ``complementarity``,
@@ -93,6 +93,7 @@ class RustSolveResult:
             self.scaled_error: float = report.scaled_error
             self.mu: float = float(report.mu)
             self.domain_guards: int = int(report.domain_guards)
+            self.eliminated_intermediates: int = int(report.eliminated_intermediates)
             self.intermediates_error: str | None = report.intermediates_error
             self.halley_attempted: int = int(report.halley_attempted)
             self.halley_accepted: int = int(report.halley_accepted)
@@ -113,6 +114,7 @@ class RustSolveResult:
             self.scaled_error = report["scaled_error"]
             self.mu = float(report.get("mu", 0.0))
             self.domain_guards = int(report.get("domain_guards", 0))
+            self.eliminated_intermediates = int(report.get("eliminated_intermediates", 0))
             self.intermediates_error = report.get("intermediates_error")
             self.halley_attempted = int(report.get("halley_attempted", 0))
             self.halley_accepted = int(report.get("halley_accepted", 0))
@@ -122,6 +124,7 @@ class RustSolveResult:
             self.multistart = report.get("multistart")
             self._cache["released_equations"] = list(report.get("released_equations", []))
             self._cache["reduction_stats"] = dict(report.get("reduction_stats", {}))
+            self._cache["active_set_stats"] = dict(report.get("active_set_stats", {}))
             self._cache["x"] = list(report["x"])
             self._cache["parameters"] = (
                 list(p) if p is not None else list(compiled.parameter_values)
@@ -164,6 +167,14 @@ class RustSolveResult:
         if val is None:
             val = dict(self._native.reduction_stats)
             self._cache["reduction_stats"] = val
+        return val
+
+    @property
+    def active_set_stats(self) -> dict:
+        val = self._cache.get("active_set_stats")
+        if val is None:
+            val = dict(self._native.active_set_stats)
+            self._cache["active_set_stats"] = val
         return val
 
     @property
@@ -632,6 +643,9 @@ class RustSolveResult:
         )
 
 
+SolveResult = RustSolveResult
+
+
 def _option_number(opts: dict, name: str, default: float) -> float:
     v = opts.get(name)
     if v is None:
@@ -667,7 +681,7 @@ def solver_options(m: Any) -> dict:
 def _print_log(res: RustSolveResult, compiled: Any) -> None:
     n_free = compiled.num_variables
     print("-" * 74)
-    print(f" gekko_rust: Rust interior-point solver ({res.options['algorithm']} method, ADR-0007)")
+    print(f" chameleon: Rust interior-point solver ({res.options['algorithm']} method)")
     print(f" Variables: {n_free}   Constraints: {compiled.num_constraints}")
     hess = res.options.get("hessian_approximation", "exact")
     hess_note = f" hessian={hess}" if hess != "exact" else ""
@@ -896,7 +910,7 @@ def _warn_cv_option_mismatches(raw: dict) -> None:
             if ignored:
                 joined = ", ".join(ignored)
                 warnings.warn(
-                    f"gekko_rust: CV '{name}' sets {joined}, which is ignored when "
+                    f"chameleon: CV '{name}' sets {joined}, which is ignored when "
                     "m.options.CV_TYPE=1 (1-norm dead-band uses SPHI/SPLO and WSPHI/WSPLO). "
                     "Set m.options.CV_TYPE = 2 to track SP, or set both SPHI and SPLO for a "
                     "1-norm dead-band.",
@@ -910,7 +924,7 @@ def _warn_cv_option_mismatches(raw: dict) -> None:
                 missing_name = "SPLO" if has_hi else "SPHI"
                 missing_val = "-1e20" if has_hi else "1e20"
                 warnings.warn(
-                    f"gekko_rust: CV '{name}' sets {set_name} without {missing_name} under "
+                    f"chameleon: CV '{name}' sets {set_name} without {missing_name} under "
                     "m.options.CV_TYPE=1 on the first solve. GEKKO 1.3.3 requires both SPHI and "
                     "SPLO to activate the 1-norm dead-band on cycle 0 (otherwise it tracks the "
                     f"initial value). Set both SPHI and SPLO (e.g. {missing_name}={missing_val} "
@@ -923,7 +937,7 @@ def _warn_cv_option_mismatches(raw: dict) -> None:
             if ignored:
                 joined = ", ".join(ignored)
                 warnings.warn(
-                    f"gekko_rust: CV '{name}' sets {joined}, which is ignored when "
+                    f"chameleon: CV '{name}' sets {joined}, which is ignored when "
                     "m.options.CV_TYPE=2 (2-norm squared error uses SP and WSP). Set "
                     "m.options.CV_TYPE = 1 for a 1-norm dead-band, or set SP/WSP for 2-norm "
                     "tracking.",
@@ -945,7 +959,7 @@ def _warn_cv_bias(m: Any, res: RustSolveResult) -> None:
             warned.add(name)
             traj_attr = f"{name}.TR_SP" if res.cv_type == 2 else f"{name}.TR_HI / {name}.TR_LO"
             warnings.warn(
-                f"gekko_rust: CV '{name}' has nonzero BIAS ({bias:+.6g}) from MEAS. "
+                f"chameleon: CV '{name}' has nonzero BIAS ({bias:+.6g}) from MEAS. "
                 f"'{name}.value' holds the unbiased model prediction (satisfying the model "
                 f"equations), while '{name}.PRED' (= {name}.value + {name}.BIAS) is the biased "
                 f"prediction that tracks SP/SPHI/SPLO and aligns with {traj_attr}.",
@@ -1047,7 +1061,7 @@ def solve(
     m: Any,
     disp: bool = True,
     debug: int = 1,
-    algorithm: str = "filter",
+    algorithm: str | None = None,
     linear_solver: str = "auto",
     mu_strategy: str = "adaptive",
     hessian_approximation: str | None = None,
@@ -1059,6 +1073,16 @@ def solve(
     higher_order_tol: float | None = None,
     higher_order_ratio: float | None = None,
     higher_order_warmup: int | None = None,
+    active_set_strategy: str | None = None,
+    active_set_max_minor: int | None = None,
+    active_set_tol: float | None = None,
+    active_set_drop_tol: float | None = None,
+    active_set_soc: bool | None = None,
+    semi_active_active_tol: float | None = None,
+    semi_active_inactive_tol: float | None = None,
+    semi_active_enter_tol: float | None = None,
+    semi_active_max_switches: int | None = None,
+    semi_active_init_inactive: bool | None = None,
     state_file: bool | str | os.PathLike[str] | None = None,
     state_format: str | None = None,
 ) -> RustSolveResult:
@@ -1078,8 +1102,11 @@ def solve(
     and the file exists, it is loaded before solving (preserving freshly set ``MEAS``, ``SP``,
     and bounds); after a successful solve, the updated state is written atomically.
 
-    ``algorithm`` is ``"filter"`` (the robust method with feasibility restoration, used by
-    ``m.solve()``) or ``"interim"`` (the Phase 3 method, kept as an oracle; ADR-0007).
+    ``algorithm`` is ``"filter"`` (default, robust filter interior-point method with feasibility
+    restoration), ``"active-set"`` (reduced-space filter-SQP active-set method),
+    ``"semi-active"`` (hybrid interior-point / active-set solver via three-way active /
+    semi-active / inactive partitioning), or ``"interim"`` (Phase 3 interior-point oracle;
+    ADR-0007). ``None`` honours ``m.solver_options`` (default ``"filter"``).
     ``linear_solver`` is ``"auto"`` (dense up to n + m = 50, sparse above), ``"dense"``,
     ``"sparse"`` (with a threshold-pivoting fallback for zero and small pivots; ADR-0016) or
     ``"sparse-static"`` (the sparse factorization without pivoting).
@@ -1093,7 +1120,17 @@ def solve(
     or ``"newton"`` (classic 2nd-order Newton); ``third_order`` is ``"exact"`` (default,
     directional 3rd-order AD), ``"schnabel-frank"`` (zero extra AD sweeps), ``"hosu"``
     (limited-memory PSB-HOSU), or ``"fd"``; ``higher_order_gate`` is ``"adaptive"`` (default),
-    ``"always"``, ``"residual"`` or ``"ratio"``. ``None`` honours ``m.solver_options``.
+    ``"always"``, ``"residual"`` or ``"ratio"``.
+    ``active_set_strategy`` is ``"hybrid"`` (default), ``"classic"`` or ``"pdas"``;
+    ``active_set_max_minor`` caps minor QP iterations per major SQP iteration (default 80);
+    ``active_set_tol`` sets the primal active-bound tolerance (default 1e-8);
+    ``active_set_drop_tol`` sets the Ψ multiplier drop hysteresis (default 0.1);
+    ``active_set_soc`` enables second-order correction on active constraints (default True).
+    ``semi_active_active_tol`` (default 1e-3), ``semi_active_inactive_tol`` (default 1e-1),
+    ``semi_active_enter_tol`` (default 1e-2), ``semi_active_max_switches`` (default 3), and
+    ``semi_active_init_inactive`` (default False) tune the three-way partition in
+    ``algorithm="semi-active"``.
+    ``None`` honours ``m.solver_options``.
     """
     resolved_state_path: str | None = None
     if state_file:
@@ -1111,7 +1148,6 @@ def solve(
     _warn_cv_option_mismatches(raw)
     _clear_dropped_meas(m)
     options = solver_options(m)
-    options["algorithm"] = algorithm
     # COLDSTART = 2 ran its interval solves inside compile_raw: their time counts against
     # MAX_TIME and is reported in SOLVETIME (review S-11). Their iterations are per interval,
     # each under MAX_ITER, and are not added to ITERATIONS (they would exceed MAX_ITER).
@@ -1127,6 +1163,16 @@ def solve(
         higher_order_tol=higher_order_tol,
         higher_order_ratio=higher_order_ratio,
         higher_order_warmup=higher_order_warmup,
+        active_set_strategy=active_set_strategy,
+        active_set_max_minor=active_set_max_minor,
+        active_set_tol=active_set_tol,
+        active_set_drop_tol=active_set_drop_tol,
+        active_set_soc=active_set_soc,
+        semi_active_active_tol=semi_active_active_tol,
+        semi_active_inactive_tol=semi_active_inactive_tol,
+        semi_active_enter_tol=semi_active_enter_tol,
+        semi_active_max_switches=semi_active_max_switches,
+        semi_active_init_inactive=semi_active_init_inactive,
     )
     use_native = isinstance(compiled, _native.CompiledModel)
     solve_fn = compiled.solve_native if use_native else compiled.solve
@@ -1140,17 +1186,25 @@ def solve(
         **extra_kw,
     )
     if isinstance(report, dict):
+        resolved_algo = report.get("algorithm", algorithm or "filter")
+        options["algorithm"] = resolved_algo
+        options["active_set_strategy"] = report.get(
+            "active_set_strategy", active_set_strategy or "hybrid"
+        )
         options["hessian_approximation"] = report.get("hessian_approximation", "exact")
         options["step_method"] = report.get("step_method", "halley-shamanskii")
         options["third_order"] = report.get("third_order", "exact")
         report_ok = bool(report["success"])
     else:
+        resolved_algo = report.algorithm
+        options["algorithm"] = resolved_algo
+        options["active_set_strategy"] = report.active_set_strategy
         options["hessian_approximation"] = report.hessian_approximation
         options["step_method"] = report.step_method
         options["third_order"] = report.third_order
         report_ok = bool(report.success)
     retry = None
-    if algorithm == "filter" and not report_ok:
+    if resolved_algo == "filter" and not report_ok:
         retried = _sequential_retry(
             raw,
             compiled,
@@ -1168,6 +1222,7 @@ def solve(
         # ITERATIONS and SOLVETIME count every solve of the retry, not only the last.
         res.iterations += retry["extra_iterations"]
         res.solve_time += retry["extra_solve_time"]
+    m._chameleon_result = res
     m._rust_result = res
     if disp:
         _print_log(res, compiled)
@@ -1177,7 +1232,7 @@ def solve(
         # Review R-13: the failed intermediates are written back as NaN (never left stale) and
         # the failure is reported; the solve itself succeeded (drop-in.md, "Intermediates").
         warnings.warn(
-            "gekko_rust: an intermediate could not be evaluated at the solution and is set to "
+            "chameleon: an intermediate could not be evaluated at the solution and is set to "
             f"NaN: {res.intermediates_error}",
             RuntimeWarning,
             stacklevel=2,
@@ -1189,7 +1244,7 @@ def solve(
     ):
         # Review S-10: the incumbent is written back, but the search did not finish.
         warnings.warn(
-            "gekko_rust: branch and bound stopped before the search was exhaustive "
+            "chameleon: branch and bound stopped before the search was exhaustive "
             f"({res.minlp['stop']}, {res.minlp['unresolved']} unresolved node(s)); the integer "
             "solution may not be optimal",
             RuntimeWarning,
@@ -1222,14 +1277,14 @@ def solve(
 
             save_state(m, path=resolved_state_path, fmt=state_format)
         if disp:
-            print(" Successful solution (gekko_rust)")
+            print(" Successful solution (chameleon)")
     else:
         _set_output(m, "APPSTATUS", 0)
         _set_output(m, "SOLVESTATUS", 0)
         if debug >= 1:
             after = " after one retry from the sequential start (A-31)" if retry else ""
             raise SolveError(
-                f"@error: Solution Not Found (gekko_rust status '{res.status}': {res.message})"
+                f"@error: Solution Not Found (chameleon status '{res.status}': {res.message})"
                 f"{after}",
                 res,
             )
@@ -1330,14 +1385,14 @@ _ORIGINAL: dict = {}
 
 def _is_rust_ext(m: Any) -> bool:
     ext = m.options.__dict__.get("SOLVER_EXTENSION")
-    return isinstance(ext, str) and ext.strip().upper() == "RUST"
+    return isinstance(ext, str) and ext.strip().upper() in ("RUST", "CHAMELEON")
 
 
 def _is_rust_solve(m: Any) -> bool:
     ext = m.options.__dict__.get("SOLVER_EXTENSION")
     if ext is None or ext == 0:
         return True
-    return isinstance(ext, str) and ext.strip().upper() in ("", "RUST")
+    return isinstance(ext, str) and ext.strip().upper() in ("", "RUST", "CHAMELEON")
 
 
 def install_extension() -> None:

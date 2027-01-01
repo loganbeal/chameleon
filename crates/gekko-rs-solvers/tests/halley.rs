@@ -831,3 +831,83 @@ fn incompatible_higher_order_option_combinations_return_unsupported_feature() {
         assert_eq!(err.kind(), ErrorKind::UnsupportedFeature, "{label}: {err}");
     }
 }
+
+/// On pure LPs and QPs (where `f''' == 0` and `g'' == 0`), `Adaptive` gating automatically
+/// bypasses higher-order trials (`halley_attempted == 0`), matching Newton's exact trajectory
+/// with zero overhead; `HigherOrderGate::Always` still converges cleanly with short-circuited AD.
+#[test]
+fn quadratic_and_linear_models_bypass_higher_order_under_adaptive_gate() {
+    // Pure LP: min -3 x1 - 2 x2 s.t. x1 + x2 <= 4, x1 <= 2, x1, x2 >= 0 (opt: x=(2,2), f=-10).
+    let mut lp = ModelBuilder::new();
+    let x = vars(&mut lp, &[0.5, 0.5], Some(0.0), None);
+    let m3 = lp.num(-3.0);
+    let m2 = lp.num(-2.0);
+    let t1 = lp.mul(m3, x[0]);
+    let t2 = lp.mul(m2, x[1]);
+    let obj = lp.add(t1, t2);
+    lp.objective(obj, Sense::Minimize, origin("obj", None));
+    let sum = lp.add(x[0], x[1]);
+    let four = lp.num(4.0);
+    lp.less_equal(sum, four, origin("c1", None));
+    let two = lp.num(2.0);
+    lp.less_equal(x[0], two, origin("c2", None));
+    let (d_lp, p_lp) = build_diff(lp);
+    assert!(d_lp.is_qp());
+
+    let (d_qp, p_qp) = build_diff(hs035_model());
+    assert!(d_qp.is_qp());
+
+    for (label, d, p, x_star, f_star) in [
+        ("lp", &d_lp, &p_lp, vec![2.0, 2.0], -10.0),
+        (
+            "hs035-qp",
+            &d_qp,
+            &p_qp,
+            vec![4.0 / 3.0, 7.0 / 9.0, 4.0 / 9.0],
+            1.0 / 9.0,
+        ),
+    ] {
+        let r_newton = solve(
+            d,
+            p,
+            &SolveOptions {
+                tol: 1e-8,
+                step_method: StepMethod::Newton,
+                ..SolveOptions::default()
+            },
+        )
+        .unwrap();
+        let r_default = solve(
+            d,
+            p,
+            &SolveOptions {
+                tol: 1e-8,
+                ..SolveOptions::default()
+            },
+        )
+        .unwrap();
+        assert_solution(&r_default, &x_star, f_star, &format!("{label}/default"));
+        assert_eq!(
+            r_default.halley_stats.attempted, 0,
+            "{label}: expected LP/QP auto-bypass under Adaptive gate"
+        );
+        assert_eq!(r_default.halley_stats.accepted, 0, "{label}");
+        assert_eq!(
+            r_default.iterations, r_newton.iterations,
+            "{label}: LP/QP default should match Newton's exact iteration count"
+        );
+
+        let r_always = solve(
+            d,
+            p,
+            &SolveOptions {
+                tol: 1e-8,
+                step_method: StepMethod::HalleyShamanskii,
+                higher_order_gate: HigherOrderGate::Always,
+                ..SolveOptions::default()
+            },
+        )
+        .unwrap();
+        assert_solution(&r_always, &x_star, f_star, &format!("{label}/always"));
+    }
+}

@@ -10,16 +10,13 @@ import math
 import numpy as np
 import pytest
 
-gekko = pytest.importorskip("gekko")
-gekko_rust = pytest.importorskip("gekko_rust")
-from gekko import GEKKO  # noqa: E402
+import chameleon
+from chameleon import GEKKO
 
 
 @pytest.fixture
 def ext():
-    gekko_rust.install_extension()
     yield
-    gekko_rust.uninstall_extension()
 
 
 def test_hw_collocation_implicit_euler(isolated_solve, ext):
@@ -53,7 +50,7 @@ def test_decay_with_mv_input_and_intermediate(isolated_solve, ext):
     m.Equation(x.dt() == -x + u)
     m.options.IMODE = 4
     m.options.NODES = 2
-    gekko_rust.solve(m, disp=False)
+    chameleon.solve(m, disp=False)
     h, xk, expect = 0.5, 1.0, [1.0]
     for k in range(1, 5):
         xk = (xk + h * u.value[k]) / (1 + h)
@@ -72,7 +69,7 @@ def test_oscillator_high_order(isolated_solve, ext):
     m.Equations([x.dt() == v, v.dt() == -x])
     m.options.IMODE = 4
     m.options.NODES = 6
-    gekko_rust.solve(m, disp=False)
+    chameleon.solve(m, disp=False)
     assert np.max(np.abs(np.array(list(x.value)) - np.cos(m.time))) < 1e-6
     isolated_solve.assert_clean(m)
 
@@ -87,7 +84,7 @@ def test_measurement_rejected_before_solving(isolated_solve, ext):
     # An MV's MEAS is supported (test_cycling.py, A-26); an SV's has no specified effect.
     y.MEAS = 2.9
     m.options.SOLVER_EXTENSION = "RUST"
-    with pytest.raises(gekko_rust.ModelError) as ei:
+    with pytest.raises(chameleon.ModelError) as ei:
         m.solve(disp=False)
     assert "sv.meas" in [d["feature"] for d in ei.value.diagnostics]
     isolated_solve.assert_clean(m)
@@ -100,8 +97,8 @@ def test_wrong_length_trajectory_is_invalid(isolated_solve, ext):
     x = m.Var(0)
     m.Equation(x.dt() == u)
     m.options.IMODE = 4
-    with pytest.raises(gekko_rust.ModelError):
-        gekko_rust.solve(m, disp=False)
+    with pytest.raises(chameleon.ModelError):
+        chameleon.solve(m, disp=False)
     isolated_solve.assert_clean(m)
 
 
@@ -143,7 +140,7 @@ def test_imode6_fv_is_one_value(isolated_solve, ext):
     m.Minimize((x - target) ** 2)
     m.options.IMODE = 6
     m.options.NODES = 2
-    gekko_rust.solve(m, disp=False)
+    chameleon.solve(m, disp=False)
     assert list(a.value) == pytest.approx([1.0] * 5, abs=1e-6)
     isolated_solve.assert_clean(m)
 
@@ -163,7 +160,7 @@ def test_imode6_cv_squared_error(isolated_solve, ext):
     m.Equation(x.dt() == u)
     m.options.IMODE = 6
     m.options.CV_TYPE = 2
-    gekko_rust.solve(m, disp=False)
+    chameleon.solve(m, disp=False)
     assert list(x.value)[5:] == pytest.approx([1.0] * 4, abs=1e-6)
     assert m.options.OBJFCNVAL == pytest.approx(0.875, abs=1e-5)
     isolated_solve.assert_clean(m)
@@ -184,7 +181,7 @@ def test_imode6_cv_dead_band(isolated_solve, ext):
     m.Equation(x.dt() == u)
     m.options.IMODE = 6
     m.options.CV_TYPE = 1
-    gekko_rust.solve(m, disp=False)
+    chameleon.solve(m, disp=False)
     xs = list(x.value)
     assert xs[1] == pytest.approx(0.25, abs=1e-5)
     assert all(0.5 - 1e-5 <= v <= 1 + 1e-5 for v in xs[2:])
@@ -209,7 +206,7 @@ def test_imode6_cv_reference_trajectory(isolated_solve, ext):
     m.Equation(x.dt() == u)
     m.options.IMODE = 6
     m.options.CV_TYPE = 2
-    gekko_rust.solve(m, disp=False)
+    chameleon.solve(m, disp=False)
     r, z = [0.0], 0.25 / 0.5
     for _ in range(8):
         r.append((r[-1] + z) / (1 + z))
@@ -236,7 +233,7 @@ def test_imode6_cv_weight_start(isolated_solve, ext):
     m.options.IMODE = 6
     m.options.CV_TYPE = 2
     m.options.CV_WGT_START = 4
-    gekko_rust.solve(m, disp=False)
+    chameleon.solve(m, disp=False)
     # x_4 = 1 needs u = 1 (its bound) on steps 1..4, where the objective is only quadratically
     # flat, so at the default tolerance the barrier leaves x_4 about 5e-4 short (as in
     # test_imode6_mv_reaches_target).
@@ -297,7 +294,7 @@ def test_imode6_move_limit_scales_with_step_length(
     m.Equation(3 * y.dt() == -y + u)
     m.options.IMODE = 6
     m.options.CV_TYPE = 2
-    gekko_rust.solve(m, disp=False)
+    chameleon.solve(m, disp=False)
     h = np.diff(NONUNIFORM_TIME)
     moves = np.abs(np.diff(u.value))
     assert np.all(moves <= abs(value) * h / h[0] + 1e-6)
@@ -332,7 +329,7 @@ def test_mv_type_1_interpolates_at_rounded_lobatto_points(
     m.options.IMODE = 6
     m.options.NODES = nodes
     m.options.MV_TYPE = 1
-    gekko_rust.solve(m, disp=False)
+    chameleon.solve(m, disp=False)
     assert m.options.OBJFCNVAL == pytest.approx(expected_objective, abs=3e-5)
     isolated_solve.assert_clean(m)
 
@@ -350,7 +347,7 @@ def test_mv_type_1_fixed_mv_moves_linearly_in_simulation(isolated_solve, ext, im
     m.options.IMODE = imode
     m.options.NODES = 4
     m.options.MV_TYPE = 1
-    gekko_rust.solve(m, disp=False)
+    chameleon.solve(m, disp=False)
     expected = 1.4998534 if imode == 4 else 1.5
     assert x.value[-1] == pytest.approx(expected, abs=1e-6)
     isolated_solve.assert_clean(m)
@@ -371,7 +368,7 @@ def test_imode6_mv_type_1_nodes_4(isolated_solve, ext):
     m.options.NODES = 4
     m.options.MV_TYPE = 1
     m.options.CV_TYPE = 2
-    gekko_rust.solve(m, disp=False)
+    chameleon.solve(m, disp=False)
     assert m.options.OBJFCNVAL == pytest.approx(24.08304488, rel=1e-7)
     assert list(u.value) == pytest.approx(
         [0.0, 4.7924775381, 0.63051670583, 2.6614750098, 1.6439790221, 2.3027790607], abs=1e-5
@@ -396,7 +393,7 @@ def test_imode6_cv_trajectory_opening(isolated_solve, ext, tr_open):
     m.Equation(x.dt() == u)
     m.options.IMODE = 6
     m.options.CV_TYPE = 1
-    gekko_rust.solve(m, disp=False)
+    chameleon.solve(m, disp=False)
     z, r, f = 0.25 / 0.5, -0.5 * tr_open * 1.0, 0.0
     for _ in range(8):
         r = 0.5 + (r - 0.5) / (1 + z)
@@ -418,7 +415,7 @@ def test_free_initial_and_fix_final(isolated_solve, ext):
     m.free_initial(x)
     m.fix_final(x, 5.0)
     m.options.IMODE = 4
-    gekko_rust.solve(m, disp=False)
+    chameleon.solve(m, disp=False)
     assert list(x.value) == pytest.approx([1, 2, 3, 4, 5], abs=1e-8)
     isolated_solve.assert_clean(m)
 
@@ -432,7 +429,7 @@ def test_fix_at_position_zero_sets_the_initial_value(isolated_solve, ext):
     m.Equation(x.dt() == -x)
     m.fix(x, val=500, pos=0)
     m.options.IMODE = 4
-    gekko_rust.solve(m, disp=False)
+    chameleon.solve(m, disp=False)
     assert list(x.value) == pytest.approx([500, 250, 125, 62.5], rel=1e-9)
     isolated_solve.assert_clean(m)
 
@@ -452,7 +449,7 @@ def test_fv_tied_to_final_value(isolated_solve, ext):
     m.Connection(p, x, pos2="end")
     m.Maximize(p)
     m.options.IMODE = 6
-    gekko_rust.solve(m, disp=False)
+    chameleon.solve(m, disp=False)
     assert p.value[0] == pytest.approx(3.0, abs=1e-5)
     assert x.value[-1] == pytest.approx(3.0, abs=1e-5)
     isolated_solve.assert_clean(m)
@@ -469,7 +466,7 @@ def test_freed_parameter_becomes_a_decision(isolated_solve, ext):
     m.Minimize((x - 1) ** 2)
     m.free(p)
     m.options.IMODE = 6
-    gekko_rust.solve(m, disp=False)
+    chameleon.solve(m, disp=False)
     assert list(x.value) == pytest.approx([0, 1, 1, 1], abs=1e-6)
     assert list(p.value)[1:] == pytest.approx([1, 0, 0], abs=1e-6)
     assert m.options.OBJFCNVAL == pytest.approx(0.0, abs=1e-8)
@@ -484,8 +481,8 @@ def test_free_of_an_mv_over_the_horizon_is_rejected(isolated_solve, ext):
     m.Equation(x.dt() == u)
     m.free(u)
     m.options.IMODE = 6
-    with pytest.raises(gekko_rust.ModelError) as ei:
-        gekko_rust.solve(m, disp=False)
+    with pytest.raises(chameleon.ModelError) as ei:
+        chameleon.solve(m, disp=False)
     assert "conn.free" in [d["feature"] for d in ei.value.diagnostics]
     isolated_solve.assert_clean(m)
 
@@ -500,7 +497,7 @@ def test_steady_state_fix_and_free(isolated_solve, ext):
     m.Equation(q**2 == 4)
     m.Minimize((x - 5) ** 2)
     m.options.IMODE = 3
-    gekko_rust.solve(m, disp=False)
+    chameleon.solve(m, disp=False)
     assert x.value[0] == pytest.approx(3.0, abs=1e-8)
     assert q.value[0] == pytest.approx(2.0, abs=1e-8)
     isolated_solve.assert_clean(m)
@@ -512,8 +509,8 @@ def test_position_in_steady_state_is_rejected(isolated_solve, ext):
     m.Equation(x == 1)
     m.fix(x, val=1, pos=2)
     m.options.IMODE = 3
-    with pytest.raises(gekko_rust.ModelError) as ei:
-        gekko_rust.solve(m, disp=False)
+    with pytest.raises(chameleon.ModelError) as ei:
+        chameleon.solve(m, disp=False)
     assert "conn.position" in [d["feature"] for d in ei.value.diagnostics]
     isolated_solve.assert_clean(m)
 
@@ -529,7 +526,7 @@ def test_periodic_fv_rate_is_zero(isolated_solve, ext):
     m.periodic(x)
     m.Minimize((p - 0.7) ** 2)
     m.options.IMODE = 6
-    gekko_rust.solve(m, disp=False)
+    chameleon.solve(m, disp=False)
     assert p.value[0] == pytest.approx(0.0, abs=1e-7)
     assert list(x.value) == pytest.approx([1.0] * 5, abs=1e-7)
     assert m.options.OBJFCNVAL == pytest.approx(4 * 0.49, abs=1e-6)
@@ -546,7 +543,7 @@ def test_periodic_mv_returns_to_its_start(isolated_solve, ext):
     m.periodic(u)
     m.Maximize(u)
     m.options.IMODE = 6
-    gekko_rust.solve(m, disp=False)
+    chameleon.solve(m, disp=False)
     assert list(u.value) == pytest.approx([1, 5, 5, 1], abs=1e-5)
     isolated_solve.assert_clean(m)
 
@@ -560,7 +557,7 @@ def test_sign2_switches_at_zero(isolated_solve, ext):
     m.Equation(t.dt() == 1)
     y = m.sign2(t - 4.5)
     m.options.IMODE = 6
-    gekko_rust.solve(m, disp=False)
+    chameleon.solve(m, disp=False)
     expect = [-1.0] * 4 + [1.0] * 6
     assert list(y.value)[1:] == pytest.approx(expect, abs=1e-6)
     assert m.options.OBJFCNVAL == pytest.approx(0.0, abs=1e-5)
@@ -589,9 +586,9 @@ def test_cv_measurement_before_first_solve_has_no_effect(isolated_solve, ext):
     # (hw_LMPC.py, hw_NMPC.py, mpc_closedloop.py, mpc_nonlinear.py). Later solves apply the
     # measurement through BIAS (A-26): test_cycling.py::test_cv_bias_in_control.
     m0, x0 = _cv_model(None)
-    gekko_rust.solve(m0, disp=False)
+    chameleon.solve(m0, disp=False)
     m1, x1 = _cv_model(0.3)
-    gekko_rust.solve(m1, disp=False)
+    chameleon.solve(m1, disp=False)
     assert list(x1.value) == pytest.approx(list(x0.value), abs=1e-12)
     assert m1.options.OBJFCNVAL == pytest.approx(m0.options.OBJFCNVAL, abs=1e-12)
     isolated_solve.assert_clean(m0)
@@ -608,7 +605,7 @@ def test_state_space_with_e_matrix(isolated_solve, ext, dense):
     u[0].value = 1.0
     x[0].value = 0.0
     m.options.IMODE = 4
-    gekko_rust.solve(m, disp=False)
+    chameleon.solve(m, disp=False)
     h, xk, xs = 0.5, 0.0, [0.0]
     for _ in range(4):
         xk = (2 * xk + h) / (2 + h)
@@ -640,7 +637,7 @@ def test_state_space_flight_control_matches_reference(isolated_solve, ext):
     y[0].TR_INIT = y[1].TR_INIT = 2
     y[0].SPHI, y[0].SPLO, y[1].SPHI, y[1].SPLO = -8.5, -9.5, 5.4, 4.6
     y[0].STATUS = y[1].STATUS = 1
-    gekko_rust.solve(m, disp=False)
+    chameleon.solve(m, disp=False)
     assert m.options.OBJFCNVAL == pytest.approx(3.184558767, rel=1e-5)
     assert list(u[0].value) == pytest.approx(
         [0.0, -0.9525, -0.9525, -0.6768] + [-0.6734] * 7, abs=1e-4
@@ -657,8 +654,8 @@ def test_state_space_matrices_missing_is_reported(isolated_solve, ext):
     import os
 
     os.remove(os.path.join(os_path, m._objects[0].split(" = ")[0] + ".a.txt"))
-    with pytest.raises(gekko_rust.ModelError) as ei:
-        gekko_rust.solve(m, disp=False)
+    with pytest.raises(chameleon.ModelError) as ei:
+        chameleon.solve(m, disp=False)
     assert any(".a.txt is missing" in d["message"] for d in ei.value.diagnostics)
     isolated_solve.assert_clean(m)
 
@@ -698,12 +695,14 @@ def _vdp_implicit_euler(horizon, npts):
 
 
 def test_imode4_locally_infeasible_retries_from_sequential_start(isolated_solve, ext, capsys):
-    # Van der Pol (mu = 1) on [0, 20], 201 points: the simultaneous solve from GEKKO's constant
-    # start ends locally_infeasible; one retry from the COLDSTART = 2 sequential start solves the
-    # same problem (A-31). GEKKO solves it directly (115 IPOPT iterations, bench/README.md).
+    # Van der Pol (mu = 1) on [0, 20], 201 points: under classic Newton the simultaneous solve from
+    # GEKKO's constant start ends locally_infeasible; one retry from the COLDSTART = 2 sequential
+    # start solves the same problem (A-31). GEKKO solves it directly (115 IPOPT iterations,
+    # bench/README.md), as does the default basin-gated Halley-Shamanskii solver.
     m = GEKKO(remote=False)
     x1, x2 = _vdp(m, 20.0, 201)
     m.options.SOLVER_EXTENSION = "RUST"
+    m.solver_options = ["step_method newton"]
     m.solve(disp=True)
     res = m._rust_result
     assert res.success and res.retry is not None
@@ -720,6 +719,16 @@ def test_imode4_locally_infeasible_retries_from_sequential_start(isolated_solve,
     assert m.options.COLDSTART == 0  # the user's option is not changed
     isolated_solve.assert_clean(m)
 
+    # Default Halley-Shamanskii solves the exact same problem directly without needing a retry.
+    m_hs = GEKKO(remote=False)
+    hx1, hx2 = _vdp(m_hs, 20.0, 201)
+    m_hs.options.SOLVER_EXTENSION = "RUST"
+    m_hs.solve(disp=False)
+    assert m_hs._rust_result.success and m_hs._rust_result.retry is None
+    assert np.max(np.abs(np.array(hx1.value) - ref[:, 0])) < 1e-4
+    assert np.max(np.abs(np.array(hx2.value) - ref[:, 1])) < 1e-4
+    isolated_solve.assert_clean(m_hs)
+
 
 def test_imode4_retry_shares_the_iteration_and_time_budget(isolated_solve):
     # Review R-14: the retry gets only what the first solve left of MAX_ITER and MAX_TIME. Driven
@@ -727,13 +736,13 @@ def test_imode4_retry_shares_the_iteration_and_time_budget(isolated_solve):
     # is exact rather than timing-dependent.
     import importlib
 
-    rs = importlib.import_module("gekko_rust.solve")
-    from gekko_rust.model_adapter import extract
+    rs = importlib.import_module("chameleon.solve")
+    from chameleon.model_adapter import extract
 
     m = GEKKO(remote=False)
     _vdp(m, 20.0, 201)
     raw = extract(m)
-    compiled = gekko_rust._native.compile_raw(raw, "solve")
+    compiled = chameleon._native.compile_raw(raw, "solve")
     opts = {"tol": 1e-6, "max_iter": 100, "max_time": 60.0}
     first = {"status": "locally_infeasible", "iterations": 100, "solve_time": 0.1}
     assert rs._sequential_retry(raw, compiled, first, opts, "auto") is None  # no iterations left
@@ -778,8 +787,8 @@ def test_sensitivity_rejected_in_dynamic_modes(isolated_solve, ext):
     m.Equation(x.dt() == -k * x)
     m.options.IMODE = 4
     m.options.SENSITIVITY = 1
-    with pytest.raises(gekko_rust.ModelError) as ei:
-        gekko_rust.solve(m, disp=False)
+    with pytest.raises(chameleon.ModelError) as ei:
+        chameleon.solve(m, disp=False)
     assert "opt.sensitivity" in [d["feature"] for d in ei.value.diagnostics]
     isolated_solve.assert_clean(m)
 

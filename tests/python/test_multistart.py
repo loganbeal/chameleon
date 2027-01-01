@@ -8,16 +8,13 @@ another local minimum) comes from a grid search over the feasible set; local GEK
 
 import pytest
 
-gekko = pytest.importorskip("gekko")
-gekko_rust = pytest.importorskip("gekko_rust")
-from gekko import GEKKO  # noqa: E402
+import chameleon
+from chameleon import GEKKO
 
 
 @pytest.fixture
 def ext():
-    gekko_rust.install_extension()
     yield
-    gekko_rust.uninstall_extension()
 
 
 def _global_optimization(start, options):
@@ -69,5 +66,5 @@ def test_nlp_starts_refused_with_integer_variables(isolated_solve, ext):
     m.Minimize((k - 1.7) ** 2)
     m.options.SOLVER_EXTENSION = "RUST"
     m.solver_options = ["nlp_starts 3"]
-    with pytest.raises(gekko_rust.UnsupportedFeatureError, match="minlp_root_starts"):
+    with pytest.raises(chameleon.UnsupportedFeatureError, match="minlp_root_starts"):
         m.solve(disp=False)

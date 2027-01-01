@@ -22,8 +22,9 @@ use gekko_rs_core::transcribe::{replicate, transcribe, Transcription};
 use gekko_rs_core::{Func, Model, ModelBuilder, Table};
 use gekko_rs_solvers::minlp::{BranchMethod, MinlpOptions};
 use gekko_rs_solvers::{
-    EquationGiveUpPolicy, HessianApproximation, HigherOrderGate, StepMethod, ThirdOrderSource,
-    TierOptions, TierStrategy, DEFAULT_LBFGS_HISTORY, DEFAULT_THIRD_ORDER_HISTORY,
+    ActiveSetOptions, ActiveSetStrategy, Algorithm, EquationGiveUpPolicy, HessianApproximation,
+    HigherOrderGate, StepMethod, ThirdOrderSource, TierOptions, TierStrategy,
+    DEFAULT_LBFGS_HISTORY, DEFAULT_THIRD_ORDER_HISTORY,
 };
 use std::collections::{BTreeMap, HashMap};
 
@@ -2014,7 +2015,8 @@ pub fn hessian_approximation(raw: &RawModel) -> HessianApproximation {
     }
 }
 
-/// DMC, domain-protection, tape-reduction, and tiered-priority settings parsed from `m.solver_options`.
+/// DMC, domain-protection, tape-reduction, explicit-elimination, and tiered-priority settings
+/// parsed from `m.options.REDUCE` and `m.solver_options`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DmcSolverSettings {
     /// Automatic numerical domain protection (`domain_guard on|off`; default `true`).
@@ -2023,6 +2025,9 @@ pub struct DmcSolverSettings {
     pub domain_guard_options: DomainGuardOptions,
     /// Mathematical tape reduction options (`model_reduce on|off`; default enabled).
     pub model_reduce: gekko_rs_core::ReductionOptions,
+    /// Explicit algebraic-equation-to-intermediate elimination (`m.options.REDUCE` /
+    /// `intermediate_elimination off|on|<passes>`, `intermediate_max_vars <n>`; default off).
+    pub elimination_options: gekko_rs_core::EliminationOptions,
     /// Tiered constraint / equation give-up options (`tier_strategy`, `equation_give_up`).
     pub tier_options: TierOptions,
     /// Optional DMC control horizon `M` (`control_horizon M`) applied to piecewise MVs.
@@ -2039,6 +2044,7 @@ impl Default for DmcSolverSettings {
             domain_guard: true,
             domain_guard_options: DomainGuardOptions::default(),
             model_reduce: gekko_rs_core::ReductionOptions::default(),
+            elimination_options: gekko_rs_core::EliminationOptions::default(),
             tier_options: TierOptions::default(),
             control_horizon: None,
             move_blocks: Vec::new(),
@@ -2059,9 +2065,19 @@ fn parse_move_blocks(spec: &str) -> Option<Vec<usize>> {
     (!blocks.is_empty()).then_some(blocks)
 }
 
-/// Parse DMC / domain-protection / tape-reduction / tiered-priority entries from `m.solver_options`.
+/// Parse DMC / domain-protection / tape-reduction / explicit-elimination / tiered-priority
+/// entries from `m.options.REDUCE` and `m.solver_options`.
 pub fn dmc_solver_settings(raw: &RawModel) -> DmcSolverSettings {
     let mut s = DmcSolverSettings::default();
+    if let Some(r) = raw
+        .global_options
+        .get("REDUCE")
+        .and_then(OptionValue::as_f64)
+    {
+        if r >= 1.0 && r.is_finite() {
+            s.elimination_options.passes = (r.floor() as usize).min(20);
+        }
+    }
     for opt in &raw.solver_options {
         let words: Vec<&str> = opt.split_whitespace().collect();
         match words.as_slice() {
@@ -2072,6 +2088,26 @@ pub fn dmc_solver_settings(raw: &RawModel) -> DmcSolverSettings {
             }
             ["model_reduce", "off" | "0" | "false"] => {
                 s.model_reduce = gekko_rs_core::ReductionOptions::disabled();
+            }
+            ["intermediate_elimination", "off" | "0" | "false"] => {
+                s.elimination_options.passes = 0;
+            }
+            ["intermediate_elimination", "on" | "true"] => {
+                s.elimination_options.passes = gekko_rs_core::eliminate::DEFAULT_ELIMINATION_PASSES;
+            }
+            ["intermediate_elimination", v] => {
+                if let Ok(n) = v.parse::<usize>() {
+                    if n >= 1 {
+                        s.elimination_options.passes = n.min(20);
+                    }
+                }
+            }
+            ["intermediate_max_vars", v] => {
+                if let Ok(n) = v.parse::<usize>() {
+                    if n >= 1 {
+                        s.elimination_options.max_rhs_vars = n;
+                    }
+                }
             }
             ["sqrt_reformulation", "guard"] => {
                 s.domain_guard_options.sqrt_reformulation = SqrtReformulation::BoundGuard;
@@ -2215,6 +2251,93 @@ pub fn higher_order_settings(raw: &RawModel) -> HigherOrderSettings {
     }
 }
 
+/// Algorithm selection and active-set settings from `m.solver_options`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ActiveSetSettings {
+    /// Selected NLP algorithm (`algorithm filter|interim|active-set|semi-active`; default `Filter`).
+    pub algorithm: Algorithm,
+    /// Active-set solver configuration (`active_set_*`).
+    pub options: ActiveSetOptions,
+    /// Hybrid semi-active-set solver configuration (`semi_active_*`).
+    pub semi_active: gekko_rs_solvers::SemiActiveOptions,
+}
+
+/// Parse `algorithm`, `active_set_*`, and `semi_active_*` entries from `m.solver_options`.
+pub fn active_set_settings(raw: &RawModel) -> ActiveSetSettings {
+    let mut s = ActiveSetSettings::default();
+    for opt in &raw.solver_options {
+        let words: Vec<&str> = opt.split_whitespace().collect();
+        match words.as_slice() {
+            ["algorithm", "filter"] => s.algorithm = Algorithm::Filter,
+            ["algorithm", "interim"] => s.algorithm = Algorithm::Interim,
+            ["algorithm", "active-set"] => s.algorithm = Algorithm::ActiveSet,
+            ["algorithm", "semi-active"] => s.algorithm = Algorithm::SemiActive,
+            ["active_set_strategy", "hybrid"] => s.options.strategy = ActiveSetStrategy::Hybrid,
+            ["active_set_strategy", "classic"] => s.options.strategy = ActiveSetStrategy::Classic,
+            ["active_set_strategy", "pdas"] => s.options.strategy = ActiveSetStrategy::Pdas,
+            ["active_set_max_minor", v] => {
+                if let Ok(x) = v.parse::<f64>() {
+                    if x >= 1.0 && x.fract() == 0.0 {
+                        s.options.max_minor_iter = x as usize;
+                    }
+                }
+            }
+            ["active_set_tol", v] => {
+                if let Ok(x) = v.parse::<f64>() {
+                    if x > 0.0 && x.is_finite() {
+                        s.options.active_tol = x;
+                    }
+                }
+            }
+            ["active_set_drop_tol", v] => {
+                if let Ok(x) = v.parse::<f64>() {
+                    if x >= 0.0 && x.is_finite() {
+                        s.options.drop_tol = x;
+                    }
+                }
+            }
+            ["active_set_soc", "on" | "1" | "true"] => s.options.soc = true,
+            ["active_set_soc", "off" | "0" | "false"] => s.options.soc = false,
+            ["semi_active_active_tol", v] => {
+                if let Ok(x) = v.parse::<f64>() {
+                    if x > 0.0 && x.is_finite() {
+                        s.semi_active.active_tol = x;
+                    }
+                }
+            }
+            ["semi_active_inactive_tol", v] => {
+                if let Ok(x) = v.parse::<f64>() {
+                    if x > 0.0 && x.is_finite() {
+                        s.semi_active.inactive_tol = x;
+                    }
+                }
+            }
+            ["semi_active_enter_tol", v] => {
+                if let Ok(x) = v.parse::<f64>() {
+                    if x > 0.0 && x.is_finite() {
+                        s.semi_active.enter_tol = x;
+                    }
+                }
+            }
+            ["semi_active_max_switches", v] => {
+                if let Ok(x) = v.parse::<f64>() {
+                    if x >= 1.0 && x.fract() == 0.0 {
+                        s.semi_active.max_switches = x as usize;
+                    }
+                }
+            }
+            ["semi_active_init_inactive", "on" | "1" | "true"] => {
+                s.semi_active.init_inactive = true;
+            }
+            ["semi_active_init_inactive", "off" | "0" | "false"] => {
+                s.semi_active.init_inactive = false;
+            }
+            _ => {}
+        }
+    }
+    s
+}
+
 /// The branch-and-bound and NLP solver settings from `m.solver_options` (contracts A-39,
 /// ADR-0017, A-51), with the defaults of [`MinlpOptions`]. Any other string is reported in
 /// `diags`: unrecognized IPOPT/APOPT options are not forwarded.
@@ -2228,7 +2351,7 @@ pub fn minlp_settings(raw: &RawModel, diags: &mut Vec<Diagnostic>) -> MinlpOptio
                 "model.solver_options",
             )
             .entity("m.solver_options")
-            .remedy("the Rust solver reads only minlp_maximum_iterations, minlp_max_iter_with_int_sol, minlp_as_nlp, minlp_branch_method, minlp_integer_tol, minlp_gap_tol, minlp_print_level, nlp_maximum_iterations, hessian_approximation, limited_memory_max_history, step_method, third_order, third_order_history, higher_order_gate, higher_order_tol, higher_order_ratio, higher_order_warmup, domain_guard, sqrt_reformulation, model_reduce, tier_strategy, equation_give_up, control_horizon, move_blocking, warm_start_mu and the Rust-only minlp_root_starts, minlp_node_starts and nlp_starts")
+            .remedy("the Rust solver reads only algorithm, active_set_strategy, active_set_max_minor, active_set_tol, active_set_drop_tol, active_set_soc, semi_active_active_tol, semi_active_inactive_tol, semi_active_enter_tol, semi_active_max_switches, semi_active_init_inactive, minlp_maximum_iterations, minlp_max_iter_with_int_sol, minlp_as_nlp, minlp_branch_method, minlp_integer_tol, minlp_gap_tol, minlp_print_level, nlp_maximum_iterations, hessian_approximation, limited_memory_max_history, step_method, third_order, third_order_history, higher_order_gate, higher_order_tol, higher_order_ratio, higher_order_warmup, domain_guard, sqrt_reformulation, model_reduce, intermediate_elimination, intermediate_max_vars, tier_strategy, equation_give_up, control_horizon, move_blocking, warm_start_mu and the Rust-only minlp_root_starts, minlp_node_starts and nlp_starts")
         };
         let count = |v: &str| {
             v.parse::<f64>()
@@ -2241,7 +2364,42 @@ pub fn minlp_settings(raw: &RawModel, diags: &mut Vec<Diagnostic>) -> MinlpOptio
                 .filter(|x| *x >= 0.0 && x.fract() == 0.0)
         };
         let positive = |v: &str| v.parse::<f64>().ok().filter(|x| *x > 0.0 && x.is_finite());
+        let nonneg = |v: &str| v.parse::<f64>().ok().filter(|x| *x >= 0.0 && x.is_finite());
         match words.as_slice() {
+            ["algorithm", "filter" | "interim" | "active-set" | "semi-active"] => {}
+            ["algorithm", _] => {
+                diags.push(bad("expected 'filter', 'interim', 'active-set' or 'semi-active'"))
+            }
+            ["active_set_strategy", "hybrid" | "classic" | "pdas"] => {}
+            ["active_set_strategy", _] => {
+                diags.push(bad("expected 'hybrid', 'classic' or 'pdas'"))
+            }
+            ["active_set_max_minor", v] => match count(v) {
+                Some(_) => {}
+                None => diags.push(bad("expected a whole number ≥ 1")),
+            },
+            ["active_set_tol", v] => match positive(v) {
+                Some(_) => {}
+                None => diags.push(bad("expected a positive number")),
+            },
+            ["active_set_drop_tol", v] => match nonneg(v) {
+                Some(_) => {}
+                None => diags.push(bad("expected a non-negative number")),
+            },
+            ["active_set_soc", "on" | "off" | "1" | "0" | "true" | "false"] => {}
+            ["active_set_soc", _] => diags.push(bad("expected 'on' or 'off'")),
+            ["semi_active_active_tol", v]
+            | ["semi_active_inactive_tol", v]
+            | ["semi_active_enter_tol", v] => match positive(v) {
+                Some(_) => {}
+                None => diags.push(bad("expected a positive number")),
+            },
+            ["semi_active_max_switches", v] => match count(v) {
+                Some(_) => {}
+                None => diags.push(bad("expected a whole number ≥ 1")),
+            },
+            ["semi_active_init_inactive", "on" | "off" | "1" | "0" | "true" | "false"] => {}
+            ["semi_active_init_inactive", _] => diags.push(bad("expected 'on' or 'off'")),
             ["minlp_maximum_iterations", v] => match count(v) {
                 Some(x) => o.max_nodes = x as usize,
                 None => diags.push(bad("expected a whole number ≥ 1")),
@@ -2282,11 +2440,20 @@ pub fn minlp_settings(raw: &RawModel, diags: &mut Vec<Diagnostic>) -> MinlpOptio
                 Some(_) => {}
                 None => diags.push(bad("expected a whole number ≥ 1")),
             },
-            // DMC / numerical domain protection / tape reduction / tiered priorities (read by `dmc_solver_settings`).
+            // DMC / numerical domain protection / tape reduction / explicit elimination / tiered priorities (read by `dmc_solver_settings`).
             ["domain_guard", "on" | "off" | "1" | "0" | "true" | "false"] => {}
             ["domain_guard", _] => diags.push(bad("expected 'on' or 'off'")),
             ["model_reduce", "on" | "off" | "1" | "0" | "true" | "false"] => {}
             ["model_reduce", _] => diags.push(bad("expected 'on' or 'off'")),
+            ["intermediate_elimination", "on" | "off" | "true" | "false"] => {}
+            ["intermediate_elimination", v] => match nonneg_count(v) {
+                Some(_) => {}
+                None => diags.push(bad("expected 'on', 'off', or a whole number ≥ 0")),
+            },
+            ["intermediate_max_vars", v] => match count(v) {
+                Some(_) => {}
+                None => diags.push(bad("expected a whole number ≥ 1")),
+            },
             ["sqrt_reformulation", "guard" | "smooth"] => {}
             ["sqrt_reformulation", _] => diags.push(bad("expected 'guard' or 'smooth'")),
             ["tier_strategy", "auto" | "iterative-release" | "lexicographic" | "exact-penalty"] => {}
@@ -8555,10 +8722,37 @@ mod tests {
             );
         }
 
+        // REDUCE global option enables explicit intermediate elimination; solver_options overrides it.
+        let mut r_red = base();
+        r_red
+            .global_options
+            .insert("REDUCE".into(), OptionValue::Int(4));
+        assert_eq!(dmc_solver_settings(&r_red).elimination_options.passes, 4);
+        r_red.solver_options = vec![
+            "intermediate_elimination off".into(),
+            "intermediate_max_vars 8".into(),
+        ];
+        let mut d_red = Vec::new();
+        minlp_settings(&r_red, &mut d_red);
+        assert!(d_red.is_empty(), "{d_red:?}");
+        let s_red = dmc_solver_settings(&r_red);
+        assert_eq!(s_red.elimination_options.passes, 0);
+        assert_eq!(s_red.elimination_options.max_rhs_vars, 8);
+        r_red.solver_options = vec!["intermediate_elimination 6".into()];
+        assert_eq!(dmc_solver_settings(&r_red).elimination_options.passes, 6);
+        r_red.solver_options = vec!["intermediate_elimination on".into()];
+        assert_eq!(
+            dmc_solver_settings(&r_red).elimination_options.passes,
+            gekko_rs_core::eliminate::DEFAULT_ELIMINATION_PASSES
+        );
+
         // Invalid values are rejected with diagnostics.
         for bad in [
             "domain_guard maybe",
             "model_reduce maybe",
+            "intermediate_elimination maybe",
+            "intermediate_elimination -1",
+            "intermediate_max_vars 0",
             "sqrt_reformulation cubic",
             "tier_strategy greedy",
             "equation_give_up random",
@@ -8721,5 +8915,82 @@ mod tests {
         assert!(tr.model.constraints.values().any(|c| c.role
             == gekko_rs_core::model::ConstraintRole::Dynamics
             && c.tier().is_none()));
+    }
+
+    #[test]
+    fn active_set_solver_options_parse_and_validate() {
+        let mut r = base();
+        r.global_options.insert("IMODE".into(), OptionValue::Int(3));
+        r.variables = vec![var("x", 1.0)];
+        r.solver_options = vec![
+            "algorithm active-set".into(),
+            "active_set_strategy pdas".into(),
+            "active_set_max_minor 40".into(),
+            "active_set_tol 1e-7".into(),
+            "active_set_drop_tol 0.2".into(),
+            "active_set_soc off".into(),
+        ];
+        lower(&r, LowerPurpose::Solve).unwrap();
+        let cfg = active_set_settings(&r);
+        assert_eq!(cfg.algorithm, gekko_rs_solvers::Algorithm::ActiveSet);
+        assert_eq!(
+            cfg.options.strategy,
+            gekko_rs_solvers::ActiveSetStrategy::Pdas
+        );
+        assert_eq!(cfg.options.max_minor_iter, 40);
+        assert!((cfg.options.active_tol - 1e-7).abs() < 1e-15);
+        assert!((cfg.options.drop_tol - 0.2).abs() < 1e-15);
+        assert!(!cfg.options.soc);
+
+        let mut bad = r.clone();
+        bad.solver_options = vec!["active_set_strategy unknown".into()];
+        let err = lowered_err(&bad);
+        assert!(has_entity(
+            &err,
+            ErrorKind::UnsupportedFeature,
+            "m.solver_options",
+            "hybrid"
+        ));
+    }
+
+    #[test]
+    fn semi_active_solver_options_parse_and_validate() {
+        let mut r = base();
+        r.global_options.insert("IMODE".into(), OptionValue::Int(3));
+        r.variables = vec![var("x", 1.0)];
+        r.solver_options = vec![
+            "algorithm semi-active".into(),
+            "semi_active_active_tol 5e-4".into(),
+            "semi_active_inactive_tol 0.25".into(),
+            "semi_active_enter_tol 2e-2".into(),
+            "semi_active_max_switches 5".into(),
+            "semi_active_init_inactive off".into(),
+        ];
+        lower(&r, LowerPurpose::Solve).unwrap();
+        let cfg = active_set_settings(&r);
+        assert_eq!(cfg.algorithm, gekko_rs_solvers::Algorithm::SemiActive);
+        assert!((cfg.semi_active.active_tol - 5e-4).abs() < 1e-15);
+        assert!((cfg.semi_active.inactive_tol - 0.25).abs() < 1e-15);
+        assert!((cfg.semi_active.enter_tol - 2e-2).abs() < 1e-15);
+        assert_eq!(cfg.semi_active.max_switches, 5);
+        assert!(!cfg.semi_active.init_inactive);
+
+        for bad_opt in [
+            "semi_active_active_tol 0",
+            "semi_active_inactive_tol -0.1",
+            "semi_active_enter_tol 0",
+            "semi_active_max_switches 0",
+            "semi_active_init_inactive maybe",
+        ] {
+            let mut bad = r.clone();
+            bad.solver_options = vec![bad_opt.into()];
+            let err = lowered_err(&bad);
+            assert!(has_entity(
+                &err,
+                ErrorKind::UnsupportedFeature,
+                "m.solver_options",
+                "expected"
+            ));
+        }
     }
 }

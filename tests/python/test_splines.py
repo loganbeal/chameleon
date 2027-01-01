@@ -9,18 +9,15 @@ come from SciPy (``CubicSpline(bc_type="natural")``, FITPACK ``bisplev``, ``Rect
 import numpy as np
 import pytest
 
-gekko = pytest.importorskip("gekko")
-gekko_rust = pytest.importorskip("gekko_rust")
-from gekko import GEKKO  # noqa: E402
+import chameleon
+from chameleon import GEKKO
 
 interpolate = pytest.importorskip("scipy.interpolate")
 
 
 @pytest.fixture
 def ext():
-    gekko_rust.install_extension()
     yield
-    gekko_rust.uninstall_extension()
 
 
 def test_cspline_imode2_matches_scipy(isolated_solve, ext):
@@ -185,7 +182,7 @@ def test_bspline_data_too_few_points_is_rejected_before_solving(isolated_solve, 
     m.bspline(x, y, z, g, g, np.outer(g, g))
     m.Obj(z)
     m.options.SOLVER_EXTENSION = "RUST"
-    with pytest.raises(gekko_rust.ModelError) as ei:
+    with pytest.raises(chameleon.ModelError) as ei:
         m.solve(disp=False)
     d = ei.value.diagnostics
     assert any("more than 3 data points" in x["message"] for x in d)
@@ -256,7 +253,7 @@ def test_pwl_duplicate_x_is_rejected_before_solving(isolated_solve, ext):
     y = m.Var()
     m.pwl(x, y, [0, 1, 1, 2], [0, 1, 2, 3])
     m.options.SOLVER_EXTENSION = "RUST"
-    with pytest.raises(gekko_rust.ModelError) as ei:
+    with pytest.raises(chameleon.ModelError) as ei:
         m.solve(disp=False)
     assert any("strictly increasing" in d["message"] for d in ei.value.diagnostics)
     isolated_solve.assert_clean(m)

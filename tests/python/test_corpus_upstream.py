@@ -21,7 +21,7 @@ import pathlib
 
 import pytest
 
-from gekko_rust import _expr_compat, _native
+from chameleon import _expr_compat, _native
 
 CORPUS = pathlib.Path(__file__).resolve().parents[1] / "corpus" / "gekko-upstream.json"
 DATA = json.loads(CORPUS.read_text(encoding="utf-8"))

@@ -9,18 +9,15 @@ import os
 import numpy as np
 import pytest
 
-gekko = pytest.importorskip("gekko")
-gekko_rust = pytest.importorskip("gekko_rust")
-from gekko import GEKKO  # noqa: E402
+import chameleon
+from chameleon import GEKKO
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
 @pytest.fixture
 def ext():
-    gekko_rust.install_extension()
     yield
-    gekko_rust.uninstall_extension()
 
 
 def _solve(m):
@@ -93,7 +90,7 @@ def test_vsum_on_a_time_horizon_is_rejected(isolated_solve, ext, imode):
     m.Equation(z == 2 * y)
     m.options.IMODE = imode
     m.options.SOLVER_EXTENSION = "RUST"
-    with pytest.raises(gekko_rust.ModelError) as ei:
+    with pytest.raises(chameleon.ModelError) as ei:
         m.solve(disp=False)
     assert "obj.vsum" in [d["feature"] for d in ei.value.diagnostics]
     isolated_solve.assert_clean(m)
@@ -387,7 +384,7 @@ def test_arx_rejected_without_a_grid_of_points(isolated_solve, ext, imode, nodes
     m.options.IMODE = imode
     m.options.NODES = nodes
     m.options.SOLVER_EXTENSION = "RUST"
-    with pytest.raises(gekko_rust.ModelError) as ei:
+    with pytest.raises(chameleon.ModelError) as ei:
         m.solve(disp=False)
     assert "obj.arx" in [d["feature"] for d in ei.value.diagnostics]
     isolated_solve.assert_clean(m)

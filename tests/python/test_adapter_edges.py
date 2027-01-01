@@ -11,20 +11,17 @@ import math
 import numpy as np
 import pytest
 
-gekko = pytest.importorskip("gekko")
-gekko_rust = pytest.importorskip("gekko_rust")
-from gekko import GEKKO  # noqa: E402
+import chameleon
+from chameleon import GEKKO
 
-from gekko_rust import _native, model_adapter  # noqa: E402
+from chameleon import _native, model_adapter  # noqa: E402
 
 T5 = np.linspace(0, 2, 5)
 
 
 @pytest.fixture
 def ext():
-    gekko_rust.install_extension()
     yield
-    gekko_rust.uninstall_extension()
 
 
 def _m():
@@ -56,8 +53,8 @@ def test_objective_without_sense_is_a_parse_error(isolated_solve):
     m = _m()
     m.Var(1.0)
     m._objectives.append("v1")  # what m.Obj never produces
-    with pytest.raises(gekko_rust.ParseError, match="objective must start with") as ei:
-        gekko_rust.compile_model(m)
+    with pytest.raises(chameleon.ParseError, match="objective must start with") as ei:
+        chameleon.compile_model(m)
     assert ei.value.diagnostics[0]["entity"] == "objective 1"
 
 
@@ -66,33 +63,33 @@ def test_objective_parse_error_span_is_shifted_by_the_prefix(isolated_solve):
     x = m.Var(1.0)
     m.Equation(x**2 == 1)
     m.Obj("v1 +")
-    d = gekko_rust.check(m)
+    d = chameleon.check(m)
     assert d[0]["kind"] == "ParseError" and d[0]["entity"] == "objective 1"
     # "minimize " is 9 bytes; the error is at the end of "v1 +" (4 bytes) -> 13
     assert d[0]["source"] == "minimize v1 +" and tuple(d[0]["span"]) == (13, 13)
-    with pytest.raises(gekko_rust.ParseError, match="unexpected end of expression"):
-        gekko_rust.compile_model(m)
+    with pytest.raises(chameleon.ParseError, match="unexpected end of expression"):
+        chameleon.compile_model(m)
 
 
 def test_unparsable_equation_string_raises_parse_error(isolated_solve):
     m = _m()
     m.Var(1.0)
     m.Equation("x +")
-    with pytest.raises(gekko_rust.ParseError, match="unexpected end of expression") as ei:
-        gekko_rust.compile_model(m)
-    assert isinstance(ei.value, gekko_rust.ModelError)
+    with pytest.raises(chameleon.ParseError, match="unexpected end of expression") as ei:
+        chameleon.compile_model(m)
+    assert isinstance(ei.value, chameleon.ModelError)
     assert ei.value.diagnostics[0]["entity"] == "equation 1"
 
 
 def test_direct_ast_equation_missing_rel_and_bad_index(isolated_solve):
     m = _m()
     m.Var(1.0)
-    raw = gekko_rust.inspect(m)
+    raw = chameleon.inspect(m)
     raw["equations"] = [{"ops": [("name", "v1")], "lhs": 0, "rel": None, "rhs": 0}]
-    with pytest.raises(gekko_rust.ParseError, match="no relational operator"):
+    with pytest.raises(chameleon.ParseError, match="no relational operator"):
         _native.compile_raw(raw, "evaluate")
     raw["equations"] = [{"ops": [("+", 0, 0)], "lhs": 0, "rel": "=", "rhs": 0}]
-    with pytest.raises(gekko_rust.ModelError, match="not topologically ordered"):
+    with pytest.raises(chameleon.ModelError, match="not topologically ordered"):
         _native.compile_raw(raw, "evaluate")
 
 
@@ -103,7 +100,7 @@ def test_raw_to_json_round_trips_the_capture(isolated_solve):
     m = _m()
     x = m.Var(1.0)
     m.Equation(x**2 == 4)
-    d = json.loads(_native.raw_to_json(gekko_rust.inspect(m)))
+    d = json.loads(_native.raw_to_json(chameleon.inspect(m)))
     assert d["schema_version"] == "raw-gekko/0"
     assert d["variables"][0]["name"] == "v1"
     assert len(d["equations"]) == 1
@@ -113,7 +110,7 @@ def test_raw_to_json_round_trips_the_capture(isolated_solve):
 def test_unknown_entity_class_in_a_raw_model_is_a_value_error(isolated_solve):
     m = _m()
     m.Var(1.0)
-    raw = gekko_rust.inspect(m)
+    raw = chameleon.inspect(m)
     raw["variables"][0]["class"] = "Bogus"
     with pytest.raises(ValueError, match="unknown entity class 'Bogus'"):
         _native.compile_raw(raw, "evaluate")
@@ -126,16 +123,16 @@ def test_native_purpose_must_be_evaluate_or_solve(isolated_solve, fn):
     m = _m()
     m.Var(1.0)
     with pytest.raises(ValueError, match="purpose must be 'evaluate' or 'solve'"):
-        getattr(_native, fn)(gekko_rust.inspect(m), "bogus")
+        getattr(_native, fn)(chameleon.inspect(m), "bogus")
 
 
 def test_raw_option_of_unexpected_type_is_stringified(isolated_solve):
     m = _m()
     x = m.Var(1.0)
     m.Equation(x**2 == 4)
-    raw = gekko_rust.inspect(m)
+    raw = chameleon.inspect(m)
     raw["global_options"]["FOO"] = None
-    assert isinstance(_native.compile_raw(raw, "evaluate"), gekko_rust.CompiledModel)
+    assert isinstance(_native.compile_raw(raw, "evaluate"), chameleon.CompiledModel)
 
 
 def test_symbolic_initial_value_is_rejected_before_solving(isolated_solve):
@@ -144,11 +141,11 @@ def test_symbolic_initial_value_is_rejected_before_solving(isolated_solve):
     y = m.Var(0.0)
     y.VALUE = x + 1
     x.VALUE = "0.5*2"
-    vs = gekko_rust.inspect(m)["variables"]
+    vs = chameleon.inspect(m)["variables"]
     assert isinstance(vs[0]["value"], dict) and "ops" in vs[0]["value"]
     assert isinstance(vs[1]["value"], dict) and "ops" in vs[1]["value"]
-    with pytest.raises(gekko_rust.UnsupportedFeatureError, match="symbolic .*initial values"):
-        gekko_rust.compile_model(m)
+    with pytest.raises(chameleon.UnsupportedFeatureError, match="symbolic .*initial values"):
+        chameleon.compile_model(m)
 
 
 def test_index_list_change_state_is_captured(isolated_solve):
@@ -159,10 +156,10 @@ def test_index_list_change_state_is_captured(isolated_solve):
     m.options.IMODE = 4
     x.VALUE.change = False
     x.VALUE[1] = 5.0
-    assert gekko_rust.inspect(m)["variables"][0]["change"] == [1]
-    assert isinstance(gekko_rust.compile_model(m), gekko_rust.CompiledModel)
+    assert chameleon.inspect(m)["variables"][0]["change"] == [1]
+    assert isinstance(chameleon.compile_model(m), chameleon.CompiledModel)
     x.VALUE.change = 1
-    assert gekko_rust.inspect(m)["variables"][0]["change"] is True
+    assert chameleon.inspect(m)["variables"][0]["change"] is True
 
 
 def test_constant_defined_by_an_expression(isolated_solve):
@@ -172,7 +169,7 @@ def test_constant_defined_by_an_expression(isolated_solve):
     b.value = a * 2
     x = m.Var(1.0)
     m.Equation(x == b)
-    c = gekko_rust.compile_model(m)
+    c = chameleon.compile_model(m)
     # x - b = 1 - 2*2
     assert c.evaluate_constraints() == pytest.approx([1.0 - 4.0])
 
@@ -183,21 +180,21 @@ def test_compiled_model_introspection(isolated_solve):
     y = m.Var(1.0)
     m.Equation(x**2 + y == 5)
     m.Minimize(y)
-    c = gekko_rust.compile_model(m)
+    c = chameleon.compile_model(m)
     assert c.variable_bounds == [(0.0, 5.0), (-math.inf, math.inf)]
     assert c.integer_variables == [0]
     assert c.initial_point == [2.0, 1.0]
     assert isinstance(c.tape_len, int) and c.tape_len > 0
     assert c.constraint_texts() == ["(((int_v1^2.0)+v2)-5.0)"]
     assert repr(c).startswith(
-        "<gekko_rust.CompiledModel: 2 variables, 0 parameters, 1 constraints, 1 objective terms, tape "
+        "<chameleon.CompiledModel: 2 variables, 0 parameters, 1 constraints, 1 objective terms, tape "
     )
 
 
 def test_compiled_shooting_getter(isolated_solve):
     def compiled(imode):
         m, _ = _decay_model(imode, np.linspace(0, 1, 4))
-        return _native.compile_raw(gekko_rust.inspect(m), "solve")
+        return _native.compile_raw(chameleon.inspect(m), "solve")
 
     assert compiled(7).shooting == "single shooting, Radau IIA"
     assert compiled(4).shooting is None
@@ -207,7 +204,7 @@ def test_native_solve_argument_checks(isolated_solve):
     m = _m()
     x = m.Var(1.0)
     m.Equation(x**2 == 4)
-    c = gekko_rust.compile_model(m)
+    c = chameleon.compile_model(m)
     with pytest.raises(ValueError, match="expected 1 variables and 0 parameters, got 2 and 0"):
         c.solve(x=[1.0, 2.0])
     with pytest.raises(ValueError, match="expected 1 variables and 0 parameters, got 1 and 1"):
@@ -221,10 +218,11 @@ def test_native_solve_argument_checks(isolated_solve):
 
 
 def test_untested_gekko_version_is_refused_unless_allowed(isolated_solve, monkeypatch):
+    gekko = pytest.importorskip("gekko")
     monkeypatch.setattr(gekko, "__version__", "9.9.9")
     monkeypatch.delenv("GEKKO_RUST_ALLOW_UNTESTED_GEKKO", raising=False)
     with pytest.raises(
-        gekko_rust.UnsupportedGekkoVersion, match="audited against GEKKO 1.3.3, but GEKKO 9.9.9"
+        chameleon.UnsupportedGekkoVersion, match="audited against GEKKO 1.3.3, but GEKKO 9.9.9"
     ):
         model_adapter.check_gekko_version()
     monkeypatch.setenv("GEKKO_RUST_ALLOW_UNTESTED_GEKKO", "1")
@@ -236,11 +234,11 @@ def test_adapter_number_conversions(isolated_solve):
     for value, expect in ((True, 1.0), (np.array(2.5), 2.5)):
         m = _m()
         m.Var(value=value)
-        assert gekko_rust.inspect(m)["variables"][0]["value"] == expect
+        assert chameleon.inspect(m)["variables"][0]["value"] == expect
     m = _m()
     m.Var(value=[1, "a"])
     with pytest.raises(TypeError, match="expected a number, got str"):
-        gekko_rust.inspect(m)
+        chameleon.inspect(m)
 
 
 def test_array_valued_constant_is_rejected(isolated_solve):
@@ -248,7 +246,7 @@ def test_array_valued_constant_is_rejected(isolated_solve):
     c = m.Const(2)
     c.value = np.array([1.0, 2.0])
     with pytest.raises(TypeError, match="has an array value"):
-        gekko_rust.inspect(m)
+        chameleon.inspect(m)
 
 
 def test_adapter_option_conversion(isolated_solve):
@@ -260,10 +258,10 @@ def test_adapter_option_conversion(isolated_solve):
         ([1, "a"], "[1, 'a']"),
     ):
         f.DMAX = value
-        assert gekko_rust.inspect(m)["parameters"][0]["options"]["DMAX"] == expect
+        assert chameleon.inspect(m)["parameters"][0]["options"]["DMAX"] == expect
     f.DMAX = None
     f.FSTATUS = object()
-    assert gekko_rust.inspect(m)["parameters"][0]["options"]["FSTATUS"].startswith("<object object")
+    assert chameleon.inspect(m)["parameters"][0]["options"]["FSTATUS"].startswith("<object object")
 
 
 def test_array_bounds_are_captured_as_nan(isolated_solve):
@@ -271,11 +269,11 @@ def test_array_bounds_are_captured_as_nan(isolated_solve):
     x = m.Var(1.0)
     x.LOWER = [1, 2]
     x.UPPER = np.array([3, 4])
-    e = gekko_rust.inspect(m)["variables"][0]
+    e = chameleon.inspect(m)["variables"][0]
     assert math.isnan(e["lower"]) and math.isnan(e["upper"])
     # Rejected before solving, never a NaN bound that every comparison ignores.
-    with pytest.raises(gekko_rust.UnsupportedFeatureError, match="LOWER must be a number") as ei:
-        gekko_rust.compile_model(m)
+    with pytest.raises(chameleon.UnsupportedFeatureError, match="LOWER must be a number") as ei:
+        chameleon.compile_model(m)
     features = {d["feature"] for d in ei.value.diagnostics}
     assert features == {"entity.bound_not_scalar"} and len(ei.value.diagnostics) == 2
 
@@ -284,7 +282,7 @@ def test_solver_options_dict_is_flattened(isolated_solve):
     m = _m()
     m.Var(1.0)
     m.solver_options = {"max_iter": 10}
-    assert gekko_rust.inspect(m)["solver_options"] == ["max_iter 10"]
+    assert chameleon.inspect(m)["solver_options"] == ["max_iter 10"]
 
 
 def test_object_files_ignores_paths_outside_the_model_folder(isolated_solve, tmp_path):
@@ -292,7 +290,7 @@ def test_object_files_ignores_paths_outside_the_model_folder(isolated_solve, tmp
     x = m.Var(1.0)
     y = m.Var()
     m.pwl(x, y, [0, 1, 2], [0, 1, 4])
-    assert "pwl1.txt" in gekko_rust.inspect(m)["object_files"]  # positive control
+    assert "pwl1.txt" in chameleon.inspect(m)["object_files"]  # positive control
     (tmp_path / "secret.txt").write_text("x")
     m._extra_files = [
         "../secret.txt",
@@ -303,7 +301,7 @@ def test_object_files_ignores_paths_outside_the_model_folder(isolated_solve, tmp
         "sub/y.txt",
         "missing.txt",
     ]
-    assert gekko_rust.inspect(m)["object_files"] == {}
+    assert chameleon.inspect(m)["object_files"] == {}
 
 
 def test_object_data_files_over_the_limit_are_refused(isolated_solve, monkeypatch):
@@ -313,7 +311,7 @@ def test_object_data_files_over_the_limit_are_refused(isolated_solve, monkeypatc
     m.pwl(x, y, [0, 1, 2], [0, 1, 4])
     monkeypatch.setattr(model_adapter, "OBJECT_FILES_MAX_BYTES", 4)
     with pytest.raises(ValueError, match="object data files exceed 4 bytes"):
-        gekko_rust.inspect(m)
+        chameleon.inspect(m)
 
 
 # ---- option values read by Rust and by solve.py -----------------------------------------------
@@ -326,7 +324,7 @@ def _fv_min(status=1, **opt):
     m.Minimize((f - 3) ** 2)
     for k, v in opt.items():
         setattr(m.options, k, v)
-    gekko_rust.solve(m, disp=False)
+    chameleon.solve(m, disp=False)
     return f.value[0]
 
 
@@ -338,7 +336,7 @@ def test_bool_option_values_read_numerically(isolated_solve):
 
 def test_text_entity_option_is_rejected_before_solving(isolated_solve):
     # Was read as "not set": STATUS = "on" silently left the FV fixed.
-    with pytest.raises(gekko_rust.ModelError, match="option STATUS must be a number") as ei:
+    with pytest.raises(chameleon.ModelError, match="option STATUS must be a number") as ei:
         _fv_min(status="on")
     assert ei.value.diagnostics[0]["entity"] == "parameter p1"
 
@@ -351,8 +349,8 @@ def test_text_global_option_is_rejected_before_solving(isolated_solve, opt):
     x = m.Var(1.0)
     m.Equation(x**2 == 4)
     setattr(m.options, opt, "yes")
-    with pytest.raises(gekko_rust.ModelError, match='must be a number, got "yes"') as ei:
-        gekko_rust.solve(m, disp=False)
+    with pytest.raises(chameleon.ModelError, match='must be a number, got "yes"') as ei:
+        chameleon.solve(m, disp=False)
     assert ei.value.diagnostics[0]["entity"] == f"m.options.{opt}"
     assert x.value == 1.0  # nothing was solved or written back
 
@@ -362,8 +360,8 @@ def test_python_int_beyond_i64_option_is_read_as_a_float(isolated_solve):
     x = m.Var(1.0)
     m.Equation(x**2 == 4)
     m.options.MAX_TIME = 10**30
-    assert gekko_rust.inspect(m)["global_options"]["MAX_TIME"] == 10**30
-    gekko_rust.solve(m, disp=False)
+    assert chameleon.inspect(m)["global_options"]["MAX_TIME"] == 10**30
+    chameleon.solve(m, disp=False)
     assert m.options.APPSTATUS == 1 and x.value[0] == pytest.approx(2.0, abs=1e-6)
 
 
@@ -376,8 +374,8 @@ def test_array_valued_entity_option_reaches_rust(isolated_solve):
     f.STATUS = 1
     m.Equation(x.dt() == -f * x)
     m.options.IMODE = 4
-    assert gekko_rust.inspect(m)["parameters"][0]["options"]["DMAX"] == [1.0, 2.0]
-    gekko_rust.solve(m, disp=False)
+    assert chameleon.inspect(m)["parameters"][0]["options"]["DMAX"] == [1.0, 2.0]
+    chameleon.solve(m, disp=False)
     assert m.options.APPSTATUS == 1
 
 
@@ -399,15 +397,15 @@ def test_invalid_numeric_options_are_model_errors(isolated_solve, opt, val, msg)
     x = m.Var(1.0)
     m.Equation(x**2 == 4)
     setattr(m.options, opt, val)
-    with pytest.raises(gekko_rust.ModelError, match=msg):
-        gekko_rust.solver_options(m)
+    with pytest.raises(chameleon.ModelError, match=msg):
+        chameleon.solver_options(m)
 
 
 def test_none_options_take_their_defaults(isolated_solve):
     m = _m()
     m.options.RTOL = None
     m.options.MAX_TIME = None
-    assert gekko_rust.solver_options(m) == {"tol": 1e-6, "max_iter": 250, "max_time": 1e20}
+    assert chameleon.solver_options(m) == {"tol": 1e-6, "max_iter": 250, "max_time": 1e20}
 
 
 # ---- solve(): repr, solver_extension, status names --------------------------------------------
@@ -417,7 +415,7 @@ def test_result_repr(isolated_solve):
     m = _m()
     x = m.Var(1.0)
     m.Equation(x**2 == 4)
-    gekko_rust.solve(m, disp=False)
+    chameleon.solve(m, disp=False)
     assert repr(m._rust_result).startswith("RustSolveResult(status='converged', objective=")
 
 
@@ -425,8 +423,9 @@ def test_solver_extension_entry_point_is_routed(isolated_solve, ext):
     m = _m()
     x = m.Var(1.0)
     m.Equation(x**2 == 4)
-    with pytest.raises(ValueError, match="Solver extension requires a string"):
-        m.solver_extension(disp=False)  # not RUST: GEKKO's original runs (and refuses)
+    m.options.SOLVER_EXTENSION = "UNSUPPORTED_EXT"
+    with pytest.raises(chameleon.UnsupportedFeatureError, match="Unsupported SOLVER_EXTENSION"):
+        m.solver_extension(disp=False)
     m.options.SOLVER_EXTENSION = "RUST"
     assert m.solver_extension(disp=False) is None
     assert m.options.APPSTATUS == 1 and x.value[0] == pytest.approx(2.0, abs=1e-6)
@@ -454,7 +453,7 @@ def test_solver_statuses_are_named(isolated_solve, kind, status):
         for i in range(1099):
             m.Equation(xs[i + 1] == xs[i] + 1)
         ls = "dense"
-    r = gekko_rust.solve(m, disp=False, debug=0, linear_solver=ls)
+    r = chameleon.solve(m, disp=False, debug=0, linear_solver=ls)
     assert r.status == status and not r.success and m.options.APPSTATUS == 0
     if status == "linear_solver_failed":
         assert "dense limit 2000" in r.message
@@ -473,7 +472,7 @@ def test_elastic_product_inequality_can_fail_complementarity(isolated_solve, ext
     m.Minimize(u**2)
     m.options.IMODE = 6
     m.options.SOLVER_EXTENSION = "RUST"
-    r = gekko_rust.solve(m, disp=False, debug=0)
+    r = chameleon.solve(m, disp=False, debug=0)
     assert r.status == "complementarity_failed" and not r.success
     assert "a complementarity condition is not met" in r.message
     assert m.options.APPSTATUS == 0
@@ -511,7 +510,7 @@ def test_imode4_failed_retry_keeps_the_first_report(isolated_solve, ext):
     m.options.IMODE = 4
     m.options.SOLVER_EXTENSION = "RUST"
     with pytest.raises(
-        gekko_rust.SolveError, match=r"after one retry from the sequential start \(A-31\)"
+        chameleon.SolveError, match=r"after one retry from the sequential start \(A-31\)"
     ):
         m.solve(disp=False)
     r = m._rust_result
@@ -608,7 +607,7 @@ def test_imode7_blow_up_is_an_integration_failure(isolated_solve, ext):
     m.Equation(x.dt() == x**2)  # x = 1/(1-t) blows up at t = 1
     m.options.IMODE = 7
     m.options.SOLVER_EXTENSION = "RUST"
-    with pytest.raises(gekko_rust.SolveError, match="integration_failed"):
+    with pytest.raises(chameleon.SolveError, match="integration_failed"):
         m.solve(disp=False)
     r = m._rust_result
     assert r.status == "integration_failed" and not r.success
@@ -623,7 +622,7 @@ def test_imode7_failed_integration_reports_nan_constraints(isolated_solve, ext):
     m.Equation(x.dt() == m.log(x))  # log(0) is a domain error at the start
     m.options.IMODE = 7
     m.options.SOLVER_EXTENSION = "RUST"
-    with pytest.raises(gekko_rust.SolveError, match="no consistent initial values"):
+    with pytest.raises(chameleon.SolveError, match="no consistent initial values"):
         m.solve(disp=False)
     assert m._rust_result.constraints and all(math.isnan(c) for c in m._rust_result.constraints)
 
@@ -645,12 +644,12 @@ def test_imode7_inequality_is_checked_not_imposed(isolated_solve, ext):
     assert m._rust_result.status == "converged"
 
     m = _imode7_with_inequality(lambda x: -x, lambda x: x >= 0.5)  # exp(-1) = 0.37 < 0.5
-    with pytest.raises(gekko_rust.SolveError, match="bound_violated"):
+    with pytest.raises(chameleon.SolveError, match="bound_violated"):
         m.solve(disp=False)
     assert "equation 2 does not hold at t = 1" in m._rust_result.message
 
     m = _imode7_with_inequality(lambda x: 1 + 0 * x, lambda x: x <= 2)  # x = 1 + t > 2 for t > 1
-    with pytest.raises(gekko_rust.SolveError, match="bound_violated"):
+    with pytest.raises(chameleon.SolveError, match="bound_violated"):
         m.solve(disp=False)
     assert "bounds [-inf, 0]" in m._rust_result.message
 
@@ -712,7 +711,7 @@ def test_sensitivity_with_a_cv_in_imode1(isolated_solve):
     m.Minimize(c)
     m.options.IMODE = 1
     m.options.SENSITIVITY = 1
-    gekko_rust.solve(m, disp=False)
+    chameleon.solve(m, disp=False)
     assert m.options.APPSTATUS == 1 and c.value[0] == pytest.approx(6.0, abs=1e-8)
     import os
 

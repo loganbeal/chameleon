@@ -3,11 +3,11 @@ resolver = "2"
 members = ["crates/gekko-rs-core", "crates/gekko-rs-autodiff", "crates/gekko-rs-linalg", "crates/gekko-rs-solvers", "crates/gekko-rs-gekko"]
 
 [workspace.package]
-version = "0.0.1"
+version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 rust-version = "1.80"
-repository = "https://github.com/abe-mart/gekko-rs"
+repository = "https://github.com/loganbeal/chameleon"
 publish = false
 
 [workspace.dependencies]

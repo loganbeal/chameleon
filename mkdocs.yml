@@ -63,6 +63,7 @@ nav:
       - Interior point: numerical/interior-point.md
       - Filter line search: numerical/filter-line-search.md
       - Automatic differentiation: numerical/automatic-differentiation.md
+      - Explicit intermediates: numerical/intermediates.md
       - Collocation: numerical/collocation.md
       - Shooting: numerical/shooting.md
       - Shooting with pins: numerical/shooting-pins.md
