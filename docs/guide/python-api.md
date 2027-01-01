@@ -250,11 +250,12 @@ Every solve stores one in `m._rust_result` (and [`solve`](#solve) returns it).
 | `minlp` | Models with integer variables: nodes, NLP solves, incumbent, best bound, why the search stopped |
 | `retry` | IMODE 4: the first attempt's status when the solve was retried from a sequential start, else `None` |
 | `mu` | Final barrier parameter `μ` |
+| `cv_type` | Active CV objective norm (`1` = ℓ₁ dead-band `SPHI`/`SPLO`, `2` = ℓ₂ squared error `SP`) |
 | `collocation_time`, `collocation_trajectories` | Full Gauss–Lobatto time grid and variable values at every collocation node |
 | `derivatives`, `collocation_derivatives` | Grid-point (`NaN` at `t_0`) and full collocation-node time derivatives `dx/dt` |
-| `reference_trajectories` | Controlled CV `{name: {"sp", "sphi", "splo"}}` on `time` (in biased units) |
+| `reference_trajectories` | Controlled CV `{name: {"cv_type", "active", "sp", "sphi", "splo"}}` on `time` (in biased units; active trajectories are also written directly onto each CV as `TR_SP` for `CV_TYPE=2` or `TR_HI`/`TR_LO` for `CV_TYPE=1`) |
 | `biased_trajectories` | Biased CV predictions `{name: [y_k + BIAS, ...]}` matching `CV.PRED` |
-| `tracking_errors` | Per-CV `{"bias", "sp_error", "upper_violation", "lower_violation"}` on `time` |
+| `tracking_errors` | Per-CV `{"cv_type", "active", "bias", "sp_error", "upper_violation", "lower_violation"}` on `time` |
 | `mhe_windows` | IMODE 5/8 estimation windows (collocation + grid measurements, priors, solutions, errors) |
 | `entity_duals` | Per-entity bound multipliers `{name: {"z_lower", "z_upper"}}` shaped like `VALUE` |
 | `equation_multipliers`, `equation_residuals` | `{constraint_label: value}` dictionaries |

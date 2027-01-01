@@ -215,27 +215,34 @@ option has an effect; in other modes it is accepted and ignored.
 
 ### CV (controlled variable)
 
-CV tuning options apply in IMODE 3 and 6 (and 9) when `STATUS = 1`; in IMODE 2 and 5 a CV is
-fitted to its measurements; in IMODE 4 they have no effect.
+CV tuning options apply in IMODE 3, 6, and 9 when `STATUS = 1`; in IMODE 2 and 5 a CV is fitted
+to its measurements; in IMODE 4 they have no effect.
+
+> **1-norm (`CV_TYPE = 1`, default) vs. 2-norm (`CV_TYPE = 2`):**
+> `CV_TYPE = 1` uses `SPHI`, `SPLO`, `WSPHI`, `WSPLO`, and `TR_OPEN` (and populates `y.TR_HI` /
+> `y.TR_LO`); `CV_TYPE = 2` uses `SP` and `WSP` (and populates `y.TR_SP`). Setting inactive options
+> for the chosen `CV_TYPE` emits a `UserWarning`. See
+> [Closed-loop MPC/MHE & state persistence](mpc-state-persistence.md#1-norm-cv_type1-vs-2-norm-cv_type2-cv-objectives--reference-trajectories).
 
 | Option | Class | Meaning |
 |---|---|---|
 | `STATUS` | Honoured | 1 adds the set-point or dead-band objective (A-18, A-45). `COLDSTART >= 1` turns it off for the solve. |
-| `SP` | Honoured | Target when `CV_TYPE = 2`. Unset, it defaults to the CV's declared value (its scalar `VALUE`, else 1), frozen on the first solve (A-45). |
-| `SPHI`, `SPLO` | Honoured | Dead band when `CV_TYPE = 1`. The band `[SPLO, SPHI]` is used only if both are set; otherwise it collapses to the declared value on the first solve and the unset side takes that value later (A-45). Values of 1e20 or more in size count as unbounded. |
-| `WSP`, `WSPHI`, `WSPLO` | Honoured | Weights on the squared error and on excursions above `SPHI` / below `SPLO`. Default 20. |
+| `SP` | Honoured (`CV_TYPE = 2` only) | Target when `CV_TYPE = 2` (ignored with a `UserWarning` when `CV_TYPE = 1`). Unset, it defaults to the CV's declared value (its scalar `VALUE`, else 1), frozen on the first solve (A-45). |
+| `SPHI`, `SPLO` | Honoured (`CV_TYPE = 1` only) | Dead band when `CV_TYPE = 1` (ignored with a `UserWarning` when `CV_TYPE = 2`). On cycle 0, both `SPHI` and `SPLO` must be set to activate the band (setting only one warns and collapses to the declared value; use `±1e20` for one-sided control) (A-45). |
+| `WSP`, `WSPHI`, `WSPLO` | Honoured | Weights on squared error (`WSP`, `CV_TYPE = 2`) and excursions above `SPHI` / below `SPLO` (`WSPHI`/`WSPLO`, `CV_TYPE = 1`). Default 20. |
 | `TAU` | Honoured | Time constant of the reference trajectory, default 1 (A-18). |
 | `TR_INIT` | Honoured | 0: trajectory starts at the set point. 1 or 2: starts at `y(t_0) + BIAS`; on repeated solves 1 continues the previous trajectory from the third solve on and 2 restarts every solve (A-28). |
-| `TR_OPEN` | Honoured | Opening of the trajectory funnel (with `TR_INIT >= 1`), default 1. |
-| `BIAS` | Honoured | Additive offset seen by set-point terms in IMODE 6. Set to `MEAS - y(t_0)` when a measurement applies after the first solve; written back to `CV.BIAS` after each solve. Not used in IMODE 4 or 5. |
-| `FSTATUS` | Honoured | In IMODE 2 and 5: `0` or `1` (default `1` fits the CV to its values/measurements; fractions rejected). In IMODE 6: `0 < FSTATUS <= 1` applies IMC/DMC exponentially filtered output bias updating (`bias_new = (1 - FSTATUS) * bias_old + FSTATUS * (MEAS - y)`). |
-| `MEAS` | Honoured, limited | IMODE 6: no effect on a first solve (A-22), later sets `BIAS`. IMODE 5: newest point of the estimation window. IMODE 4: ignored. Rejected in steady-state modes (`cv.meas`). A `MEAS` set together with new values is dropped, as GEKKO does. |
+| `TR_OPEN` | Honoured (`CV_TYPE = 1` only) | Opening of the dead-band trajectory funnel (with `TR_INIT >= 1`), default 1 (ignored with a `UserWarning` under `CV_TYPE = 2`). |
+| `BIAS` | Honoured | Additive offset seen by set-point terms in IMODE 6/9: updated from `MEAS` after the first solve and written back to `CV.BIAS`. Note: `CV.value` remains the **unbiased** model trajectory (satisfying equations), while `CV.PRED` (`= value + BIAS`) tracks `SP`/`SPHI`/`SPLO` and aligns with `TR_SP`/`TR_HI`/`TR_LO`. Not used in IMODE 4 or 5. |
+| `FSTATUS` | Honoured | Any fraction in `[0, 1]`. In IMODE 2 and 5: scales `WMEAS` by `FSTATUS` (default `1`). In IMODE 6: blends `BIAS = FSTATUS * (MEAS - y(t_0)) + (1 - FSTATUS) * prev_BIAS` (`STATUS = 1`) or `y(t_0)` (`STATUS = 0`). Values outside `[0, 1]` are rejected. |
+| `MEAS` | Honoured, limited | IMODE 6: no effect on a first solve (A-22), later updates `BIAS`. IMODE 5: newest point of the estimation window. IMODE 4: ignored. Rejected in steady-state modes (`cv.meas`). A `MEAS` set together with new values is dropped, as GEKKO does. |
 | `WMEAS`, `WMODEL` | Honoured (IMODE 2, 5, 8) | Weights on the measurement mismatch (default 20) and on the model change (default 2). |
 | `MEAS_GAP` | Honoured (`EV_TYPE = 1`) | Dead band of half-width `MEAS_GAP / 2` around each measurement, default 1e-3. |
 | `FDELAY` | Honoured (IMODE 5, 8) | Measurement delay in steps (the measurement sits at `t_(N-FDELAY)`), default 0. |
 | `COST` | Honoured | See MV. |
 | `TIER` | Honoured (IMODE 3, 6) | DMC priority tier (`>= 1`, smaller = higher priority; `0` or `None` = hard). Lifts `LOWER`/`UPPER` and `[SPLO, SPHI]` into soft prioritized constraints across the control window (`k >= CV_WGT_START`) so infeasible upsets give up lower-priority CVs first instead of failing. See [Reliability and model manipulations](reliability-and-reductions.md#2-tiered-constraint-and-equation-give-up). |
-| `PRED`, `MODEL`, `LSTVAL` | Not computed | Output options, not written. |
+| `PRED`, `MODEL`, `LSTVAL` | Output (written) | `PRED`: biased trajectory `y + BIAS` in control modes (matches `SP`/`SPHI`/`SPLO`); `MODEL`: unbiased model scalar (`y[0]` in MPC, `y[-1]` in MHE); `LSTVAL`: `y[0]`. |
+| `TR_SP`, `TR_HI`, `TR_LO` | Output (written) | Reference trajectories on `m.time` in biased units (matching `PRED`): `TR_SP` is populated for `CV_TYPE = 2` (`TR_HI`/`TR_LO` are `None`), and `TR_HI`/`TR_LO` are populated for `CV_TYPE = 1` (`TR_SP` is `None`). |
 | `CRITICAL`, `VDVL`, `VLACTION`, `VLHI`, `VLLO` | Ignored | Not read. |
 
 Every row is backed by tests listed in the [manifest](../compatibility/manifest.toml); the maths is

@@ -125,26 +125,77 @@ are verified with a **64-bit FNV-1a checksum** and `GKST` magic header.
 
 ---
 
-## 4. Entity outputs and plotting diagnostics
+## 4. Entity outputs, reference trajectories, and plotting diagnostics
 
-After every successful solve, standard GEKKO entity outputs are populated directly on the entity
-objects:
+After every successful solve, standard GEKKO entity outputs and active CV reference trajectories
+are populated directly on the entity objects:
 
 | Entity | Populated attributes |
 |---|---|
 | `FV` | `NEWVAL`, `LSTVAL` |
 | `MV` | `NEWVAL`, `NXTVAL`, `LSTVAL`, `PRED`, `DPRED`, `AWS` |
 | `SV` | `MODEL`, `PRED` |
-| `CV` | `MODEL`, `PRED` (`y + BIAS` in control modes), `LSTVAL`, `BIAS` |
+| `CV` | `MODEL`, `PRED` (`y + BIAS` in control modes), `LSTVAL`, `BIAS`, plus active reference trajectories: `TR_SP` (`CV_TYPE=2`) or `TR_HI`, `TR_LO` (`CV_TYPE=1`) |
 
-And `m._rust_result` (`RustSolveResult`) exposes lazy, cached diagnostic properties that replace
+### 1-norm (`CV_TYPE=1`) vs. 2-norm (`CV_TYPE=2`) CV objectives & reference trajectories
+
+GEKKO defaults to `m.options.CV_TYPE = 1` (1-norm dead-band), **not** `CV_TYPE = 2` (2-norm
+squared error). The two modes use completely separate setpoint and weight options:
+
+| Feature | `m.options.CV_TYPE = 1` (1-norm dead-band, **default**) | `m.options.CV_TYPE = 2` (2-norm squared error) |
+|---|---|---|
+| Objective term | `WSPHI * max(0, y_pred - r_hi) + WSPLO * max(0, r_lo - y_pred)` | `WSP * (y_pred - r_sp)^2` |
+| Active target options | `SPHI` and `SPLO` (**both** must be set on cycle 0; use `±1e20` for one-sided control) | `SP` |
+| Active weight options | `WSPHI`, `WSPLO` | `WSP` |
+| Reference trajectory options | `TR_INIT`, `TAU`, `TR_OPEN` | `TR_INIT`, `TAU` (`TR_OPEN` ignored) |
+| Ignored options (emit `UserWarning`) | `SP`, `WSP` (and setting only one of `SPHI`/`SPLO` on cycle 0) | `SPHI`, `SPLO`, `WSPHI`, `WSPLO`, `TR_OPEN` |
+| Populated CV attributes | `y.TR_HI`, `y.TR_LO` (`y.TR_SP` is `None`) | `y.TR_SP` (`y.TR_HI` and `y.TR_LO` are `None`) |
+| `res.reference_trajectories[name]["active"]` | `("sphi", "splo")` | `("sp",)` |
+
+GEKKO-RS keeps strict GEKKO 1.3.3 compatibility and emits a `UserWarning` whenever an inactive
+option for the chosen `CV_TYPE` is set, and prints the active `CV_TYPE` in `disp=True` output.
+
+### Why `y.value` differs from `SP` when `MEAS` is fed (unbiased `y.value` vs. biased `y.PRED`)
+
+When you feed a plant measurement `y.MEAS` on cycle `CYCLECOUNT >= 1` in control mode (IMODE 6/9),
+GEKKO updates `y.BIAS = FSTATUS * (MEAS - y(t_0)) + (1 - FSTATUS) * prev_BIAS`:
+
+- **`y.value`** holds the **unbiased model trajectory** so that your model equations
+  (`m.Equation(...)`) remain satisfied at every point on `m.time`.
+- **`y.PRED`** holds the **biased plant prediction** (`y.value + y.BIAS`) that the MPC objective
+  actually drives toward `SP` / `[SPLO, SPHI]`.
+- **`y.TR_SP`** (or **`y.TR_HI` / `y.TR_LO`**) are returned in **biased units** so they plot
+  directly on top of `y.PRED` and `y.SP` / `y.SPHI` / `y.SPLO`.
+
+Whenever a controlled CV first acquires a nonzero `BIAS`, GEKKO-RS emits a one-time `UserWarning`
+and prints a `CV bias:` note in `disp=True` output pointing you to `y.PRED`.
+
+### Plotting recipes
+
+```python
+import matplotlib.pyplot as plt
+
+# 2-norm (m.options.CV_TYPE = 2): plot biased prediction against SP reference trajectory
+plt.plot(m.time, y.PRED, label="CV prediction (value + BIAS)")
+plt.plot(m.time, y.TR_SP, "--", label="Reference trajectory (TR_SP)")
+plt.plot(m.time, y.value, ":", label="Unbiased model (value)")
+
+# 1-norm (m.options.CV_TYPE = 1): plot biased prediction against HI/LO dead-band funnel
+plt.plot(m.time, y.PRED, label="CV prediction (value + BIAS)")
+plt.plot(m.time, y.TR_HI, "--", label="Upper trajectory (TR_HI)")
+plt.plot(m.time, y.TR_LO, "--", label="Lower trajectory (TR_LO)")
+```
+
+### Rich diagnostics on `m._rust_result`
+
+`m._rust_result` (`RustSolveResult`) exposes lazy, cached diagnostic properties that replace
 APMonitor's text files:
 
 | Property / Method | Replaces | Contents |
 |---|---|---|
-| `res.reference_trajectories` | SP/SPHI/SPLO files | `{cv: {"sp", "sphi", "splo"}}` on `res.time` (biased units) |
+| `res.reference_trajectories` | SP/SPHI/SPLO files | `{cv: {"cv_type", "active", "sp", "sphi", "splo"}}` on `res.time` (biased units) |
 | `res.biased_trajectories` | `CV.PRED` | `{cv: [y_k + BIAS, ...]}` on `res.time` |
-| `res.tracking_errors` | manual post-processing | `{cv: {"bias", "sp_error", "upper_violation", "lower_violation"}}` |
+| `res.tracking_errors` | manual post-processing | `{cv: {"cv_type", "active", "bias", "sp_error", "upper_violation", "lower_violation"}}` |
 | `res.mhe_windows` | MHE window dump | `{cv: {"collocation_time", "measurements", "prior", "solution", "measurement_error", "model_error", "grid_*"}}` |
 | `res.derivatives` / `res.collocation_derivatives` | `.dxdt` | `dx/dt` on `res.time` and at every collocation node |
 | `res.collocation_time` / `res.collocation_trajectories` | internal collocation dump | All variable values on the full Gauss–Lobatto grid |

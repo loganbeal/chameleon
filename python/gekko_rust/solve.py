@@ -23,6 +23,7 @@ from typing import Any
 from . import _native
 from ._native import GekkoRustError, ModelError
 from .model_adapter import (
+    BIAS_WARNED_ATTR,
     CV_SET_POINTS_ATTR,
     MEAS_WINDOWS_ATTR,
     REF_STARTS_ATTR,
@@ -143,6 +144,7 @@ class RustSolveResult:
         # iterations, or None when there was no retry.
         self.retry: dict | None = None
         self.imode: int = int(getattr(compiled, "imode", 3))
+        self.cv_type: int = int(getattr(compiled, "cv_type", 1))
         self.nodes: int | None = getattr(compiled, "nodes", None)
         self.cv_biases: dict[str, float] = dict(getattr(compiled, "cv_biases", ()))
         time = compiled.time
@@ -363,19 +365,31 @@ class RustSolveResult:
         return out
 
     @property
-    def reference_trajectories(self) -> dict[str, dict[str, list[float]]]:
-        """Controlled CV reference trajectories ``{'sp', 'sphi', 'splo'}`` on ``self.time``.
+    def reference_trajectories(self) -> dict[str, dict[str, Any]]:
+        """Controlled CV reference trajectories on ``self.time``.
 
-        Values are in the biased units of the objective (matching ``CV.PRED`` /
+        Each entry contains ``cv_type`` (``1`` = ℓ₁ dead-band using ``sphi``/``splo``;
+        ``2`` = ℓ₂ squared error using ``sp``), ``active`` (tuple of the trajectory keys that
+        entered the objective: ``("sphi", "splo")`` or ``("sp",)``), and the trajectories
+        ``sp``, ``sphi``, ``splo``.
+
+        All values are in the biased units of the objective (matching ``CV.PRED`` /
         ``biased_trajectories``) so they can be plotted directly together.
         """
         cached = self._cache.get("reference_trajectories")
         if cached is not None:
             return cached
-        out: dict[str, dict[str, list[float]]] = {}
+        out: dict[str, dict[str, Any]] = {}
+        active = ("sp",) if self.cv_type == 2 else ("sphi", "splo")
         for name, refs in getattr(self._compiled, "reference_trajectories", ()):
             sp, sphi, splo = refs
-            out[name] = {"sp": list(sp), "sphi": list(sphi), "splo": list(splo)}
+            out[name] = {
+                "cv_type": self.cv_type,
+                "active": active,
+                "sp": list(sp),
+                "sphi": list(sphi),
+                "splo": list(splo),
+            }
         self._cache["reference_trajectories"] = out
         return out
 
@@ -383,20 +397,25 @@ class RustSolveResult:
     def tracking_errors(self) -> dict[str, dict[str, Any]]:
         """Per-CV control tracking errors on ``self.time`` for plotting and tuning.
 
-        Each entry contains ``bias``, ``sp_error`` (``pred - sp``), ``upper_violation``
-        (``max(0, pred - sphi)``), and ``lower_violation`` (``max(0, splo - pred)``).
+        Each entry contains ``cv_type``, ``active`` (``("sp_error",)`` for ``CV_TYPE=2`` or
+        ``("upper_violation", "lower_violation")`` for ``CV_TYPE=1``), ``bias``,
+        ``sp_error`` (``pred - sp``), ``upper_violation`` (``max(0, pred - sphi)``), and
+        ``lower_violation`` (``max(0, splo - pred)``).
         """
         cached = self._cache.get("tracking_errors")
         if cached is not None:
             return cached
         out: dict[str, dict[str, Any]] = {}
         biased = self.biased_trajectories
+        active = ("sp_error",) if self.cv_type == 2 else ("upper_violation", "lower_violation")
         for name, refs in self.reference_trajectories.items():
             pred = biased.get(name)
             if pred is None:
                 continue
             sp, sphi, splo = refs["sp"], refs["sphi"], refs["splo"]
             out[name] = {
+                "cv_type": self.cv_type,
+                "active": active,
                 "bias": self.cv_biases.get(name, 0.0),
                 "sp_error": [y - r for y, r in zip(pred, sp)],
                 "upper_violation": [max(0.0, y - hi) for y, hi in zip(pred, sphi)],
@@ -722,6 +741,19 @@ def _print_log(res: RustSolveResult, compiled: Any) -> None:
     print(f" Solve time:    {res.solve_time:.4f} s")
     if res.released_equations:
         print(f" Released eqs:  {len(res.released_equations)}")
+    if res.imode in (3, 6, 9) and (res.reference_trajectories or res.cv_biases):
+        if res.cv_type == 2:
+            print(" CV objective:  CV_TYPE=2 (2-norm squared error: SP / WSP -> TR_SP)")
+        else:
+            print(
+                " CV objective:  CV_TYPE=1 (1-norm dead-band: SPHI, SPLO / WSPHI, WSPLO -> TR_HI, TR_LO)"
+            )
+        for name, bias in res.cv_biases.items():
+            if abs(bias) > 1e-12:
+                print(
+                    f" CV bias:       {name} BIAS={bias:+.6g} "
+                    f"({name}.value is unbiased model; {name}.PRED = value + BIAS tracks SP)"
+                )
     print("-" * 74)
 
 
@@ -770,7 +802,8 @@ def _is_active_interior(val: float, lower: Any, upper: Any) -> int:
 
 
 def _write_entity_outputs(m: Any, res: RustSolveResult, pre_values: dict[str, float]) -> None:
-    """Populate GEKKO per-entity output attributes (NEWVAL, NXTVAL, LSTVAL, PRED, DPRED, AWS, MODEL)."""
+    """Populate GEKKO per-entity output attributes (NEWVAL, NXTVAL, LSTVAL, PRED, DPRED, AWS,
+    MODEL, and CV reference trajectories TR_SP / TR_HI / TR_LO)."""
     is_dynamic = res.time is not None
     is_mhe = res.imode in (5, 8)
     is_control = res.imode in (3, 6, 9)
@@ -784,6 +817,7 @@ def _write_entity_outputs(m: Any, res: RustSolveResult, pre_values: dict[str, fl
             {alias: scalars[target] for alias, target in res.aliases if target in scalars}
         )
         traj = {k: [v] for k, v in scalars.items()}
+    refs_map = res.reference_trajectories if (is_dynamic and is_control) else {}
 
     for e in list(m._parameters) + list(m._variables):
         d = e.__dict__
@@ -823,6 +857,101 @@ def _write_entity_outputs(m: Any, res: RustSolveResult, pre_values: dict[str, fl
             d["MODEL"] = vals[-1] if is_mhe else vals[0]
             d["PRED"] = [v + bias for v in vals] if is_dynamic else (vals[0] + bias)
             d["LSTVAL"] = vals[0]
+            refs = refs_map.get(name)
+            if refs is not None:
+                if res.cv_type == 2:
+                    d["TR_SP"] = list(refs["sp"])
+                    d["TR_HI"] = None
+                    d["TR_LO"] = None
+                else:
+                    d["TR_SP"] = None
+                    d["TR_HI"] = list(refs["sphi"])
+                    d["TR_LO"] = list(refs["splo"])
+            else:
+                d["TR_SP"] = None
+                d["TR_HI"] = None
+                d["TR_LO"] = None
+
+
+def _warn_cv_option_mismatches(raw: dict) -> None:
+    """Warn when a controlled CV sets setpoint/weight options inactive for the chosen CV_TYPE."""
+    imode = int(_global(raw, "IMODE", 3.0))
+    if imode not in (3, 6, 9) or _global(raw, "COLDSTART", 0.0) >= 1.0:
+        return
+    cv_type = 2 if _global(raw, "CV_TYPE", 1.0) == 2.0 else 1
+    cyclecount = int(_global(raw, "CYCLECOUNT", 0.0))
+    for v in raw.get("variables", ()):
+        if v.get("class") != "CV":
+            continue
+        opts = v.get("options") or {}
+        status = opts.get("STATUS", 0)
+        try:
+            if float(status) == 0.0:
+                continue
+        except (TypeError, ValueError):
+            continue
+        name = v.get("name", "cv")
+        if cv_type == 1:
+            ignored = [k for k in ("SP", "WSP") if k in opts]
+            if ignored:
+                joined = ", ".join(ignored)
+                warnings.warn(
+                    f"gekko_rust: CV '{name}' sets {joined}, which is ignored when "
+                    "m.options.CV_TYPE=1 (1-norm dead-band uses SPHI/SPLO and WSPHI/WSPLO). "
+                    "Set m.options.CV_TYPE = 2 to track SP, or set both SPHI and SPLO for a "
+                    "1-norm dead-band.",
+                    UserWarning,
+                    stacklevel=3,
+                )
+            has_hi = "SPHI" in opts
+            has_lo = "SPLO" in opts
+            if cyclecount == 0 and (has_hi != has_lo):
+                set_name = "SPHI" if has_hi else "SPLO"
+                missing_name = "SPLO" if has_hi else "SPHI"
+                missing_val = "-1e20" if has_hi else "1e20"
+                warnings.warn(
+                    f"gekko_rust: CV '{name}' sets {set_name} without {missing_name} under "
+                    "m.options.CV_TYPE=1 on the first solve. GEKKO 1.3.3 requires both SPHI and "
+                    "SPLO to activate the 1-norm dead-band on cycle 0 (otherwise it tracks the "
+                    f"initial value). Set both SPHI and SPLO (e.g. {missing_name}={missing_val} "
+                    "for one-sided control), or set m.options.CV_TYPE = 2 with SP.",
+                    UserWarning,
+                    stacklevel=3,
+                )
+        else:
+            ignored = [k for k in ("SPHI", "SPLO", "WSPHI", "WSPLO", "TR_OPEN") if k in opts]
+            if ignored:
+                joined = ", ".join(ignored)
+                warnings.warn(
+                    f"gekko_rust: CV '{name}' sets {joined}, which is ignored when "
+                    "m.options.CV_TYPE=2 (2-norm squared error uses SP and WSP). Set "
+                    "m.options.CV_TYPE = 1 for a 1-norm dead-band, or set SP/WSP for 2-norm "
+                    "tracking.",
+                    UserWarning,
+                    stacklevel=3,
+                )
+
+
+def _warn_cv_bias(m: Any, res: RustSolveResult) -> None:
+    """Emit a once-per-CV UserWarning when a controlled CV first acquires nonzero BIAS."""
+    if not res.success or res.imode not in (3, 6, 9) or not res.cv_biases:
+        return
+    warned = m.__dict__.get(BIAS_WARNED_ATTR)
+    if not isinstance(warned, set):
+        warned = set()
+        m.__dict__[BIAS_WARNED_ATTR] = warned
+    for name, bias in res.cv_biases.items():
+        if abs(bias) > 1e-12 and name not in warned:
+            warned.add(name)
+            traj_attr = f"{name}.TR_SP" if res.cv_type == 2 else f"{name}.TR_HI / {name}.TR_LO"
+            warnings.warn(
+                f"gekko_rust: CV '{name}' has nonzero BIAS ({bias:+.6g}) from MEAS. "
+                f"'{name}.value' holds the unbiased model prediction (satisfying the model "
+                f"equations), while '{name}.PRED' (= {name}.value + {name}.BIAS) is the biased "
+                f"prediction that tracks SP/SPHI/SPLO and aligns with {traj_attr}.",
+                UserWarning,
+                stacklevel=3,
+            )
 
 
 def _write_back(m: Any, res: RustSolveResult) -> None:
@@ -979,6 +1108,7 @@ def solve(
             load_state(m, path=resolved_state_path, missing_ok=True, fmt=state_format)
     raw = extract(m, binary_arrays=True)
     compiled = _native.compile_raw(raw, "solve")
+    _warn_cv_option_mismatches(raw)
     _clear_dropped_meas(m)
     options = solver_options(m)
     options["algorithm"] = algorithm
@@ -1070,6 +1200,7 @@ def solve(
         _write_back(m, res)
         _write_cycle_state(m, compiled, res)
         _write_entity_outputs(m, res, pre_values)
+        _warn_cv_bias(m, res)
         if raw.get("cv_set_points"):
             m.__dict__[CV_SET_POINTS_ATTR] = dict(raw["cv_set_points"])
         if _global(raw, "SENSITIVITY", 0) != 0 and res.time is None:

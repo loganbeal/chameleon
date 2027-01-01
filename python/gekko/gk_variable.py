@@ -193,8 +193,11 @@ class GK_CV(GK_SV):
         self.STATUS = None
         self.TAU = None
         self.TIER = None
+        self.TR_HI = None
         self.TR_INIT = 0
+        self.TR_LO = None
         self.TR_OPEN = None
+        self.TR_SP = None
         self.VDVL = None
         self.VLACTION = None
         self.VLHI = None

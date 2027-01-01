@@ -1029,6 +1029,8 @@ pub struct PyCompiledModel {
     notes: Vec<String>,
     /// Original GEKKO IMODE (1..=9).
     imode: i64,
+    /// Active CV objective norm (`CV_TYPE`: 1 = ℓ₁ dead-band, 2 = ℓ₂ squared error).
+    cv_type: u8,
     /// Shifted primal-dual warm start from the previous cycle (applied when COLDSTART == 0).
     warm_start: Option<gekko_rs_solvers::WarmStart>,
 }
@@ -1550,6 +1552,12 @@ impl PyCompiledModel {
     #[getter]
     fn imode(&self) -> i64 {
         self.imode
+    }
+
+    /// Active CV objective norm (`CV_TYPE`: 1 = ℓ₁ dead-band, 2 = ℓ₂ squared error).
+    #[getter]
+    fn cv_type(&self) -> u8 {
+        self.cv_type
     }
 
     /// Number of collocation nodes per interval (NODES, default 2; None for steady-state).
@@ -3033,6 +3041,17 @@ fn compile_raw(
         }
         let inner = CompiledModel::new_with_options(model, dmc.model_reduce)
             .map_err(|e| model_error_to_py(py, &e))?;
+        let cv_type = if raw
+            .global_options
+            .get("CV_TYPE")
+            .and_then(crate::raw::OptionValue::as_f64)
+            .unwrap_or(1.0)
+            == 2.0
+        {
+            2
+        } else {
+            1
+        };
         Ok(PyCompiledModel {
             diff: DiffModel::new(inner),
             x0,
@@ -3050,6 +3069,7 @@ fn compile_raw(
             higher_order,
             notes,
             imode: shoot_imode,
+            cv_type,
             warm_start,
         })
     })

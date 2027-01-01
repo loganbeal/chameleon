@@ -2152,7 +2152,7 @@ class GEKKO(object):
         for f in d:
             if f.endswith('.t0') or f.endswith('.dxdt'):
                 os.remove(os.path.join(self._path,f))
-        for attr in ('_gekko_rust_meas', '_gekko_rust_tr', '_gekko_rust_sp', '_gekko_rust_warm'):
+        for attr in ('_gekko_rust_meas', '_gekko_rust_tr', '_gekko_rust_sp', '_gekko_rust_warm', '_gekko_rust_bias_warned'):
             self.__dict__.pop(attr, None)
 
     # Functions

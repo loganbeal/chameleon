@@ -41,6 +41,8 @@ REF_STARTS_ATTR = "_gekko_rust_tr"
 CV_SET_POINTS_ATTR = "_gekko_rust_sp"
 #: Attribute where it keeps the previous cycle's collocation-node solution and dual multipliers.
 WARM_START_ATTR = "_gekko_rust_warm"
+#: Attribute tracking CV names for which the nonzero-BIAS VALUE-vs-PRED notice was emitted.
+BIAS_WARNED_ATTR = "_gekko_rust_bias_warned"
 
 
 def check_gekko_version() -> str:
